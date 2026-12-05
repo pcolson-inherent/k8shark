@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -227,6 +228,14 @@ func (r *resolver) get(ctx context.Context, path, accept string, out any) bool {
 }
 
 func (r *resolver) getJSON(ctx context.Context, path, accept string, out any) (int, error) {
+	return r.getBody(ctx, path, accept, func(body io.Reader) error {
+		return json.NewDecoder(body).Decode(out)
+	})
+}
+
+// getBody is getJSON for callers that must bound or stream the response
+// themselves: read consumes the 200 OK body; non-200 is an error as above.
+func (r *resolver) getBody(ctx context.Context, path, accept string, read func(io.Reader) error) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.api+path, nil)
 	if err != nil {
 		return 0, err
@@ -244,7 +253,7 @@ func (r *resolver) getJSON(ctx context.Context, path, accept string, out any) (i
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return resp.StatusCode, json.NewDecoder(resp.Body).Decode(out)
+	return resp.StatusCode, read(resp.Body)
 }
 
 // listPageSize bounds each list request so a big cluster is fetched in pages

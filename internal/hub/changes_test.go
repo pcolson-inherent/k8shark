@@ -180,14 +180,15 @@ func TestChangeTimelineNormalizesAllowlistedFields(t *testing.T) {
 			t.Errorf("response leaks %q: %s", forbidden, respBody)
 		}
 	}
-	// One bounded page: limit=500 with the watch-cache trick, no continue.
+	// One bounded page: limit=500, never the watch cache (resourceVersion=0
+	// lets an API server ignore limit), no continue.
 	mu.Lock()
 	defer mu.Unlock()
 	if len(queries) != 1 {
 		t.Fatalf("want one list request, got %d: %v", len(queries), queries)
 	}
-	if !strings.Contains(queries[0], "limit=500") || !strings.Contains(queries[0], "resourceVersion=0") {
-		t.Errorf("first page must be bounded and cache-served: %s", queries[0])
+	if !strings.Contains(queries[0], "limit=500") || strings.Contains(queries[0], "resourceVersion") {
+		t.Errorf("first page must be bounded and not watch-cache served: %s", queries[0])
 	}
 	if strings.Contains(queries[0], "continue=") {
 		t.Errorf("first page must not carry a continue token: %s", queries[0])
@@ -321,12 +322,12 @@ func TestChangeTimelinePartialAtPageCap(t *testing.T) {
 	if len(queries) != changeEventMaxPages {
 		t.Fatalf("want exactly %d pages, got %d", changeEventMaxPages, len(queries))
 	}
-	if !strings.Contains(queries[0], "resourceVersion=0") {
-		t.Errorf("first page must be cache-served: %s", queries[0])
-	}
-	for _, q := range queries[1:] {
-		if !strings.Contains(q, "continue=next") || strings.Contains(q, "resourceVersion") {
-			t.Errorf("continued pages must not carry resourceVersion=0: %s", q)
+	for i, q := range queries {
+		if strings.Contains(q, "resourceVersion") {
+			t.Errorf("page %d must not carry resourceVersion: %s", i, q)
+		}
+		if i > 0 && !strings.Contains(q, "continue=next") {
+			t.Errorf("page %d must follow the continue token: %s", i, q)
 		}
 	}
 }
@@ -429,4 +430,159 @@ func TestChangeEventNormalize(t *testing.T) {
 	if _, ok := ev3.normalize(); ok {
 		t.Fatalf("unparseable timestamp must drop the event: %+v", ev3)
 	}
+}
+
+// changeItem renders one minimal Pulled event observed at ts.
+func changeItem(name string, ts time.Time) map[string]any {
+	return map[string]any{
+		"metadata":       map[string]any{"name": name, "namespace": "shop", "creationTimestamp": changeTS(ts)},
+		"involvedObject": map[string]any{"kind": "Pod", "namespace": "shop", "name": name},
+		"reason":         "Pulled",
+		"type":           "Normal",
+		"firstTimestamp": changeTS(ts),
+	}
+}
+
+// Some API servers ignore limit (historically any list served from the watch
+// cache) and return everything in one page without a continue token. The
+// item cap must still hold while streaming, and the list must read partial,
+// never empty or ok-as-complete.
+func TestChangeTimelineCapsServerIgnoringLimit(t *testing.T) {
+	base := changeBase()
+	items := make([]map[string]any, 0, changeEventMaxItems+100)
+	for i := range changeEventMaxItems {
+		items = append(items, changeItem(fmt.Sprintf("old%d", i), base.Add(-time.Hour)))
+	}
+	// Only items past the cap fall in the window: decoding them would be a
+	// bound violation, and the response must not call the window empty.
+	for i := range 100 {
+		items = append(items, changeItem(fmt.Sprintf("late%d", i), base.Add(-time.Minute)))
+	}
+	body, err := json.Marshal(map[string]any{"metadata": map[string]any{}, "items": items})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hits int
+	var mu sync.Mutex
+	s, _ := newChangesServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		_, _ = w.Write(body) // limit ignored, no continue token
+	})
+	resp := decodeChanges(t, mustGet(t, s, changeQuery(base, -10*time.Minute, time.Hour)))
+	if resp.Status != "partial" || !resp.Truncated || len(resp.Changes) != 0 {
+		t.Fatalf("over-cap single page = %+v, want partial with no decoded late items", resp)
+	}
+	cached, trunc, err := s.changes.get(t.Context(), s.resolver, "shop", time.Now())
+	if err != nil || !trunc || len(cached) != changeEventMaxItems {
+		t.Fatalf("cached %d items (trunc=%v, err=%v), want exactly %d", len(cached), trunc, err, changeEventMaxItems)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 1 {
+		t.Errorf("want one list request, got %d", hits)
+	}
+
+	t.Run("under-cap-single-page-is-complete", func(t *testing.T) {
+		small, _ := json.Marshal(map[string]any{"items": items[changeEventMaxItems-10:]})
+		s, _ := newChangesServer(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(small) })
+		resp := decodeChanges(t, mustGet(t, s, changeQuery(base, -10*time.Minute, time.Hour)))
+		if resp.Status != "ok" || resp.Truncated || len(resp.Changes) != 100 {
+			t.Fatalf("complete page = status %s truncated %v changes %d", resp.Status, resp.Truncated, len(resp.Changes))
+		}
+	})
+
+	t.Run("byte-budget-is-partial", func(t *testing.T) {
+		// Each item carries a 3 MiB free-text message the decoder must still
+		// read past; the third crosses the fetch byte budget.
+		big := strings.Repeat("x", 3<<20)
+		var parts []map[string]any
+		for i := range 3 {
+			it := changeItem(fmt.Sprintf("big%d", i), base.Add(-time.Minute))
+			it["message"] = big
+			parts = append(parts, it)
+		}
+		raw, _ := json.Marshal(map[string]any{"items": parts})
+		s, _ := newChangesServer(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(raw) })
+		resp := decodeChanges(t, mustGet(t, s, changeQuery(base, -10*time.Minute, time.Hour)))
+		if resp.Status != "partial" || !resp.Truncated || len(resp.Changes) != 2 {
+			t.Fatalf("byte-capped page = status %s truncated %v changes %d, want partial with 2",
+				resp.Status, resp.Truncated, len(resp.Changes))
+		}
+	})
+}
+
+// A rolled-up event records only its first and last observation. The marker
+// must sit on a recorded instant inside the window, never an out-of-window
+// time, and a rollup with no recorded instant inside is not fabricated.
+func TestChangeTimelineAggregateWindowEdges(t *testing.T) {
+	base := changeBase()
+	since, until := base.Add(-10*time.Minute), base
+	rollup := func(name string, first, last time.Time) map[string]any {
+		return map[string]any{
+			"metadata":       map[string]any{"name": name, "namespace": "shop", "creationTimestamp": changeTS(first)},
+			"involvedObject": map[string]any{"kind": "Pod", "namespace": "shop", "name": name},
+			"reason":         "BackOff",
+			"type":           "Warning",
+			"count":          12,
+			"firstTimestamp": changeTS(first),
+			"lastTimestamp":  changeTS(last),
+		}
+	}
+	newStyle := map[string]any{ // events.k8s.io shape: eventTime + series
+		"metadata":       map[string]any{"name": "probe", "namespace": "shop", "creationTimestamp": changeTS(base.Add(-5 * time.Minute))},
+		"involvedObject": map[string]any{"kind": "Pod", "namespace": "shop", "name": "probe"},
+		"reason":         "Unhealthy",
+		"type":           "Warning",
+		"eventTime":      base.Add(-5 * time.Minute).Format(time.RFC3339Nano),
+		"series":         map[string]any{"count": 4, "lastObservedTime": changeTS(base.Add(30 * time.Minute))},
+	}
+	items := []map[string]any{
+		rollup("starts-inside", base.Add(-3*time.Minute), base.Add(40*time.Minute)),
+		rollup("ends-inside", base.Add(-50*time.Minute), base.Add(-2*time.Minute)),
+		rollup("spans", base.Add(-50*time.Minute), base.Add(50*time.Minute)),
+		newStyle,
+	}
+	body, _ := json.Marshal(map[string]any{"items": items})
+	s, _ := newChangesServer(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(body) })
+	q := fmt.Sprintf("?namespace=shop&since=%s&until=%s", changeTS(since), changeTS(until))
+	raw := mustGet(t, s, q)
+	resp := decodeChanges(t, raw)
+	if resp.Status != "ok" || resp.UnplacedAggregates != 1 || len(resp.Changes) != 3 {
+		t.Fatalf("aggregate edges = %+v", resp)
+	}
+	byName := map[string]changeEvent{}
+	for _, c := range resp.Changes {
+		byName[c.Name] = c
+		if c.Time.Before(since) || !c.Time.Before(until) {
+			t.Errorf("%s marker at %s is outside [%s, %s)", c.Name, c.Time, since, until)
+		}
+	}
+	if c := byName["starts-inside"]; !c.Time.Equal(base.Add(-3*time.Minute)) || c.ObservedBeforeWindow || !c.ObservedAfterWindow || c.Count != 12 {
+		t.Errorf("starts-inside = %+v, want first observation with observedAfterWindow", c)
+	}
+	if c := byName["ends-inside"]; !c.Time.Equal(base.Add(-2*time.Minute)) || !c.ObservedBeforeWindow || c.ObservedAfterWindow {
+		t.Errorf("ends-inside = %+v, want last observation with observedBeforeWindow", c)
+	}
+	if c := byName["probe"]; !c.Time.Equal(base.Add(-5*time.Minute)) || !c.ObservedAfterWindow || c.Count != 4 {
+		t.Errorf("series probe = %+v, want eventTime with observedAfterWindow", c)
+	}
+	if _, ok := byName["spans"]; ok {
+		t.Error("a rollup with no recorded instant in the window must not get a marker")
+	}
+	for _, out := range []time.Time{base.Add(40 * time.Minute), base.Add(30 * time.Minute), base.Add(-50 * time.Minute), base.Add(50 * time.Minute)} {
+		if strings.Contains(raw, changeTS(out)) {
+			t.Errorf("response exposes out-of-window time %s: %s", changeTS(out), raw)
+		}
+	}
+
+	t.Run("only-spanning-is-empty-with-unplaced", func(t *testing.T) {
+		only, _ := json.Marshal(map[string]any{"items": items[2:3]})
+		s, _ := newChangesServer(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(only) })
+		resp := decodeChanges(t, mustGet(t, s, q))
+		if resp.Status != "empty" || resp.UnplacedAggregates != 1 || len(resp.Changes) != 0 {
+			t.Fatalf("spanning-only = %+v", resp)
+		}
+	})
 }

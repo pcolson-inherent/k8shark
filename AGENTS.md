@@ -135,7 +135,10 @@ user-visible capability.
   `/api/namespaces/flows`, `/api/changes` (opt-in `changes.enabled`/`--change-timeline`: namespace-scoped
   Kubernetes rollout/pod lifecycle events for a bounded `[since, until)` window, normalized allow-listed
   markers only — never event messages/annotations; `status` distinguishes disabled/unavailable/partial/
-  empty/ok; needs `list` on core v1 events), capture session endpoints.
+  empty/ok, `partial` when the item/page/byte cap is hit (no watch-cache `resourceVersion=0`, bounds enforced
+  while streaming); markers sit only on a recorded first/last observation inside the window, out-of-window
+  observations are flags, spanning rollups are counted as `unplacedAggregates`; needs `list` on core v1
+  events), capture session endpoints.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
   distinct filter and view mode, slow-client drop accounting. A corrected entry is filtered on its corrected
   fields: sent again if it matches, retracted in the same live batch format if it no longer matches.

@@ -20,18 +20,33 @@ package hub
 //	disabled    the gate is off (chart changes.enabled=false, no --change-timeline)
 //	unavailable the fetch failed (RBAC, timeout, or not running in-cluster);
 //	            changes stays empty and error says why — this is NOT "no events"
-//	partial     the fetch hit the page cap; unexamined events may exist
+//	partial     the fetch hit the item, page or byte cap; unexamined events
+//	            may exist (the markers read so far are still returned)
 //	empty       the full list was read and nothing matched the window
 //	ok          at least one marker matched
 //
-// Note kubelet's own event TTL (default 1h) can expire events before the hub
-// ever sees them, and the hub cannot observe that setting; "empty" means
-// "no events the API still holds matched", not "nothing happened".
+// Temporal limits. Kubernetes keeps only the first and last observation of a
+// rolled-up event (firstTimestamp/lastTimestamp, or eventTime and
+// series.lastObservedTime) plus a lifetime count, not every occurrence. A
+// marker is placed only at one of those recorded instants that falls inside
+// [since, until): the last one when it is in the window, otherwise the first.
+// observedBeforeWindow/observedAfterWindow say the rollup also has a recorded
+// observation outside the window; the out-of-window instant itself is never
+// returned, and count is the rollup's lifetime count, not a per-window count.
+// A rollup whose first observation precedes the window and whose last
+// follows it has no recorded instant inside it, so no marker is invented for
+// it; it is counted in unplacedAggregates instead. Kubelet's own event TTL
+// (default 1h) can also expire events before the hub ever sees them, and the
+// hub cannot observe that setting; "empty" means "no recorded observation the
+// API still holds fell in the window", not "nothing happened".
 
 import (
 	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -49,6 +64,14 @@ const (
 	// has a continue token after that, the response is marked partial rather
 	// than pretending to be complete.
 	changeEventMaxPages = 4
+	// changeEventMaxItems caps how many list items one fetch decodes across
+	// all pages. It is enforced while streaming the body, independently of
+	// the API server honoring limit, so a server that returns everything in
+	// one page still cannot make the hub hold more than this.
+	changeEventMaxItems = changeEventMaxPages * changeEventPageSize
+	// changeFetchMaxBytes caps the raw response bytes one fetch reads across
+	// all pages; hitting it stops decoding and marks the list partial.
+	changeFetchMaxBytes = 8 << 20
 	// changeFetchTimeout bounds one events list fetch (all pages included).
 	changeFetchTimeout = 5 * time.Second
 	// changeCacheTTL is how long one namespace's normalized list is reused
@@ -70,6 +93,8 @@ const (
 // changeEvent is one normalized Kubernetes event marker. Allow-list only —
 // see the package comment above for why free-text fields never ship.
 type changeEvent struct {
+	// Time is the recorded observation the marker is placed at; it is always
+	// inside the requested window (see placeIn).
 	Time      time.Time `json:"time"`
 	Kind      string    `json:"kind"`
 	Name      string    `json:"name"`
@@ -78,6 +103,35 @@ type changeEvent struct {
 	Type      string    `json:"type"`
 	Count     int       `json:"count"`
 	Component string    `json:"component,omitempty"`
+	// ObservedBeforeWindow / ObservedAfterWindow: the rollup also has a
+	// recorded observation before since / at or after until.
+	ObservedBeforeWindow bool `json:"observedBeforeWindow,omitempty"`
+	ObservedAfterWindow  bool `json:"observedAfterWindow,omitempty"`
+
+	// first and last are the event's recorded observation bounds. They stay
+	// in the cached list only; a response carries Time instead.
+	first, last time.Time
+}
+
+// placeIn positions the marker for one window, using only the event's own
+// recorded instants: the last observation when it is inside the window,
+// otherwise the first. ok is false when neither recorded instant is inside
+// the window; spans is true when the rollup started before the window and
+// was last seen after it (it may have recurred inside, but no instant is
+// recorded there).
+func (c changeEvent) placeIn(w queryWindow) (marker changeEvent, ok, spans bool) {
+	marker = c
+	switch {
+	case w.contains(c.last):
+		marker.Time = c.last
+	case w.contains(c.first):
+		marker.Time = c.first
+	default:
+		return changeEvent{}, false, c.first.Before(w.Since) && !c.last.Before(w.Until)
+	}
+	marker.ObservedBeforeWindow = c.first.Before(w.Since)
+	marker.ObservedAfterWindow = !c.last.Before(w.Until)
+	return marker, true, false
 }
 
 // kubeEvent is the subset of a core v1 Event this endpoint decodes. Every
@@ -111,11 +165,13 @@ type kubeEvent struct {
 	} `json:"series"`
 }
 
-// normalize folds one API event into the allow-listed marker. The marker's
-// time is the latest observation available — series.lastObservedTime and
-// eventTime/lastTimestamp are the rollup-aware ones, creationTimestamp is
-// the always-present fallback. Count prefers the rollup series. Events with
-// no parseable timestamp are dropped (they can't be placed on a timeline).
+// normalize folds one API event into the allow-listed marker. It records the
+// event's observation bounds: first is the earliest of firstTimestamp and
+// eventTime (creationTimestamp when neither is set), last the latest of every
+// recorded timestamp including series.lastObservedTime. Time defaults to
+// last; a response re-places it inside the window (placeIn). Count prefers
+// the rollup series. Events with no parseable timestamp are dropped (they
+// can't be placed on a timeline).
 func (e kubeEvent) normalize() (changeEvent, bool) {
 	c := changeEvent{
 		Kind:      e.InvolvedObject.Kind,
@@ -135,20 +191,31 @@ func (e kubeEvent) normalize() (changeEvent, bool) {
 	if e.Series != nil && e.Series.Count > 0 {
 		c.Count = e.Series.Count
 	}
-	c.Time = parseChangeTime(e.Metadata.CreationTimestamp)
-	for _, ts := range []string{e.FirstTimestamp, e.LastTimestamp, e.EventTime} {
-		if t := parseChangeTime(ts); t.After(c.Time) {
-			c.Time = t
+	created := parseChangeTime(e.Metadata.CreationTimestamp)
+	for _, ts := range []string{e.FirstTimestamp, e.EventTime} {
+		if t := parseChangeTime(ts); !t.IsZero() && (c.first.IsZero() || t.Before(c.first)) {
+			c.first = t
 		}
 	}
+	if c.first.IsZero() {
+		c.first = created
+	}
+	stamps := []string{e.FirstTimestamp, e.LastTimestamp, e.EventTime, e.Metadata.CreationTimestamp}
 	if e.Series != nil {
-		if t := parseChangeTime(e.Series.LastObservedTime); t.After(c.Time) {
-			c.Time = t
+		stamps = append(stamps, e.Series.LastObservedTime)
+	}
+	for _, ts := range stamps {
+		if t := parseChangeTime(ts); t.After(c.last) {
+			c.last = t
 		}
 	}
-	if c.Time.IsZero() {
+	if c.first.IsZero() || c.first.After(c.last) {
+		c.first = c.last
+	}
+	if c.last.IsZero() {
 		return changeEvent{}, false
 	}
+	c.Time = c.last
 	return c, true
 }
 
@@ -163,46 +230,154 @@ func parseChangeTime(s string) time.Time {
 	return t
 }
 
-// listChangeEvents GETs one namespace's events, paging under a hard cap. It
-// returns the normalized markers plus whether the list was cut short (the
-// API still had more pages when changeEventMaxPages was reached).
+// listChangeEvents GETs one namespace's events, paging under hard caps. It
+// returns the normalized markers plus whether the list was cut short: the
+// API still had more pages after changeEventMaxPages, or decoding stopped at
+// changeEventMaxItems or changeFetchMaxBytes.
+//
+// The list deliberately does not use resourceVersion=0: a list served from
+// the watch cache can ignore limit and return every event in one page with
+// no continue token, which would silently defeat the page cap. Bounds are
+// enforced while streaming the body, so they hold even when an API server
+// ignores limit anyway.
 func listChangeEvents(ctx context.Context, r *resolver, namespace string) ([]changeEvent, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, changeFetchTimeout)
 	defer cancel()
 	base := "/api/v1/namespaces/" + url.PathEscape(namespace) + "/events"
 	var events []changeEvent
+	budget := &changeListBudget{items: changeEventMaxItems, bytes: changeFetchMaxBytes}
 	cont := ""
 	for range changeEventMaxPages {
 		q := url.Values{"limit": {strconv.Itoa(changeEventPageSize)}}
-		if cont == "" {
-			// Same watch-cache trick as the enrichment lists: the first page
-			// can be served straight from the API server's cache. Only valid
-			// without a continue token (see listSelected).
-			q.Set("resourceVersion", "0")
-		} else {
+		if cont != "" {
 			q.Set("continue", cont)
 		}
-		var list struct {
-			Metadata struct {
-				Continue string `json:"continue"`
-			} `json:"metadata"`
-			Items []kubeEvent `json:"items"`
-		}
-		status, err := r.getJSON(ctx, base+"?"+q.Encode(), "", &list)
+		var page changeEventPage
+		status, err := r.getBody(ctx, base+"?"+q.Encode(), "", func(body io.Reader) error {
+			return page.decode(body, budget)
+		})
 		if err != nil {
 			return nil, false, changeFetchError(status, err)
 		}
-		for _, it := range list.Items {
+		for _, it := range page.items {
 			if c, ok := it.normalize(); ok {
 				events = append(events, c)
 			}
 		}
-		cont = list.Metadata.Continue
+		if page.cut {
+			return events, true, nil
+		}
+		cont = page.cont
 		if cont == "" {
 			return events, false, nil
 		}
 	}
 	return events, true, nil
+}
+
+// changeListBudget is what one fetch may still decode across its pages.
+type changeListBudget struct {
+	items int
+	bytes int64
+}
+
+// changeEventPage is one streamed events list page.
+type changeEventPage struct {
+	items []kubeEvent
+	cont  string
+	cut   bool // decoding stopped at the item or byte budget
+}
+
+var errChangeBodyBudget = errors.New("events list exceeds the byte budget")
+
+// budgetReader fails with errChangeBodyBudget once the fetch's byte budget is
+// spent, so the decoder can never buffer past it.
+type budgetReader struct {
+	r      io.Reader
+	budget *changeListBudget
+}
+
+func (b *budgetReader) Read(p []byte) (int, error) {
+	if b.budget.bytes <= 0 {
+		return 0, errChangeBodyBudget
+	}
+	if int64(len(p)) > b.budget.bytes {
+		p = p[:b.budget.bytes]
+	}
+	n, err := b.r.Read(p)
+	b.budget.bytes -= int64(n)
+	return n, err
+}
+
+// decode streams a v1 EventList, decoding items one at a time and stopping
+// (cut) when the item or byte budget runs out. Only metadata.continue and
+// items are read; other top-level fields are skipped.
+func (pg *changeEventPage) decode(body io.Reader, budget *changeListBudget) error {
+	dec := json.NewDecoder(&budgetReader{r: body, budget: budget})
+	err := pg.decodeList(dec, budget)
+	if errors.Is(err, errChangeBodyBudget) {
+		pg.cut = true
+		return nil
+	}
+	return err
+}
+
+func (pg *changeEventPage) decodeList(dec *json.Decoder, budget *changeListBudget) error {
+	if err := expectDelim(dec, '{'); err != nil {
+		return err
+	}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case "metadata":
+			var meta struct {
+				Continue string `json:"continue"`
+			}
+			if err := dec.Decode(&meta); err != nil {
+				return err
+			}
+			pg.cont = meta.Continue
+		case "items":
+			if err := expectDelim(dec, '['); err != nil {
+				return err
+			}
+			for dec.More() {
+				if budget.items <= 0 {
+					pg.cut = true
+					return nil
+				}
+				var it kubeEvent
+				if err := dec.Decode(&it); err != nil {
+					return err
+				}
+				budget.items--
+				pg.items = append(pg.items, it)
+			}
+			if err := expectDelim(dec, ']'); err != nil {
+				return err
+			}
+		default:
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return err
+			}
+		}
+	}
+	return expectDelim(dec, '}')
+}
+
+func expectDelim(dec *json.Decoder, want json.Delim) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != want {
+		return fmt.Errorf("unexpected events list token %v", tok)
+	}
+	return nil
 }
 
 func changeFetchError(status int, err error) error {
@@ -267,7 +442,11 @@ type changeTimelineResponse struct {
 	Window    *queryWindow  `json:"window,omitempty"`
 	Changes   []changeEvent `json:"changes"`
 	Truncated bool          `json:"truncated"`
-	Error     string        `json:"error,omitempty"`
+	// UnplacedAggregates counts rolled-up events first observed before the
+	// window and last observed after it: they may have recurred inside it,
+	// but no recorded instant falls there, so no marker is placed.
+	UnplacedAggregates int    `json:"unplacedAggregates,omitempty"`
+	Error              string `json:"error,omitempty"`
 }
 
 func (s *Server) handleChangeTimeline(w http.ResponseWriter, r *http.Request) {
@@ -323,8 +502,11 @@ func (s *Server) handleChangeTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 	matches := make([]changeEvent, 0, min(len(events), limit))
 	for _, e := range events {
-		if window.contains(e.Time) {
-			matches = append(matches, e)
+		marker, ok, spans := e.placeIn(window)
+		if ok {
+			matches = append(matches, marker)
+		} else if spans {
+			resp.UnplacedAggregates++
 		}
 	}
 	// Newest first, deterministic tie-break so repeated pages don't reshuffle.
