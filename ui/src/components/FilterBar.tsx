@@ -62,8 +62,8 @@ interface Props {
   pausedCount: number;
   onTogglePause: () => void;
   onClear: () => void;
-  view: "list" | "map" | "top" | "policies" | "namespaces" | "failures" | "compare";
-  onViewChange: (v: "list" | "map" | "top" | "policies" | "namespaces" | "failures" | "compare") => void;
+  view: "list" | "map" | "top" | "policies" | "namespaces" | "failures" | "compare" | "dns";
+  onViewChange: (v: "list" | "map" | "top" | "policies" | "namespaces" | "failures" | "compare" | "dns") => void;
   count: number;
   truncated: boolean;
   filterError: string | null;
@@ -358,6 +358,10 @@ export function FilterBar({
           <button type="button" className={view === "failures" ? "active" : ""} aria-pressed={view === "failures"}
             onClick={() => onViewChange("failures")}>
             Failures
+          </button>
+          <button type="button" className={view === "dns" ? "active" : ""} aria-pressed={view === "dns"}
+            onClick={() => onViewChange("dns")} title="DNS queries and replies with inferred retry sequences">
+            DNS
           </button>
           <button
             className={view === "policies" ? "active" : ""}
