@@ -198,7 +198,7 @@ user-visible capability.
   route, with retained coverage and one-click switching between windows in List drill-downs.
 - **Failures**: ranked error/warning signatures, baseline status and retained coverage, and scoped examples.
   **Explain a connection** queries retained metadata for a `namespace/pod` source via read-authenticated
-  `GT /api/explain-connection?source=&destination=&since=&until=`. Both bounds are required, the end is
+  `GET /api/explain-connection?source=&destination=&since=&until=`. Both bounds are required, the end is
   exclusive, and the window is limited to one hour. Bounds accept RFC3339, Unix seconds or relative durations,
   with `until=now` supported. Destination forms are `ip:<address>[:port]` (bracket IPv6 with a port),
   `service:<namespace>/<name>` (retained label candidates plus current EndpointSlice readiness), and
