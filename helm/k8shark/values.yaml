@@ -243,6 +243,10 @@ isolation:
     additionalLabels: {}
 
 capture:
+  # At least one namespace or an exact pod name enables AF_PACKET targeting.
+  target:
+    namespaces: []
+    podName: ""
   onDemand:
     enabled: true
     defaultDuration: 15m

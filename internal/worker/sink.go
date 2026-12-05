@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pablocolson/k8shark/internal/capturescope"
 	"github.com/pablocolson/k8shark/internal/config"
 	"github.com/pablocolson/k8shark/pkg/api"
 )
@@ -55,6 +56,8 @@ const (
 // are buffered on a channel; if the hub is unreachable the buffer drops the
 // newest (incoming) entry rather than blocking capture.
 type sink struct {
+	seq      atomic.Uint64 // shared by all scope epochs for the lifetime of the worker
+	scope    *workerScope
 	hubURL   string
 	hubToken string // bearer token sent on dial ("" = no auth)
 	node     string
@@ -174,6 +177,13 @@ func (s *sink) emit(e *api.Entry) {
 // enqueue drops the newest entry if the buffer is full by count or by bytes.
 func (s *sink) enqueue(e *api.Entry) {
 	size := entryBytes(e)
+	if c := s.scope; c != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !s.entryInScope(e) {
+			return
+		}
+	}
 	var queued int64
 	for {
 		current := s.queuedBytes.Load()
@@ -249,9 +259,12 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 func (s *sink) connect(ctx context.Context) (*websocket.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, sinkConnectTimeout)
 	defer cancel()
-	var hdr http.Header
+	hdr := make(http.Header)
+	if s.scope != nil {
+		hdr.Set(capturescope.WorkerHeader, "true")
+	}
 	if s.hubToken != "" {
-		hdr = http.Header{"Authorization": {"Bearer " + s.hubToken}}
+		hdr.Set("Authorization", "Bearer "+s.hubToken)
 	}
 	conn, _, err := s.dialer.DialContext(ctx, s.hubURL, hdr)
 	if err != nil {
@@ -314,7 +327,7 @@ func (s *sink) reader(conn *websocket.Conn) {
 // grows. The first entry is always included even if it alone exceeds the
 // budget: dropping it here would lose captured traffic to make a frame smaller.
 func (s *sink) assembleBatch(first *api.Entry) ([]byte, []*api.Entry) {
-	if first == nil {
+	if first == nil || !s.entryInScope(first) {
 		return nil, nil
 	}
 	b, err := json.Marshal(first)
@@ -333,24 +346,21 @@ func (s *sink) assembleBatch(first *api.Entry) ([]byte, []*api.Entry) {
 	entries := []*api.Entry{first}
 	size := len(b)
 
-drain:
 	for len(entries) < sinkBatchMaxEntries && size < sinkBatchMaxBytes {
-		select {
-		case e := <-s.ch:
-			s.dequeued(e)
-			if e == nil {
-				continue
-			}
-			eb, err := json.Marshal(e)
-			if err != nil {
-				continue // same silent skip a marshal failure got before batching
-			}
-			add(e, eb)
-			entries = append(entries, e)
-			size += len(eb)
-		default:
-			break drain // nothing else queued — send now rather than wait for more
+		e, ok := s.takeBatchEntry(first)
+		if !ok {
+			break // nothing else queued — send now rather than wait for more
 		}
+		if e == nil {
+			continue
+		}
+		eb, err := json.Marshal(e)
+		if err != nil {
+			continue // same silent skip a marshal failure got before batching
+		}
+		add(e, eb)
+		entries = append(entries, e)
+		size += len(eb)
 	}
 
 	if len(entries) == 1 && len(updates) == 0 {
@@ -367,6 +377,24 @@ drain:
 		frame = appendEntriesJSON(frame, updates)
 	}
 	return append(frame, `]}`...), entries
+}
+
+func (s *sink) takeBatchEntry(first *api.Entry) (*api.Entry, bool) {
+	if c := s.scope; c != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		// Don't take entries of a newer epoch while assembling an old frame.
+		if !s.entryInScope(first) {
+			return nil, false
+		}
+	}
+	select {
+	case e := <-s.ch:
+		s.dequeued(e)
+		return e, true
+	default:
+		return nil, false
+	}
 }
 
 func appendEntriesJSON(dst []byte, raws [][]byte) []byte {
@@ -460,10 +488,40 @@ func (s *sink) pump(ctx context.Context, conn *websocket.Conn) {
 	}
 }
 
+func (s *sink) entryInScope(e *api.Entry) bool {
+	return s.scope == nil || s.scope.lease.Load().allows(e.CaptureEpoch, time.Now())
+}
+
 func (s *sink) writeEntries(conn *websocket.Conn, first *api.Entry, deadline time.Time) error {
 	frame, batched := s.assembleBatch(first)
 	if len(batched) == 0 {
 		return nil
+	}
+	if c := s.scope; c != nil {
+		c.mu.Lock()
+		lease := c.lease.Load()
+		if !lease.allows(first.CaptureEpoch, time.Now()) {
+			c.mu.Unlock()
+			return nil
+		}
+		c.writing = conn
+		c.mu.Unlock()
+		defer func() {
+			c.mu.Lock()
+			if c.writing == conn {
+				c.writing = nil
+			}
+			c.mu.Unlock()
+		}()
+		if lease.expires.Before(deadline) {
+			deadline = lease.expires
+		}
+		// The hub checks its own generation too: closing a socket cannot
+		// retract a complete frame already buffered on the receiver.
+		generation, _ := json.Marshal(lease.generation)
+		frame = append(frame[:len(frame)-1], `,"captureGeneration":`...)
+		frame = append(frame, generation...)
+		frame = append(frame, '}')
 	}
 	_ = conn.SetWriteDeadline(deadline)
 	if err := conn.WriteMessage(websocket.TextMessage, frame); err != nil {

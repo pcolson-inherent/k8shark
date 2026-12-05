@@ -388,6 +388,8 @@ type Entry struct {
 	// LatencyUnknown distinguishes missing timing from a measured zero, even
 	// when both sides of an exchange were observed.
 	LatencyUnknown bool `json:"latencyUnknown,omitempty"`
+	// CaptureEpoch is worker-local metadata for validating queued entries.
+	CaptureEpoch uint64 `json:"-"`
 	// HTTPStreamFinal is worker queue metadata, sent in Envelope.HTTPUpdates.
 	HTTPStreamFinal bool `json:"-"`
 	// HTTPStreamRevision is assigned by the hub when an open response ends.
@@ -551,6 +553,8 @@ type Envelope struct {
 	WorkerStats   *WorkerStats   `json:"workerStats,omitempty"`
 	WorkerCommand *WorkerCommand `json:"workerCommand,omitempty"`
 	Retracted     []EntryRef     `json:"retracted,omitempty"` // revision-aware counterpart of removedIds
+
+	CaptureGeneration string `json:"captureGeneration,omitempty"` // targeted worker entry frames
 }
 
 // EntryRef names one revision of a buffered entry.

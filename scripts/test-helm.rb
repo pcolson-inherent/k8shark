@@ -21,6 +21,21 @@ def check(condition, message)
 end
 
 defaults = chart
+check(!pod(defaults, "k8shark-worker").dig("containers", 0, "args").include?("--targeted-capture"),
+      "default workers must capture without targeting")
+check(pod(defaults, "k8shark-hub").dig("containers", 0, "args").none? { |arg| arg.start_with?("--capture-namespaces", "--capture-pod") },
+      "default hub must not publish a capture scope")
+targeted = chart("--set", "capture.target.namespaces={app,checkout},capture.target.podName=api-0")
+check(pod(targeted, "k8shark-worker").dig("containers", 0, "args").include?("--targeted-capture"),
+      "targeted worker must require a hub scope")
+check((["--capture-namespaces=app,checkout", "--capture-pod=api-0"] -
+       pod(targeted, "k8shark-hub").dig("containers", 0, "args")).empty?,
+      "targeted hub must receive both selectors")
+%w[worker.demo worker.tls.enabled worker.tls.goTLS cilium.hubble.enabled].each do |setting|
+  _, errors, status = render("--set", "capture.target.podName=api-0,#{setting}=true")
+  check(!status.success? && errors.include?("capture.target requires AF_PACKET alone"),
+        "targeted capture must reject #{setting}")
+end
 memcached = chart("--set", "worker.memcachedPorts={11212,11213}")
 worker_args = pod(memcached, "k8shark-worker").fetch("containers").first.fetch("args")
 check(worker_args.include?("--memcached-ports=11212,11213"), "missing custom Memcached ports")

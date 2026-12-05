@@ -100,7 +100,7 @@ func TestCompactEntryClassifiesEveryField(t *testing.T) {
 			"StatusCode", "Pairing", "PairingReason", "Seq", "Rev", "TraceID", "AppSec", "Crossings", "IngressAmbiguous",
 			"HTTPStreamRevision", "LatencyUnknown"},
 		[]string{"Request", "Response", "Policy", "Compact"},
-		[]string{"NodeIP", "L4", "HTTPStreamFinal", "HTTP2"})
+		[]string{"NodeIP", "L4", "HTTPStreamFinal", "CaptureEpoch", "HTTP2"})
 	payloadKept := []string{"Summary", "Size", "Method", "Path", "Host", "StatusCode", "Question", "Answer",
 		"Command", "Query", "RowCount", "Exchange", "RoutingKey", "Queue", "Class", "Packets", "Bytes", "Flags",
 		"WSOpcode", "ContentType", "Truncated"}

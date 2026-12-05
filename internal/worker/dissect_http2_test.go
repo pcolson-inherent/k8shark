@@ -317,7 +317,7 @@ func TestH2CUpgradeRemainsHTTP1HandshakeOnly(t *testing.T) {
 }
 
 func TestH2CTupleReuseCannotJoinOldPeer(t *testing.T) {
-	p := newPipeline(nil, "", "", slog.Default())
+	p := newPipeline(newSink("", "", "", slog.Default()), "", "", slog.Default())
 	client := connID{srcIP: "192.0.2.1", dstIP: "192.0.2.2", srcPort: 1234, dstPort: 8080}
 	server := connID{srcIP: client.dstIP, dstIP: client.srcIP, srcPort: client.dstPort, dstPort: client.srcPort}
 	oldClient, oldServer := p.trackH2Direction(client), p.trackH2Direction(server)

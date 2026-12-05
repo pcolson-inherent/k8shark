@@ -51,7 +51,7 @@ func (p *pipeline) watchHTTPBody(flow responseFlow, head pendingResp, sse bool) 
 		defer stream.mu.Unlock()
 		if previous := stream.entry; previous != nil {
 			updated := finalizeHTTPStream(previous, final)
-			p.sink.emit(updated)
+			p.emit(updated)
 		} else {
 			stream.final = &final
 		}
@@ -65,14 +65,14 @@ func (p *pipeline) publishHTTPResponse(resp pendingResp, build func(pendingResp)
 		stream.mu.Lock()
 		defer stream.mu.Unlock()
 		if stream.final != nil {
-			p.sink.emit(build(*stream.final))
+			p.emit(build(*stream.final))
 			return
 		}
 		stream.entry = build(resp)
-		p.sink.emit(stream.entry)
+		p.emit(stream.entry)
 		return
 	}
-	p.sink.emit(build(resp))
+	p.emit(build(resp))
 }
 
 func finalizeHTTPStream(previous *api.Entry, final pendingResp) *api.Entry {
