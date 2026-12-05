@@ -1,3 +1,4 @@
+// Package capturescope defines the lease exchanged by targeted workers and the hub.
 package capturescope
 
 import (

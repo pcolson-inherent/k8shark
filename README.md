@@ -8,6 +8,14 @@ the Kubeshark model. Capture is **userspace AF_PACKET** (gopacket, no kernel
 modules, no libpcap) with an optional **eBPF uprobe layer** that also
 decrypts OpenSSL/boringssl TLS traffic for clusters that are mostly HTTPS.
 
+## Top features
+
+1. **Inspect live traffic across workloads.** Filter on Kubernetes endpoints, protocol fields and trace IDs. Open a row for headers, body previews, timing and pairing details.
+2. **Triage incidents from one scope.** Rank error signatures in **Failures**, inspect dependencies in **Map**, and compare volume, error rate and p95 across time windows. Use **Explain a connection** to compare retained network evidence with current Kubernetes backend readiness. Pin two entries for a side-by-side diff. The API and MCP can also find the nearest retained successful HTTP call for a failed route.
+3. **Collect policy evidence.** Opt in to Hubble for Cilium verdicts and drops, and to namespace isolation analysis for expected and unexpected crossings, including suspected ingress hairpins.
+4. **Capture when needed.** Helm defaults to expiring dashboard sessions. Choose full detail or a smaller metadata profile, and check worker and retention coverage before interpreting missing traffic.
+5. **Take findings out of the dashboard.** Share a scoped link, export JSON or CSV, or query the hub from an MCP client using the incident prompt and read tools.
+
 ## Architecture
 
 ```
@@ -17,56 +25,33 @@ node ──▶│  worker    │ ───────────────�
         └────────────┘                  └──────────┘                          └─────────┘
    AF_PACKET + eBPF TLS           in-memory ring buffer                  React dashboard
    TCP reassembly                 IFL filtering + k8s enrichment         live table + detail
-   HTTP/DNS/Redis/PG/AMQP         REST API + /metrics                    + service map
+   L7 dissectors + L4 flows         REST API + /metrics                    + service map
 ```
 
 A single Go binary provides three roles, selected by sub-command:
 
 | Component | Role |
 |-----------|------|
-| **worker** (`k8shark worker`) | Runs on every node (DaemonSet). Captures packets, reassembles TCP streams, dissects L7 protocols, and streams paired request/response **entries** to the hub. Optional eBPF uprobes add decrypted TLS traffic through the same dissectors. |
+| **worker** (`k8shark worker`) | Runs as a DaemonSet on eligible nodes during capture. Captures packets, reassembles TCP streams, dissects L7 protocols, and streams paired request/response **entries** to the hub. Optional eBPF uprobes feed supported decrypted streams to application dissectors. |
 | **hub** (`k8shark hub`) | Central aggregator. Holds a bounded ring buffer of recent entries, serves a REST API + `/metrics`, resolves captured IPs to pod/service names when running in-cluster, and fans a live, **server-side-filtered** feed out to front-end clients over WebSocket. |
 | **front** (nginx + React) | The dashboard: live traffic table, per-entry request/response detail, a live service map, and the IFL filter bar. |
 | **CLI** (`k8shark tap/clean/...`) | Deploys everything to the current cluster via an embedded Helm chart and port-forwards the dashboard. |
 
-## Features
+## Capabilities
 
-- **Real-time L7 traffic** — HTTP, DNS, Redis/Valkey (RESP2/RESP3, incl. pub/sub), Memcached (text metadata), Postgres, AMQP 0-9-1, and generic TCP/UDP/ICMP flows, paired request↔response with latency.
-  HTTP/1.x over packet capture or pcap replay uses byte-boundary capture timestamps: upload, wait for the final response (excluding informational responses), and download. An early final response shows overlap rather than negative wait. `elapsedMs` runs from the first request byte to the last observed response byte; decrypted TLS timings are parser estimates, without packet phases.
-  HTTP bodies distinguish a complete transfer, a shortened preview, an incomplete transfer, and an open stream. SSE is visible at headers and other chunked responses appear if still open after 750 ms. The final body replaces the retained row, with the same ID and sequence; it is not counted twice. Open rows show headers but no body preview or total latency. See [the HTTP filter reference](docs/ifl.md#http) for exact semantics.
-- **Redis/Valkey troubleshooting** — multi-channel subscription confirmations stay with their command; `redis.errorKind`, `redis.slot`, and `redis.redirectTarget` filter observed cluster redirects without implying the client retried.
-- **Memcached privacy** — the text dissector retains only commands, outcomes, key/hit counts, and value sizes. It never retains keys, values, error text, or raw payloads, regardless of capture flags. Synthesized pcap contains metadata summaries only. Binary and meta protocols are not dissected.
-  AMQP methods are standalone sender→receiver events: the detail shows the channel, delivery tag and applicable acknowledgment/requeue/redelivery flags, without inferring delivery-to-ack latency.
-  Kafka reports an outcome as `decoded` when it observes a definite error or verifies all applicable error codes. `partial` means it read some codes but hit the scan limit or an unreadable field before verifying success; `unknown` means no outcome was decoded. Both use an empty status, so they still count as traffic but not as successes, warnings or errors. Use `kafka.decodeState`, `kafka.errorCode` (zero only for decoded success) and `kafka.groupId` to filter these entries.
-  FIFO dissectors show requests and responses separately when a pending-queue gap makes pairing unreliable.
-- **Userspace capture** — `AF_PACKET` via gopacket, TCP reassembly, no kernel modules or libpcap dependency.
-- **Optional eBPF TLS capture** — uprobes on `SSL_read`/`SSL_write` (OpenSSL/boringssl) decrypt HTTPS/TLS traffic in-process, before/after encryption, without a private key. Runs alongside AF_PACKET; degrades gracefully (logs a warning, keeps plaintext capture) if the kernel lacks BTF or the process lacks privileges.
-- **k8s endpoint enrichment** — the hub resolves captured `ip:port` to a pod or Service name (and namespace) when running in-cluster; a no-op outside a cluster.
-- **IFL — the k8shark Filter Language** — a small query language evaluated **hub-side**, live (filter changes push over the same WebSocket, no reconnect):
-  ```
+- **Packet capture and replay.** Linux workers use AF_PACKET and TCP reassembly. Plaintext dissection covers HTTP/1.x and WebSocket, DNS over UDP/TCP, Redis/Valkey, Memcached text, PostgreSQL, MySQL/MariaDB, MongoDB, Kafka and AMQP 0-9-1, alongside generic TCP/UDP and ICMP. Memcached retains command and outcome metadata, counts and sizes. Kafka distinguishes decoded errors and successes from partial or unknown outcomes. Pairing gaps are surfaced in entries. See the [protocol inventory](AGENTS.md#protocols--dispatch).
+- **Optional TLS capture.** OpenSSL/BoringSSL uprobes read plaintext in-process. The TLS path recognizes HTTP/1.x (including WebSocket upgrades), PostgreSQL, RESP and AMQP 0-9-1. Go TLS and Java JSSE hooks are unavailable.
+- **Traffic queries.** IFL filters run on the hub for live traffic and REST queries. The dashboard shares filters and time scope across incident views. HTTP packet capture and replay expose upload, wait and download timing and body completeness. Decrypted HTTP uses parser timing. See the [IFL reference](docs/ifl.md).
+
+  ```text
   http.method == "POST" and response.status >= 500
   protocol == "dns" or dst.namespace == "kube-system"
   not (src.name contains "canary")
-  "checkout"          # bare token = full-text match
+  "checkout"
   ```
-  Operators: `== != contains > < >= <=`, plus `matches` (regex), `startswith`, `in (…)`, boolean `and / or / not`, parentheses. Depth- and length-bounded against pathological input. **Full field + operator reference: [docs/ifl.md](docs/ifl.md).**
-- **Entry detail** — method/path/host/status, headers, body snippet, raw hex view, source→destination endpoints with k8s names.
-- **Compact live stream** — the dashboard requests `/ws?view=compact` for table rows without headers, bodies or raw
-  samples. Filters still run on full entries and other WebSocket clients keep receiving full entries. The dashboard
-  fetches `/api/entry/{id}` when you open or pin a row; if it has expired from the hub, the dashboard shows the summary
-  and says what is unavailable. CSV exports summary columns. JSON fetches full entries; unavailable ones stay marked
-  `"compact": true` in a `-partial` file. Cached rows count toward `--buffer-bytes`.
-- **Cilium policies in action** — with `cilium.hubble.enabled`, the hub streams Cilium's policy verdicts and policy drops from hubble-relay: each one becomes a `protocol == cilium` entry naming the CNP/CCNP that allowed or denied it, and the **Policies** tab lists every CNP / CCNP / NetworkPolicy with live allowed/denied counts (unused policies included).
-- **Live service map** — service-to-service graph built from live flows.
-- **Live stats** — total entries, entries/sec, worker count, per-protocol breakdown; click a protocol pill to filter by it.
-- **Self-observable** — `/metrics` (Prometheus text) and `/healthz` on the hub.
-  The hub exposes `k8shark_worker_capture_live{node="…"}` as 1 when a connected worker
-  last reported an active packet source (reports arrive every 10 seconds). Paused
-  AF_PACKET capture, demo mode, and TLS-only capture all report 0. If an active
-  AF_PACKET source fails, the worker exits so Kubernetes can restart the pod.
-- **Worker shutdown** — If the hub connection is open, the worker has up to two
-  seconds to send queued entries and a normal WebSocket close frame.
-- **Demo mode** — synthetic traffic generator (`--demo`, opt-in only) so the dashboard is populated for a first look, without privileged capture. A broken real capture never silently falls back to demo traffic — it logs an error and stays idle instead.
+
+- **Exports.** Dashboard JSON retrieves full details where retained and marks missing details as compact. CSV contains summary columns. PCAP export generates synthetic packets from entries. For continuous export, opt in to rotating JSONL or batched webhooks. Workers can separately replay an existing PCAP offline.
+- **Integrations.** The hub exposes health, Prometheus metrics and recent traffic queries. MCP runs over stdio and includes read tools for verdicts, HTTP comparison and capture status, the `investigate_incident` prompt, and IFL and entry resources. Optional CrowdSec AppSec mirroring adds detection verdicts to HTTP entries. See the [MCP guide](docs/mcp.md) and [AppSec guide](docs/crowdsec-appsec.md).
 
 For observed HTTP 5xx responses, the dashboard offers [Explain this error](docs/error-explanation.md).
 
@@ -91,7 +76,8 @@ make docker-buildx REGISTRY=ghcr.io/you/k8shark      # build + push both images,
 
 `tap` installs the hub, the worker DaemonSet and the front via an embedded
 Helm chart, then port-forwards the dashboard to <http://localhost:8899> and
-opens a browser. Uninstall the Helm release with `k8shark clean`; the
+opens a browser. Start a dashboard capture session to schedule workers, including
+when using `--demo`. Uninstall the Helm release with `k8shark clean`; the
 namespace is kept by default (see the cleanup options below).
 
 ### Upgrading dashboard access
@@ -164,8 +150,8 @@ registry/tag, plus how to wire an `imagePullSecrets` for a private registry.
 | `k8shark proxy` | Port-forward the dashboard of an existing install. |
 | `k8shark console` | Stream component logs (`--component hub\|worker\|front`). |
 | `k8shark hub` | Run the hub server (used by the hub container). `--port`, `--serve-ui <dir>` for local dev. |
-| `k8shark worker` | Run the node worker (used by the worker DaemonSet). See flags below. |
-| `k8shark mcp` | Run an MCP server exposing captured traffic to AI agents (`get_stats`, `list_entries`, `get_entry`, `get_traffic_summary`, `get_service_graph`, `get_timeline`, `diff_traffic`, `find_error_clusters`, `get_workers`, `list_filter_fields`, `list_namespaces`, `list_workloads`). `--hub-token` when the hub requires auth; `--print-config` prints a ready-to-paste client config block. **Setup guide: [docs/mcp.md](docs/mcp.md).** |
+| `k8shark worker` | Run the node worker (used by the worker DaemonSet). See the [worker inventory](AGENTS.md#capture-worker-daemonset). |
+| `k8shark mcp` | Serve stdio MCP. Use `--hub-token` for an authenticated hub and `--print-config` for client configuration. See the [MCP setup guide](docs/mcp.md). |
 | `k8shark version` | Print the version. |
 
 Use `--log-format=json` for structured JSON logs (default: `text`). Logs
@@ -178,15 +164,6 @@ Secrets, PVCs, ConfigMaps and custom resources. Use it only when you intend that
 full deletion: namespace/PSA labels and `kubectl get all` do not prove exclusive
 ownership. It cannot be combined with `--keep-namespace=true`. If Helm uninstall
 fails, `clean` returns the error and never attempts namespace deletion.
-
-Worker flags of note: `--demo` / `--demo-rps` (synthetic traffic, opt-in
-only), `--redis-ports` / `--valkey-ports` / `--amqp-ports` (extra ports for
-those protocols), `--capture-profile` (see below), `--capture-bodies` /
-`--body-bytes` / `--raw-bytes` / `--capture-headers` (capture depth),
-`--redact-headers` (scrub credential-bearing HTTP
-headers, on by default), `--enable-tls` / `--proc-root` (eBPF TLS capture),
-`--pcap-file` (replay a pcap file through the dissectors instead of live
-capture — offline analysis, works on any OS), `--hub-token` (hub auth).
 
 ### Capture profiles
 
@@ -223,41 +200,7 @@ the size of bodies that are captured. The broader idea of a metadata-only mode
 with a maximum retention age is tracked in
 [#70](https://github.com/pcolson-inherent/k8shark/issues/70).
 
-### Memory bounds
-
-Each worker caps its connection, DNS, MongoDB and Kafka request-pairing maps
-at 100,000 keys each. When a map fills, adding a new key evicts an arbitrary
-pending entry, so some requests may go unpaired during a burst.
-
-Two buffers also have estimated byte budgets, 32 MiB each by default:
-
-- `--pending-budget-bytes` (`worker.budgets.pendingBytes`) caps the request
-  data held while awaiting replies. A request that does not fit is reported as
-  `unpaired-request` with the reason `pending memory budget exhausted`. For
-  order-paired protocols (including HTTP, Redis, Postgres, MySQL and Memcached)
-  the whole connection stops pairing, so that a reply is never matched to the
-  wrong request.
-- `--queue-budget-bytes` (`worker.budgets.queueBytes`) caps entries waiting for
-  the hub. Like a full queue, it drops the newest entry.
-
-These are not worker RSS limits: capture/reassembly buffers, the messages
-currently being parsed, and the in-flight WebSocket batch are separate.
-
-The hub's `/metrics` reports each worker's high-water marks and refusals:
-`k8shark_worker_pending_bytes_high_water`,
-`k8shark_worker_pending_budget_drops_total`,
-`k8shark_worker_queue_bytes_high_water` and
-`k8shark_worker_queue_budget_drops_total` (the byte-budget share of
-`k8shark_worker_dropped_total`). `/api/workers` carries the same values.
-
-Hub flags of note: `--buffer` (in-memory entry ring size), `--buffer-bytes` (serialized JSON history budget; not RSS), `--api-token`
-(require a bearer token on `/api` and the WebSocket endpoints; also read from
-`$K8SHARK_API_TOKEN`), `--worker-token` / `--admin-token` (distinct
-credentials for the worker ingest channel and the mutating control endpoints;
-each falls back to the API token when unset), `--allow-origin` (extra browser
-Origins allowed on the API/WebSockets; default is same-origin only),
-`--tls-cert` / `--tls-key` (serve HTTPS/wss; the worker takes `--hub-ca` to
-verify a private-CA cert on its `wss://` hub connection).
+See the [hub and worker inventory](AGENTS.md#features-inventory) for byte budgets, API routes and worker metrics.
 
 With an API token configured, [`GET /api/coverage`](docs/observation-coverage.md)
 shows recent worker and Hubble observation evidence, independently of captured
@@ -294,8 +237,7 @@ entry retention.
 | `worker.budgets.pendingBytes` / `worker.budgets.queueBytes` | `0` (32 MiB each) | Byte caps on requests awaiting a reply and on entries queued for the hub. |
 | `worker.capture.profile` | `full` | `full` or `metadata`, see [Capture profiles](#capture-profiles). |
 | `worker.capture.*` | see values.yaml | Overrides of the profile (`captureBodies`, `rawBytes`, `headers`), body cap and header redaction (`redactHeaders`, default on). |
-| `worker.tls.enabled` | `false` | Attach eBPF uprobes to OpenSSL/boringssl to decrypt TLS traffic. Needs `hostPID` + `BPF`/`PERFMON`/`SYS_ADMIN`/`SYS_RESOURCE`/`SYS_PTRACE` and a node with BTF. |
-| `worker.tls.goTLS` | `false` | Go `crypto/tls` uprobes — not implemented yet. |
+| `worker.tls.enabled` | `false` | Read application plaintext through OpenSSL/BoringSSL uprobes. Needs `hostPID` + `BPF`/`PERFMON`/`SYS_ADMIN`/`SYS_RESOURCE`/`SYS_PTRACE` and a node with BTF. |
 | `capture.onDemand.enabled` | `true` | Keep workers stopped until a UI capture session starts; the hub stops them automatically at expiry. Set `false` for legacy always-on capture. |
 | `capture.onDemand.defaultDuration` / `maxDuration` | `15m` / `1h` | Default and bounded maximum duration for an on-demand session. |
 
@@ -348,8 +290,10 @@ Helm scheduling configuration remain GitOps-managed.
 
 A running session stops by itself after `capture.onDemand.idleTimeout`
 (default 10m) without any dashboard, API or MCP client, and while capture is
-stopped the hub also pauses its cluster-wide pod/service re-list — with
-capture off, k8shark costs nothing on the nodes.
+stopped the hub also pauses its cluster-wide pod/service re-list. The hub and
+front stay up. Check worker status, capture drops and retained time coverage
+before interpreting an empty query. The worker capture-live metric measures
+AF_PACKET activity. Demo and TLS-only workers report zero on that metric.
 
 ### Cilium network policies (Hubble)
 
@@ -359,8 +303,11 @@ helm upgrade k8shark helm/k8shark --reuse-values \
   --set cilium.hubble.relayAddress=hubble-relay.kube-system.svc.cluster.local:80
 ```
 
-The hub (not the workers) opens one gRPC stream to hubble-relay, filtered to
-PolicyVerdict and Drop events, by default only while someone is viewing.
+The hub opens one gRPC stream to hubble-relay for PolicyVerdict and Drop
+events, by default while a dashboard or API/MCP client is active. The
+**Policies** view shows observed verdict counts alongside the policy inventory.
+Entry detail can show correlated verdicts when available. Coverage depends on
+when Hubble was connected and what it observed.
 Set `cilium.hubble.alwaysOn=true` to keep streaming without viewers. It needs read
 access to `ciliumnetworkpolicies`, `ciliumclusterwidenetworkpolicies` and
 `networkpolicies` (added to its ClusterRole by the chart) for the inventory.
@@ -387,19 +334,6 @@ counters and suspected ingress hairpin detection. See the [namespace isolation
 guide](docs/namespace-isolation.md) for audit-first rollout, alerting and
 coverage limits.
 
-## Protocols dissected
-
-HTTP · DNS · Redis/Valkey (RESP2/RESP3, incl. pub/sub) · Memcached (text metadata) · Postgres · AMQP
-0-9-1 · generic TCP/UDP flows + ICMP. TLS-wrapped traffic dissects the same
-way once decrypted by the eBPF layer — dispatch there is by content-sniff
-rather than port, since the traffic has already left the network stack by
-the time it's captured.
-
-Adding a protocol is a self-contained change: a `dissect_<proto>.go` file, a
-`Protocol` constant + `Payload` fields in `pkg/api/types.go`, filter fields in
-`internal/hub/filter.go`, and a UI colour — see `AGENTS.md` for the exact
-checklist.
-
 ## Building
 
 ```bash
@@ -414,9 +348,7 @@ make bench           # hub and worker benchmarks with allocation reporting
 
 > **Live capture requires Linux.** `AF_PACKET` (and its cgo build) only exist
 > on Linux, so real capture runs in-cluster or in the Linux container build.
-> On macOS the worker builds and runs, but only ever produces demo traffic
-> when `--demo` is passed; `go build ./...` excludes the afpacket file
-> entirely on non-Linux.
+> On macOS, use `--demo` for synthetic traffic or `--pcap-file` for offline replay.
 
 ## Scope vs. Kubeshark
 
