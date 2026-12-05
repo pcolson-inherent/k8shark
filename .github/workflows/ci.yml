@@ -10,8 +10,6 @@ on:
 env:
   GO_VERSION: "1.26"
   NODE_VERSION: "22"
-  REGISTRY: ghcr.io
-  IMAGE_BASE: ghcr.io/${{ github.repository_owner }}/k8shark
 
 jobs:
   go:
@@ -305,74 +303,19 @@ jobs:
           exit-code: "1"
 
   docker:
-    name: Build & push images
     needs: [go, ui, helm-lint, e2e-kind]
-    # Only push on main / tags — PRs just build (no push, no registry auth needed).
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: read
       packages: write
-    steps:
-      - uses: actions/checkout@v7
+    uses: ./.github/workflows/publish-images.yml
 
-      - uses: docker/setup-buildx-action@v4
-
-      - uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Metadata (binary image)
-        id: meta-bin
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.IMAGE_BASE }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,format=short
-            type=semver,pattern={{version}}
-
-      - name: Build & push k8shark (hub + worker)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: build/k8shark.Dockerfile
-          push: true
-          tags: ${{ steps.meta-bin.outputs.tags }}
-          labels: ${{ steps.meta-bin.outputs.labels }}
-          platforms: linux/amd64
-          build-args: VERSION=${{ steps.meta-bin.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          # OPS-10: attach build provenance (SLSA-style attestation of how/
-          # where the image was built) and an SBOM (package inventory) to the
-          # pushed manifest, so consumers can verify origin and audit contents
-          # without re-scanning the image themselves.
-          provenance: true
-          sbom: true
-
-      - name: Metadata (front image)
-        id: meta-front
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.IMAGE_BASE }}-front
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,format=short
-            type=semver,pattern={{version}}
-
-      - name: Build & push front
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: build/front.Dockerfile
-          push: true
-          tags: ${{ steps.meta-front.outputs.tags }}
-          labels: ${{ steps.meta-front.outputs.labels }}
-          platforms: linux/amd64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          provenance: true
-          sbom: true
+  release:
+    needs: [go, ui, helm-lint, e2e-kind]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/publish-images.yml
+    with:
+      release: true
