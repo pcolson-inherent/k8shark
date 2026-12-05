@@ -189,3 +189,23 @@ prom_rules = alerts.find { |doc| doc["kind"] == "PrometheusRule" }.dig("spec", "
 check(prom_rules.map { |r| r["alert"] } == %w[K8sharkUnexpectedNamespaceCrossing K8sharkIngressHairpin], "missing isolation alerts")
 check(prom_rules.all? { |r| r["for"] == "1m" && r["expr"].include?("src_namespace, dst_namespace") && r["annotations"]["summary"].include?("{{ $labels.dst_namespace }}") },
       "alerts must retain the namespaces and have a hold time")
+
+# Connection explanations list EndpointSlices in the *target* namespace, so the
+# grant must come from the cluster-wide enrichment ClusterRole bound to the hub
+# ServiceAccount — never from the release-namespaced capture-session Role.
+def endpointslice_rules(rules)
+  (rules || []).select { |r| r.fetch("apiGroups") == ["discovery.k8s.io"] && r.fetch("resources").include?("endpointslices") }
+end
+
+[defaults, chart("--set", "capture.onDemand.enabled=true")].each do |docs|
+  role = docs.find { |doc| doc["kind"] == "ClusterRole" }
+  eps = endpointslice_rules(role.fetch("rules"))
+  check(eps.size == 1 && eps.first.fetch("resources") == ["endpointslices"] && eps.first.fetch("verbs") == ["list"],
+        "enrichment ClusterRole must grant list-only EndpointSlices")
+  binding = docs.find { |doc| doc["kind"] == "ClusterRoleBinding" && doc.dig("roleRef", "name") == role.dig("metadata", "name") }
+  check(binding && binding.dig("roleRef", "kind") == "ClusterRole" &&
+        binding.fetch("subjects").any? { |s| s["kind"] == "ServiceAccount" && s["name"] == "k8shark-hub" },
+        "EndpointSlice ClusterRole must be bound cluster-wide to the hub ServiceAccount")
+  check(docs.select { |doc| doc["kind"] == "Role" }.all? { |r| endpointslice_rules(r["rules"]).empty? },
+        "EndpointSlice RBAC must not live in a namespaced Role")
+end
