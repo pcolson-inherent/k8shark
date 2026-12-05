@@ -370,6 +370,9 @@ type Entry struct {
 	Protocol  Protocol  `json:"protocol"`
 	Timestamp time.Time `json:"timestamp"`
 	ElapsedMs int64     `json:"elapsedMs"` // request->response latency; not measured on open snapshots
+
+	// CaptureEpoch is worker-local metadata for validating queued entries.
+	CaptureEpoch uint64 `json:"-"`
 	// HTTPStreamFinal is worker queue metadata, sent in Envelope.HTTPUpdates.
 	HTTPStreamFinal bool `json:"-"`
 	// HTTPStreamRevision is assigned by the hub when an open response ends.

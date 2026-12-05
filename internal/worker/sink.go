@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pablocolson/k8shark/internal/capturescope"
 	"github.com/pablocolson/k8shark/internal/config"
 	"github.com/pablocolson/k8shark/pkg/api"
 )
@@ -55,6 +56,7 @@ const (
 // are buffered on a channel; if the hub is unreachable the buffer drops the
 // newest (incoming) entry rather than blocking capture.
 type sink struct {
+	scope    *workerScope
 	hubURL   string
 	hubToken string // bearer token sent on dial ("" = no auth)
 	node     string
@@ -205,9 +207,12 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 func (s *sink) connect(ctx context.Context) (*websocket.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, sinkConnectTimeout)
 	defer cancel()
-	var hdr http.Header
+	hdr := make(http.Header)
+	if s.scope != nil {
+		hdr.Set(capturescope.WorkerHeader, "true")
+	}
 	if s.hubToken != "" {
-		hdr = http.Header{"Authorization": {"Bearer " + s.hubToken}}
+		hdr.Set("Authorization", "Bearer "+s.hubToken)
 	}
 	conn, _, err := s.dialer.DialContext(ctx, s.hubURL, hdr)
 	if err != nil {
@@ -270,7 +275,7 @@ func (s *sink) reader(conn *websocket.Conn) {
 // grows. The first entry is always included even if it alone exceeds the
 // budget: dropping it here would lose captured traffic to make a frame smaller.
 func (s *sink) assembleBatch(first *api.Entry) ([]byte, []*api.Entry) {
-	if first == nil {
+	if first == nil || !s.entryInScope(first) {
 		return nil, nil
 	}
 	b, err := json.Marshal(first)
@@ -293,7 +298,7 @@ drain:
 	for len(entries) < sinkBatchMaxEntries && size < sinkBatchMaxBytes {
 		select {
 		case e := <-s.ch:
-			if e == nil {
+			if e == nil || !s.entryInScope(e) {
 				continue
 			}
 			eb, err := json.Marshal(e)
@@ -404,7 +409,18 @@ func (s *sink) pump(ctx context.Context, conn *websocket.Conn) {
 	}
 }
 
+func (s *sink) entryInScope(e *api.Entry) bool {
+	return s.scope == nil || s.scope.lease.Load().allows(e.CaptureEpoch, time.Now())
+}
+
 func (s *sink) writeEntries(conn *websocket.Conn, first *api.Entry, deadline time.Time) error {
+	if s.scope != nil {
+		s.scope.mu.RLock()
+		defer s.scope.mu.RUnlock()
+		if lease := s.scope.lease.Load(); lease != nil && lease.expires.Before(deadline) {
+			deadline = lease.expires
+		}
+	}
 	frame, batched := s.assembleBatch(first)
 	if len(batched) == 0 {
 		return nil

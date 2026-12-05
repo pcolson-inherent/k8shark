@@ -199,7 +199,7 @@ func (p *pipeline) kafkaComplete(key string, corrID int32, body []byte, raw *api
 		summary = "outcome partially decoded"
 	}
 	now := time.Now()
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID:          p.node + "-kafka-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolKafka,
 		Timestamp:   pend.ts,

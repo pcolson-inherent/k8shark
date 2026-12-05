@@ -240,7 +240,7 @@ func (p *pipeline) mongoComplete(key string, respTo int32, ok bool, errmsg strin
 		}
 	}
 	now := time.Now()
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID:          p.node + "-mongo-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolMongo,
 		Timestamp:   pend.ts,

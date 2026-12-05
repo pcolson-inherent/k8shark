@@ -42,10 +42,12 @@ const (
 // agnostic: each dissector enqueues a request and later completes it with a
 // response, and the pipeline pairs them FIFO per connection.
 type pipeline struct {
-	sink   *sink
-	node   string
-	nodeIP string
-	log    *slog.Logger
+	scopeEpoch  uint64
+	captureOpts Options
+	sink        *sink
+	node        string
+	nodeIP      string
+	log         *slog.Logger
 
 	seq atomic.Uint64
 
@@ -502,7 +504,7 @@ func (p *pipeline) emitUnpairedRequests(key string, reqs []*pendingReq, reason s
 }
 
 func (p *pipeline) emitUnpairedRequest(pr *pendingReq, reason string, l4 *api.L4Info) {
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: pr.protocol,
 		Timestamp: requestTimestamp(pr), Node: p.node, NodeIP: p.nodeIP,
 		Source: pr.src, Destination: pr.dst, Request: pr.req, Status: "warning",
@@ -547,7 +549,7 @@ func requestTimestamp(pr *pendingReq) time.Time {
 
 func (p *pipeline) emitPair(key string, pr *pendingReq, resp pendingResp) {
 	if resp.stream == nil {
-		p.sink.emit(p.pairedEntry(key, pr, resp))
+		p.emit(p.pairedEntry(key, pr, resp))
 		return
 	}
 	p.publishHTTPResponse(resp, func(resp pendingResp) *api.Entry {
@@ -1114,7 +1116,7 @@ func (p *pipeline) emitWSFrame(src, dst api.Endpoint, opcode byte, payload []byt
 			summary = name
 		}
 	}
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID:          p.node + "-ws-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolWS,
 		Timestamp:   time.Now(),
@@ -1351,14 +1353,14 @@ func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dn
 		entry.ElapsedMs = entry.Timestamp.Sub(pend.ts).Milliseconds()
 		entry.Timestamp, entry.Request = pend.ts, pend.req
 	}
-	p.sink.emit(entry)
+	p.emit(entry)
 }
 
 func (p *pipeline) emitDNSNoReply(pend *dnsPending, reason string) {
 	if pend.req.DNS != nil {
 		pend.req.DNS.Outcome = "no-reply"
 	}
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID: p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: api.ProtocolDNS,
 		Timestamp: pend.ts, Node: p.node, NodeIP: p.nodeIP,
 		Source: pend.src, Destination: pend.dst, Request: pend.req, Status: "warning",

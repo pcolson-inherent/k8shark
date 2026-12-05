@@ -59,6 +59,9 @@ user-visible capability.
   pending pairing state instead of mispairing.
 - **eBPF TLS capture** (`--enable-tls`): uprobes on OpenSSL/BoringSSL `SSL_read`/`SSL_write`, CO-RE, needs BTF;
   degrades to AF_PACKET-only on failure. Go `crypto/tls` not hooked yet (`--enable-go-tls` reserved).
+- **Targeted capture** (opt-in): AF_PACKET workers admit packets with a selected Kubernetes pod IP before
+  protocol processing. Selection by namespace and exact pod name uses expiring inventory from the hub.
+  See [targeted capture](docs/targeted-capture.md).
 - **Pcap replay** (`--pcap-file`): run a capture file through the dissectors, any OS.
 - **Demo feed** (`--demo`, opt-in only — never a silent fallback).
 - **Pause/resume** from the hub (closes/reopens the AF_PACKET socket); **self-restart** if a running AF_PACKET
