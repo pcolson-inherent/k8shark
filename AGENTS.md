@@ -141,6 +141,12 @@ user-visible capability.
   `/api/namespaces/flows`, capture session endpoints.
 - **Observation coverage history** (`GET /api/coverage`): bounded worker heartbeat/lifecycle and relay-wide
   Hubble evidence, with separate entry-buffer occupancy. Requires an API token; see `docs/observation-coverage.md`.
+- **Kubernetes change timeline** (`GET /api/changes`, opt-in `changes.enabled`/`--change-timeline`):
+  namespace-scoped rollout/pod lifecycle markers for a bounded `[since, until)` window, without event
+  messages or annotations. Streaming item/page/byte limits report `partial`; markers use only recorded
+  first/last observations inside the window (creation time only when no observation time is available).
+  Spanning rollups with neither observation inside are counted as `unplacedAggregates`. Requires `list`
+  on core v1 events.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
   distinct filter and view mode, slow-client drop accounting. A corrected entry is filtered on its corrected
   fields: sent again if it matches, retracted in the same live batch format if it no longer matches.
@@ -254,8 +260,8 @@ user-visible capability.
   scoped dashboard capture credential, TLS, default-on ingress NetworkPolicies and PDB, opt-in ServiceMonitor,
   priority classes, worker grace period, GOMEMLIMIT derived from limits, on-demand capture
   (`capture.onDemand.*` incl. `idleTimeout`), Hubble (`cilium.hubble.*` incl. `alwaysOn`), CrowdSec AppSec
-  (`crowdsec.appsec.*`), namespace isolation + alerts (`isolation.*`), export, `logFormat`, images from
-  `ghcr.io/pcolson-inherent`.
+  (`crowdsec.appsec.*`), namespace isolation + alerts (`isolation.*`), change timeline (`changes.*`, grants
+  `list` on events when on), export, `logFormat`, images from `ghcr.io/pcolson-inherent`.
 - **Plain manifests** (`deploy/`, kustomize) kept in sync by `make deploy-manifest-check`.
 - **CI**: Go vet/test (-race)/golangci-lint, fuzz smoke on every dissector and IFL, UI build/lint/tests, Helm
   lint + render tests (`scripts/test-helm.rb`), Trivy image scan, kind e2e smoke (demo), informational

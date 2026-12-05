@@ -230,7 +230,9 @@ func (r *resolver) get(ctx context.Context, path, accept string, out any) bool {
 }
 
 func (r *resolver) getJSON(ctx context.Context, path, accept string, out any) (int, error) {
-	return r.getJSONWithToken(ctx, path, accept, r.token, 0, out)
+	return r.getBody(ctx, path, accept, r.token, func(body io.Reader) error {
+		return json.NewDecoder(body).Decode(out)
+	})
 }
 
 func (r *resolver) getScopeJSON(ctx context.Context, path string, out any) (int, error) {
@@ -242,10 +244,22 @@ func (r *resolver) getScopeJSON(ctx context.Context, path string, out any) (int,
 		}
 		token = string(data)
 	}
-	return r.getJSONWithToken(ctx, path, "", token, 32<<20, out)
+	return r.getBody(ctx, path, "", token, func(body io.Reader) error {
+		const limit = 32 << 20
+		bounded := &io.LimitedReader{R: body, N: limit + 1}
+		dec := json.NewDecoder(bounded)
+		if err := dec.Decode(out); err != nil {
+			return err
+		}
+		if dec.Decode(new(any)) != io.EOF || bounded.N == 0 {
+			return fmt.Errorf("invalid or oversized pod inventory page")
+		}
+		return nil
+	})
 }
 
-func (r *resolver) getJSONWithToken(ctx context.Context, path, accept, token string, limit int64, out any) (int, error) {
+// getBody calls read only for a successful response and closes the body afterward.
+func (r *resolver) getBody(ctx context.Context, path, accept, token string, read func(io.Reader) error) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.api+path, nil)
 	if err != nil {
 		return 0, err
@@ -263,18 +277,7 @@ func (r *resolver) getJSONWithToken(ctx context.Context, path, accept, token str
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	if limit > 0 {
-		body := &io.LimitedReader{R: resp.Body, N: limit + 1}
-		dec := json.NewDecoder(body)
-		if err := dec.Decode(out); err != nil {
-			return resp.StatusCode, err
-		}
-		if dec.Decode(new(any)) != io.EOF || body.N == 0 {
-			return resp.StatusCode, fmt.Errorf("invalid or oversized pod inventory page")
-		}
-		return resp.StatusCode, nil
-	}
-	return resp.StatusCode, json.NewDecoder(resp.Body).Decode(out)
+	return resp.StatusCode, read(resp.Body)
 }
 
 // listPageSize bounds each list request so a big cluster is fetched in pages
