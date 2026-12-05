@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -65,10 +66,11 @@ type ref struct {
 // as internal/mcp). When not running in a cluster (no token) it is a no-op, so
 // the hub still runs in local dev — endpoints simply keep their ip:port.
 type resolver struct {
-	log    *slog.Logger
-	api    string
-	token  string
-	client *http.Client
+	tokenFile string
+	log       *slog.Logger
+	api       string
+	token     string
+	client    *http.Client
 
 	// byIP is the IP -> identity snapshot. It is only ever *replaced* wholesale
 	// by refresh (never mutated in place, so a reader can safely keep reading
@@ -139,6 +141,7 @@ func newResolver(log *slog.Logger) *resolver {
 	}
 	r.api = "https://" + net.JoinHostPort(host, port)
 	r.token = string(token)
+	r.tokenFile = saTokenPath
 	r.client = &http.Client{
 		Timeout:   10 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}},
@@ -227,6 +230,22 @@ func (r *resolver) get(ctx context.Context, path, accept string, out any) bool {
 }
 
 func (r *resolver) getJSON(ctx context.Context, path, accept string, out any) (int, error) {
+	return r.getJSONWithToken(ctx, path, accept, r.token, 0, out)
+}
+
+func (r *resolver) getScopeJSON(ctx context.Context, path string, out any) (int, error) {
+	token := r.token
+	if r.tokenFile != "" {
+		data, err := os.ReadFile(r.tokenFile)
+		if err != nil {
+			return 0, err
+		}
+		token = string(data)
+	}
+	return r.getJSONWithToken(ctx, path, "", token, 32<<20, out)
+}
+
+func (r *resolver) getJSONWithToken(ctx context.Context, path, accept, token string, limit int64, out any) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.api+path, nil)
 	if err != nil {
 		return 0, err
@@ -234,7 +253,7 @@ func (r *resolver) getJSON(ctx context.Context, path, accept string, out any) (i
 	if accept == "" {
 		accept = "application/json"
 	}
-	req.Header.Set("Authorization", "Bearer "+r.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", accept)
 	resp, err := r.client.Do(req)
 	if err != nil {
@@ -243,6 +262,17 @@ func (r *resolver) getJSON(ctx context.Context, path, accept string, out any) (i
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if limit > 0 {
+		body := &io.LimitedReader{R: resp.Body, N: limit + 1}
+		dec := json.NewDecoder(body)
+		if err := dec.Decode(out); err != nil {
+			return resp.StatusCode, err
+		}
+		if dec.Decode(new(any)) != io.EOF || body.N == 0 {
+			return resp.StatusCode, fmt.Errorf("invalid or oversized pod inventory page")
+		}
+		return resp.StatusCode, nil
 	}
 	return resp.StatusCode, json.NewDecoder(resp.Body).Decode(out)
 }

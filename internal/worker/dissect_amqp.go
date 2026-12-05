@@ -443,7 +443,7 @@ func amqpPayload(info amqpMethodInfo, summary, body string, size int) api.Payloa
 // emitAMQP emits a standalone entry oriented by the capture direction.
 func (p *pipeline) emitAMQP(c connID, req, resp api.Payload, status string) {
 	src, dst := c.endpoints()
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID:          p.node + "-amqp-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolAMQP,
 		Timestamp:   time.Now(),

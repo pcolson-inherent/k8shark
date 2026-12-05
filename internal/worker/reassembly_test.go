@@ -160,7 +160,7 @@ func TestAssemblerLifecycleActualPackets(t *testing.T) {
 }
 
 func TestReclaimWorkerAssemblerPreservesActiveStreams(t *testing.T) {
-	p := newPipeline(nil, "", "", slog.Default())
+	p := newPipeline(newSink("", "", "", slog.Default()), "", "", slog.Default())
 	var live atomic.Int64
 	var creates atomic.Uint64
 	a := newWorkerAssembler(p, &live, &creates)
@@ -172,7 +172,7 @@ func TestReclaimWorkerAssemblerPreservesActiveStreams(t *testing.T) {
 }
 
 func TestReclaimWorkerAssemblerRotatesWhenIdle(t *testing.T) {
-	p := newPipeline(nil, "", "", slog.Default())
+	p := newPipeline(newSink("", "", "", slog.Default()), "", "", slog.Default())
 	var live atomic.Int64
 	var creates atomic.Uint64
 	a := newWorkerAssembler(p, &live, &creates)
@@ -184,7 +184,7 @@ func TestReclaimWorkerAssemblerRotatesWhenIdle(t *testing.T) {
 }
 
 func TestNewWorkerAssemblerKeepsReassemblyBounds(t *testing.T) {
-	p := newPipeline(nil, "", "", slog.Default())
+	p := newPipeline(newSink("", "", "", slog.Default()), "", "", slog.Default())
 	var live atomic.Int64
 	var creates atomic.Uint64
 	a := newWorkerAssembler(p, &live, &creates)

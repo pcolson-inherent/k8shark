@@ -42,7 +42,7 @@ func afpacketComputeSize(targetMB, snaplen, pageSize int) (frameSize, blockSize,
 	return frameSize, blockSize, numBlocks
 }
 
-func newLive(iface string, snaplen int, ports Ports, log *slog.Logger) (PacketSource, error) {
+func newLive(iface string, snaplen int, ports Ports, log *slog.Logger, admit func(gopacket.Packet) bool) (PacketSource, error) {
 	frameSize, blockSize, numBlocks := afpacketComputeSize(48, snaplen, os.Getpagesize())
 	opts := []interface{}{
 		afpacket.OptFrameSize(frameSize),
@@ -76,13 +76,17 @@ func newLive(iface string, snaplen int, ports Ports, log *slog.Logger) (PacketSo
 
 	src := gopacket.NewPacketSource(tp, layers.LayerTypeEthernet)
 	src.NoCopy = true
+	queueSize := 1000
+	if admit != nil {
+		queueSize = 0
+	}
 	l := &liveSource{
-		tp: tp, ch: make(chan gopacket.Packet, 1000),
+		tp: tp, ch: make(chan gopacket.Packet, queueSize),
 		stop: make(chan struct{}), done: make(chan struct{}),
 	}
 	go func() {
 		defer close(l.done)
-		if err := streamLivePackets(src, l.ch, l.stop); err != nil {
+		if err := streamLivePackets(src, l.ch, l.stop, admit); err != nil {
 			log.Error("AF_PACKET read failed", "err", err)
 		}
 	}()
@@ -91,7 +95,7 @@ func newLive(iface string, snaplen int, ports Ports, log *slog.Logger) (PacketSo
 
 // Use NextPacket so terminal read errors end the capture, and so a paused
 // consumer can stop the ring reader even while its output queue is full.
-func streamLivePackets(src *gopacket.PacketSource, out chan<- gopacket.Packet, stop <-chan struct{}) error {
+func streamLivePackets(src *gopacket.PacketSource, out chan<- gopacket.Packet, stop <-chan struct{}, admit func(gopacket.Packet) bool) error {
 	defer close(out)
 	for {
 		select {
@@ -105,6 +109,9 @@ func streamLivePackets(src *gopacket.PacketSource, out chan<- gopacket.Packet, s
 				continue
 			}
 			return err
+		}
+		if admit != nil && !admit(pkt) {
+			continue
 		}
 		select {
 		case out <- pkt:

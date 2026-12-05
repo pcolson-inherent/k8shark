@@ -780,7 +780,7 @@ func redisMessage(v respVal, tag string) bool {
 
 func (p *pipeline) emitRedisPush(src, dst api.Endpoint, v respVal, proto api.Protocol) {
 	kind, payload := redisPushDesc(v)
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID:          p.node + "-push-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    proto,
 		Timestamp:   time.Now(),

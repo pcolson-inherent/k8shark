@@ -211,6 +211,12 @@ spec:
           imagePullPolicy: {{ include "k8shark.imagePullPolicy" . }}
           args:
             - hub
+            {{- with .Values.capture.target.namespaces }}
+            - {{ printf "--capture-namespaces=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- with .Values.capture.target.podName }}
+            - {{ printf "--capture-pod=%s" . | quote }}
+            {{- end }}
             - --port={{ .Values.hub.port }}
             - --log-level={{ .Values.logLevel }}
             {{- with include "k8shark.logFormatArg" . }}

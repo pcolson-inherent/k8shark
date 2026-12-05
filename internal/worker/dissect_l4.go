@@ -449,7 +449,7 @@ func (p *pipeline) handleICMPv6(netFlow gopacket.Flow, icmp *layers.ICMPv6, leng
 // emitICMPEntry builds and emits the api.Entry shared by the ICMPv4/ICMPv6
 // handlers — everything but the type-code decoding is identical.
 func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length int, ts time.Time, desc, status string) {
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID:          p.node + "-icmp-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolICMP,
 		Timestamp:   ts,
@@ -527,7 +527,7 @@ func (p *pipeline) emitFlow(f *flowState, reason string) {
 	if f.rstSeen {
 		status = "error"
 	}
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID:          p.node + "-l4-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    f.proto,
 		Timestamp:   f.firstSeen,
