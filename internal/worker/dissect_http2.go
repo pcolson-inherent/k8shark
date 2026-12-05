@@ -42,7 +42,7 @@ type h2Direction struct {
 
 type h2Pair struct {
 	p     *pipeline
-	key   string
+	key   connTuple
 	first connID
 	// joined is guarded by pipeline.h2Mu; sealedSolo is set before closing
 	// the lone direction's reader.
@@ -110,7 +110,7 @@ func (d *h2Direction) finish() {
 		}
 	}
 	if (c.ended[0] && c.ended[1]) || c.sealedSolo.Load() {
-		c.streams = nil
+		c.clearStreamsLocked()
 		if c.reserved {
 			<-c.p.h2Slots
 		}
@@ -164,7 +164,7 @@ func (c *h2Pair) stopLocked(reason string) {
 			c.emit(id, s, "incomplete", reason)
 		}
 	}
-	c.streams = nil
+	c.clearStreamsLocked()
 }
 
 func (p *pipeline) sniffH2C(br *bufio.Reader, wire *httpWireReader) bool {
@@ -503,6 +503,7 @@ type h2Stream struct {
 	grpcStatus        *int
 	hasGRPCStatus     bool
 	resetCode         *uint32
+	charge            int
 }
 
 // Access to stream state and emission is serialized per connection, never
@@ -533,9 +534,13 @@ func (c *h2Pair) handleHeaders(id uint32, client bool, h h2Headers, eos bool, st
 		if h.pseudo&h2Authority == 0 {
 			host = h.host
 		}
-		s.request = &h2Message{start: start, payload: api.Payload{
+		req := api.Payload{
 			Method: h.method, Host: host, Path: h.path, ContentType: h.mediaType, Summary: strings.TrimSpace(h.method + " " + h.path),
-		}}
+		}
+		if !c.chargeStream(s, pendingOverhead+payloadBytes(&req)) {
+			return false
+		}
+		s.request = &h2Message{start: start, payload: req}
 		c.p.markL7(c.key)
 		if eos {
 			s.request.ended, s.request.end = true, end
@@ -566,9 +571,13 @@ func (c *h2Pair) handleHeaders(id uint32, client bool, h h2Headers, eos bool, st
 		return false
 	}
 	if s.response == nil && s.resetCode == nil && h.pseudo == h2Status {
-		s.response = &h2Message{start: start, payload: api.Payload{
+		resp := api.Payload{
 			StatusCode: h.status, ContentType: h.mediaType, Summary: strings.TrimSpace(strconv.Itoa(h.status) + " " + http.StatusText(h.status)),
-		}}
+		}
+		if !c.chargeStream(s, pendingOverhead+payloadBytes(&resp)) {
+			return false
+		}
+		s.response = &h2Message{start: start, payload: resp}
 	} else if s.response == nil || s.response.ended || s.resetCode != nil || h.pseudo != 0 || !eos {
 		c.stopLocked("invalid HTTP/2 response headers or trailers")
 		return false
@@ -589,9 +598,36 @@ func (c *h2Pair) stream(id uint32) *h2Stream {
 			return nil
 		}
 		s = &h2Stream{}
+		if !c.chargeStream(s, pendingOverhead) {
+			return nil
+		}
 		c.streams[id] = s
 	}
 	return s
+}
+
+// The pair lock protects stream charges; pipeline.mu protects the worker's
+// shared pending budget. No pipeline.mu holder enters an HTTP/2 pair.
+func (c *h2Pair) chargeStream(s *h2Stream, n int) bool {
+	c.p.mu.Lock()
+	ok := c.p.reservePendingLocked(n)
+	if ok {
+		s.charge += n
+	}
+	c.p.mu.Unlock()
+	if !ok {
+		c.stopLocked(pairingBudget)
+	}
+	return ok
+}
+
+func (c *h2Pair) clearStreamsLocked() {
+	c.p.mu.Lock()
+	for _, s := range c.streams {
+		c.p.releasePendingLocked(&s.charge)
+	}
+	c.p.mu.Unlock()
+	c.streams = nil
 }
 
 func (c *h2Pair) handleFrame(frame h2Frame, client bool, end time.Time) bool {
@@ -678,6 +714,7 @@ func (c *h2Pair) maybeEmit(id uint32, s *h2Stream) {
 
 func (c *h2Pair) emit(id uint32, s *h2Stream, outcome, reason string) {
 	delete(c.streams, id)
+	c.p.releasePending(&s.charge)
 	detail := &api.HTTP2Detail{StreamID: id, Outcome: outcome, Reason: reason, ResetCode: s.resetCode}
 	req := s.request.payload
 	req.HTTP = &api.HTTPDetail{Version: h2Version, ContentType: req.ContentType}
@@ -740,7 +777,7 @@ func (c *h2Pair) emit(id uint32, s *h2Stream, outcome, reason string) {
 		e.Status = "warning"
 	}
 	c.p.markL7(c.key)
-	c.p.sink.emit(e)
+	c.p.emit(e)
 }
 
 func isGRPCMediaType(media string) bool {

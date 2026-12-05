@@ -25,6 +25,15 @@ const (
 	DefaultBodyCaptureBytes = 4096 // max L7 body snippet per direction
 	DefaultRawCaptureBytes  = 2048 // max raw bytes hex-dumped per direction
 	DefaultHeaderHexBytes   = 128  // L2/L3/L4 header dump cap
+
+	// Worker byte budgets, sized for the chart's 512 MiB memory limit. The
+	// other large consumers are the 48 MiB AF_PACKET ring, about 95 MB of TCP
+	// reassembly pages and, with --enable-tls, a 64 MiB TLS queue: some
+	// 200 MiB. These two add 64 MiB of live heap, which Go's default GOGC can
+	// double before collecting, leaving over 150 MiB for flow accounting,
+	// goroutines and the runtime.
+	DefaultPendingBudgetBytes = 32 << 20 // request data awaiting a reply
+	DefaultQueueBudgetBytes   = 32 << 20 // entries queued for the hub
 )
 
 // Version is overridden at build time via -ldflags. Defaults to a dev marker.

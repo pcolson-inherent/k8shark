@@ -62,6 +62,7 @@ func (w *h2TestWire) headers(id uint32, end, split bool, fields ...string) strin
 type h2TestCapture struct {
 	a                    *tcpassembly.Assembler
 	s                    *sink
+	p                    *pipeline
 	start                time.Time
 	netFlow, transport   gopacket.Flow
 	clientSeq, serverSeq uint32
@@ -76,7 +77,7 @@ func newH2TestCapture(t *testing.T) *h2TestCapture {
 	a := newWorkerAssembler(p, nil, nil)
 	t.Cleanup(func() { a.FlushAll() })
 	c := &h2TestCapture{
-		a: a, s: s, start: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		a: a, s: s, p: p, start: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
 		netFlow:   gopacket.NewFlow(layers.EndpointIPv4, net.IPv4(10, 0, 0, 1), net.IPv4(10, 0, 0, 2)),
 		transport: gopacket.NewFlow(layers.EndpointTCPPort, layers.NewTCPPortEndpoint(1234).Raw(), layers.NewTCPPortEndpoint(8080).Raw()),
 		clientSeq: 11, serverSeq: 21,
@@ -123,6 +124,9 @@ func TestH2CInterleavedStreamsWithDirectionalHPACK(t *testing.T) {
 	c.send(true, 60, srv.headers(1, true, true, "grpc-status", "0", "custom-bin", "SECRET-metadata"))
 
 	entries := drain(c.s)
+	if n := pendingBytesNow(c.p); n != 0 {
+		t.Errorf("completed streams retained %d pending bytes", n)
+	}
 	if len(entries) != 2 || entries[0].HTTP2 == nil || entries[1].HTTP2 == nil {
 		t.Fatalf("want two multiplexed HTTP/2 results, got %+v", entries)
 	}
@@ -225,6 +229,12 @@ func TestH2CStopsAfterLossOrInvalidFraming(t *testing.T) {
 			tt.stop(c, cli, srv)
 			c.send(true, 40, srv.headers(1, true, false, ":status", "200"))
 			got := drain(c.s)
+			if n := pendingBytesNow(c.p); n != 0 {
+				t.Errorf("quarantined connection retained %d bytes", n)
+			}
+			if tt.name == "gap" && c.s.tcpLossEvents.Load() != 1 {
+				t.Error("HTTP/2 lost the common TCP gap counter")
+			}
 			if len(got) != 1 || got[0].HTTP2 == nil || got[0].HTTP2.Outcome != "incomplete" ||
 				got[0].HTTP2.Reason != tt.reason || got[0].StatusCode != 0 ||
 				got[0].Pairing != api.PairingUnpairedRequest || got[0].Request.Path != "/started" {
@@ -249,6 +259,45 @@ func TestH2CStreamBudget(t *testing.T) {
 		if e.HTTP2.Outcome != "incomplete" || e.HTTP2.Reason != "HTTP/2 in-flight stream limit exceeded" || e.StatusCode != 0 {
 			t.Fatalf("wrong outcome at in-flight stream cap: %+v", e)
 		}
+	}
+}
+
+func TestH2CSharesPendingBudgetWithOtherProtocols(t *testing.T) {
+	c := newH2TestCapture(t)
+	c.p.mu.Lock()
+	c.p.pendingBudget = 3*pendingOverhead + 128
+	c.p.mu.Unlock()
+	cli, srv := c.prefaces()
+	c.send(false, 10, cli.headers(1, true, false, ":method", "GET", ":scheme", "http", ":path", "/waiting"))
+	if pendingBytesNow(c.p) == 0 {
+		t.Fatal("HTTP/2 request was not charged while awaiting a response")
+	}
+	c.p.enqueueRequest(connTuple{}, api.ProtocolRedis, api.Payload{Summary: "PING"}, api.Endpoint{}, api.Endpoint{})
+	c.send(true, 20, srv.headers(1, true, false, ":status", "200"))
+	got := drain(c.s)
+	if len(got) != 1 || got[0].HTTP2 == nil || got[0].HTTP2.Outcome != "incomplete" ||
+		got[0].HTTP2.Reason != pairingBudget || got[0].StatusCode != 0 {
+		t.Fatalf("shared budget pressure did not stop HTTP/2 pairing: %+v", got)
+	}
+	if n := pendingBytesNow(c.p); n != int64(pendingOverhead+len("PING")) {
+		t.Fatalf("retirement left %d bytes (want only the Redis request)", n)
+	}
+	if s := c.s.stats(); s.PendingBudgetDrops != 1 || s.PendingBytesHighWater > uint64(c.p.pendingBudget) {
+		t.Fatalf("unexpected accounting under pressure: %+v", s)
+	}
+}
+
+func TestH2CReleasesResponseOnlyStateOnEOF(t *testing.T) {
+	c := newH2TestCapture(t)
+	_, srv := c.prefaces()
+	c.send(true, 10, srv.headers(1, true, false, ":status", "200"))
+	if pendingBytesNow(c.p) == 0 {
+		t.Fatal("response-first state was not charged to the pending budget")
+	}
+	c.a.FlushAll()
+	waitForBool(t, func() bool { return pendingBytesNow(c.p) == 0 }, true, "HTTP/2 response-only state released")
+	if got := drain(c.s); len(got) != 0 {
+		t.Fatalf("response-only state became a request/response pair: %+v", got)
 	}
 }
 

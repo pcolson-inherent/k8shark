@@ -315,6 +315,7 @@ table.traffic thead th[aria-sort] { color: var(--accent); }
   font-size: 12px; color: var(--text); cursor: pointer;
 }
 .col-picker-item:hover { background: var(--suggest-hover-bg); }
+.export-note { left: auto; right: 0; width: 260px; padding: 8px 10px; font-size: 12px; color: var(--text-faint); }
 .col-pin { width: 30px; text-align: center; }
 .col-pin input { cursor: pointer; }
 
@@ -739,3 +740,10 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 .traffic-diff-table .num {
   white-space: nowrap;
 }
+
+.explain-error {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.explain-error h3 { font-size: 13px; margin: 12px 0 4px; }
+.explain-error p { font-size: 12px; margin: 6px 0; }

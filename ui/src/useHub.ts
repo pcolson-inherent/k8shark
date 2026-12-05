@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { invalidateDetail, skipPausedFrame } from "./entryDetail";
 import { trafficParams, type HistoricalRange } from "./query";
 import type { Entry, EntryRef, Envelope, Stats, StatsPoint } from "./types";
 
@@ -21,10 +22,12 @@ const HIDDEN_FLUSH_INTERVAL_MS = 250;
 
 // wsURL builds the hub WebSocket URL from the current origin. Works behind
 // nginx (in-cluster) and behind the vite dev proxy (local).
+// view=compact asks for table rows instead of full entries; a hub that predates
+// it ignores the parameter and keeps sending full entries.
 function wsURL(filter: string): string {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const q = filter ? `?filter=${encodeURIComponent(filter)}` : "";
-  return `${proto}//${location.host}/ws${q}`;
+  const q = filter ? `&filter=${encodeURIComponent(filter)}` : "";
+  return `${proto}//${location.host}/ws?view=compact${q}`;
 }
 
 export interface HubState {
@@ -262,6 +265,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       const seq = e.seq ?? 0;
       if (e.rev && seq <= clearedSeqRef.current) continue;
       maxSeqRef.current = Math.max(maxSeqRef.current, seq);
+      removedRef.current.delete(e.id);
       bufRef.current.push(e);
     }
     scheduleFlush();
@@ -299,6 +303,13 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     };
     ws.onmessage = (ev) => {
       if (wsRef.current !== ws) return;
+      if (pausedRef.current) {
+        const skipped = skipPausedFrame(ev.data);
+        if (skipped !== null) {
+          setPausedCount((c) => c + skipped);
+          return;
+        }
+      }
       let msg: Envelope;
       try {
         msg = JSON.parse(ev.data);
@@ -319,10 +330,13 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
           return next;
         });
       } else if (msg.type === "entry" && msg.entry) {
+        invalidateDetail(msg.entry.id);
         receive([msg.entry]);
       } else if (msg.type === "entryBatch") {
-        // A batch is equivalent to its entries arriving as individual frames,
-        // oldest first — feed them through the same buffer/pause path.
+        const invalidated = new Set((msg.entries ?? []).map((e) => e.id));
+        for (const id of msg.removedIds ?? []) invalidated.add(id);
+        for (const ref of msg.retracted ?? []) invalidated.add(ref.id);
+        for (const id of invalidated) invalidateDetail(id);
         if (msg.entries?.length) receive(msg.entries);
         if (msg.retracted?.length) {
           retract(msg.retracted);

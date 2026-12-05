@@ -43,6 +43,7 @@ func drain(s *sink) []*api.Entry {
 	for {
 		select {
 		case e := <-s.ch:
+			s.dequeued(e)
 			out = append(out, e)
 		default:
 			return out
@@ -1637,7 +1638,7 @@ func TestTCPLossPurgesPendingAndCounts(t *testing.T) {
 }
 
 // pendingCount reports how many requests are still awaiting a response on key.
-func pendingCount(p *pipeline, key string) int {
+func pendingCount(p *pipeline, key connTuple) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if cs := p.conns[key]; cs != nil {

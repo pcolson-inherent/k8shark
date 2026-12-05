@@ -175,7 +175,7 @@ func (p *pipeline) consumeRedisID(c connID, r io.Reader, isRequest bool, proto a
 // Only the reply reader advances connection state. A confirmation group keeps
 // the same FIFO head until complete; it must never pop a different request if
 // capture loss or eviction invalidates that head in the meantime.
-func (p *pipeline) redisPending(key string) (*pendingReq, string) {
+func (p *pipeline) redisPending(key connTuple) (*pendingReq, string) {
 	for attempt := 0; ; attempt++ {
 		p.mu.Lock()
 		if reason := p.unsyncedLocked(key); reason != "" {
@@ -200,7 +200,7 @@ func (p *pipeline) redisPending(key string) (*pendingReq, string) {
 	}
 }
 
-func (p *pipeline) takeRedisPending(key string, pr *pendingReq) string {
+func (p *pipeline) takeRedisPending(key connTuple, pr *pendingReq) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if reason := p.unsyncedLocked(key); reason != "" {
@@ -212,12 +212,13 @@ func (p *pipeline) takeRedisPending(key string, pr *pendingReq) string {
 	}
 	cs.reqs[0] = nil
 	cs.reqs = cs.reqs[1:]
+	p.releasePendingLocked(&pr.charge)
 	return ""
 }
 
 const redisPairingGap = "incomplete Redis subscription reply"
 
-func (p *pipeline) invalidateRedisPairing(key string) string {
+func (p *pipeline) invalidateRedisPairing(key connTuple) string {
 	p.mu.Lock()
 	cs := p.conns[key]
 	if cs == nil {

@@ -5,6 +5,7 @@ import type { ErrorCluster, ErrorClustersResponse } from "../types";
 import { usePollingJson } from "../usePollingJson";
 import { BaselineControl, type Baseline } from "./BaselineControl";
 import { InvestigationStatus } from "./InvestigationStatus";
+import { ExplainConnection } from "./ExplainConnection";
 
 const RANKS = [
   { key: "count", label: "Count" },
@@ -48,6 +49,7 @@ export function FailuresView({ filter, range, onExamples }: {
 
   return (
     <section className="top-view" aria-label="Failures">
+      <ExplainConnection range={range} />
       <div className="top-controls">
         <BaselineControl value={baseline} previous={() => precedingRange(range ?? trailingRange(DEFAULT_LIVE_MINUTES))}
           onChange={setBaseline} allowNone />

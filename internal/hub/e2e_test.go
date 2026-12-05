@@ -94,6 +94,9 @@ func TestE2EH2CReplayToHub(t *testing.T) {
 	s := New(log, Options{})
 	ts := httptest.NewServer(s.handler())
 	defer ts.Close()
+	compact := dialWS(t, wsURL(ts.URL, "/ws?view=compact"), nil)
+	defer compact.Close()
+	waitFronts(t, s, 1)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -135,6 +138,19 @@ func TestE2EH2CReplayToHub(t *testing.T) {
 	if len(missing) != 1 || missing[0].Request.Path != "/test.Store/Next" || missing[0].Status != "" ||
 		missing[0].HTTP2.GRPC.Status != nil || missing[0].HTTP2.StreamID != 3 {
 		t.Fatalf("pcap EOF must not invent a response or status: %+v", missing)
+	}
+	rows := make(map[string]*api.Entry)
+	for len(rows) < 2 {
+		batch, _ := readBatch(t, compact)
+		for _, row := range batch.Entries {
+			rows[row.ID] = row
+		}
+	}
+	if row := rows[missing[0].ID]; row == nil || !row.Compact || !row.LatencyUnknown || row.HTTP2 != nil {
+		t.Fatalf("compact cursor lost unknown latency or kept full HTTP/2 detail: %+v", row)
+	}
+	if row := rows[ok[0].ID]; row == nil || row.LatencyUnknown || row.ElapsedMs != 15 {
+		t.Fatalf("compact cursor lost measured latency: %+v", row)
 	}
 }
 
@@ -220,40 +236,65 @@ func TestE2EHTTPStreamCompletionReplacesRowAndUpdatesLiveFilters(t *testing.T) {
 	defer all.Close()
 	openOnly := dialWS(t, wsURL(ts.URL, "/ws?filter="+url.QueryEscape(`http.response.bodyState == open`)), nil)
 	defer openOnly.Close()
+	compact := dialWS(t, wsURL(ts.URL, "/ws?view=compact"), nil)
+	defer compact.Close()
+	compactOpenOnly := dialWS(t, wsURL(ts.URL, "/ws?view=compact&filter="+url.QueryEscape(`http.response.bodyState == open`)), nil)
+	defer compactOpenOnly.Close()
+	waitFronts(t, s, 4)
 
-	readBatch := func(conn *websocket.Conn) api.Envelope {
-		t.Helper()
-		for {
-			env := readEnvelope(t, conn)
-			if env.Type == api.MsgEntryBatch {
-				return env
-			}
-		}
-	}
 	writeEnvelope(t, worker, api.Envelope{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}})
 	open := httpEntry("stream")
 	open.Node, open.StatusCode = "node-a", 200
-	open.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyOpen, ObservedBytes: new(int64(0))}
+	open.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyOpen, TTFBMs: 42, ObservedBytes: new(int64(0))}
 	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntry, Entry: open})
-	original := readBatch(all).Entries
-	filtered := readBatch(openOnly).Entries
+	originalBatch, _ := readBatch(t, all)
+	filteredBatch, _ := readBatch(t, openOnly)
+	original, filtered := originalBatch.Entries, filteredBatch.Entries
 	if len(original) != 1 || len(filtered) != 1 || !original[0].HTTPResponseOpen() || filtered[0].ID != open.ID {
 		t.Fatalf("want the open row in both feeds, got %+v and %+v", original, filtered)
+	}
+	for _, viewer := range []*websocket.Conn{compact, compactOpenOnly} {
+		batch, _ := readBatch(t, viewer)
+		if batch.Count != 1 || len(batch.Entries) != 1 || !batch.Entries[0].HTTPResponseOpen() ||
+			batch.Entries[0].Response.HTTP.TTFBMs != 42 || batch.Entries[0].Response.HTTP.ObservedBytes != nil {
+			t.Fatalf("want only open-state and TTFB on the compact row, got %+v", batch)
+		}
+		assertRow(t, batch.Entries[0])
 	}
 	final := *open
 	final.ElapsedMs = 1234
 	final.Response.Body = "event captured"
-	final.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyComplete, ObservedBytes: new(int64(14))}
+	final.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyComplete, TTFBMs: 42, ObservedBytes: new(int64(14))}
 	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntryBatch, HTTPUpdates: []*api.Entry{&final, &final}})
-	updated := readBatch(all).Entries
+	updatedBatch, _ := readBatch(t, all)
+	updated := updatedBatch.Entries
 	if len(updated) != 1 || updated[0].ID != open.ID || updated[0].Seq != original[0].Seq ||
 		updated[0].Rev != 1 || updated[0].HTTPResponseOpen() || !updated[0].HTTPStreamRevision || updated[0].ElapsedMs != 1234 {
 		t.Fatalf("want one same-sequence correction, got %+v", updated)
 	}
 	ref := api.EntryRef{ID: open.ID, Seq: original[0].Seq, Rev: 1}
-	if batch := readBatch(openOnly); len(batch.Entries) != 0 || len(batch.RemovedIDs) != 1 ||
+	if batch, _ := readBatch(t, openOnly); len(batch.Entries) != 0 || len(batch.RemovedIDs) != 1 ||
 		batch.RemovedIDs[0] != open.ID || len(batch.Retracted) != 1 || batch.Retracted[0] != ref {
 		t.Fatalf("open-only subscriber should remove the completed entry, got %+v", batch)
+	}
+	batch, _ := readBatch(t, compact)
+	if batch.Count != 1 || batch.Captures == nil || *batch.Captures != 0 || len(batch.Entries) != 1 ||
+		batch.Entries[0].Rev != 1 || !batch.Entries[0].HTTPStreamRevision ||
+		batch.Entries[0].Seq != original[0].Seq || batch.Entries[0].ElapsedMs != 1234 ||
+		batch.Entries[0].Response.HTTP.BodyState != api.HTTPBodyComplete || batch.Entries[0].Response.HTTP.TTFBMs != 42 {
+		t.Fatalf("want a same-sequence compact completion, got %+v", batch)
+	}
+	assertRow(t, batch.Entries[0])
+	if batch, _ := readBatch(t, compactOpenOnly); batch.Count != 0 || len(batch.Entries) != 0 ||
+		len(batch.RemovedIDs) != 1 || batch.RemovedIDs[0] != open.ID || len(batch.Retracted) != 1 || batch.Retracted[0] != ref {
+		t.Fatalf("compact open-only subscriber should retract the completed entry, got %+v", batch)
+	}
+	replayed := dialWS(t, wsURL(ts.URL, "/ws?view=compact"), nil)
+	defer replayed.Close()
+	if replay, _ := readBatch(t, replayed); replay.Captures == nil || *replay.Captures != 0 ||
+		len(replay.Entries) != 1 || !replay.Entries[0].HTTPStreamRevision ||
+		replay.Entries[0].Response.HTTP.BodyState != api.HTTPBodyComplete || replay.Entries[0].Response.Body != "" {
+		t.Fatalf("compact replay did not use the completed revision, got %+v", replay)
 	}
 	readAPI := func(path string, value any) {
 		t.Helper()
@@ -280,6 +321,12 @@ func TestE2EHTTPStreamCompletionReplacesRowAndUpdatesLiveFilters(t *testing.T) {
 	readAPI("/api/entries?filter="+url.QueryEscape(`http.response.bodyState == complete`), &entries)
 	if len(entries) != 1 || entries[0].Response.Body != final.Response.Body {
 		t.Errorf("REST needs the final body only: %+v", entries)
+	}
+	var detail api.Entry
+	readAPI("/api/entry/"+open.ID, &detail)
+	if detail.Compact || !detail.HTTPStreamRevision || detail.Response.Body != final.Response.Body ||
+		detail.Seq != original[0].Seq || detail.Response.HTTP.ObservedBytes == nil || *detail.Response.HTTP.ObservedBytes != 14 {
+		t.Fatalf("full detail lost the completed body or its metadata: %+v", detail)
 	}
 }
 

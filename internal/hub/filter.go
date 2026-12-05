@@ -832,10 +832,7 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Pairing }
 	case "elapsedms", "elapsed", "latency":
 		return func(e *api.Entry) string {
-			if e.Pairing != "" || e.HTTPResponseOpen() {
-				return ""
-			}
-			if e.LatencyUnknown {
+			if !e.HasLatency() {
 				return ""
 			}
 			return strconv.FormatInt(e.ElapsedMs, 10)

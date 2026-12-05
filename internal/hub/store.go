@@ -26,6 +26,10 @@ type store struct {
 	// feeds the WS fan-out and history replay so neither ever re-marshals.
 	raw [][]byte
 
+	// rows caches each slot's compact JSON, filled on demand (see rowJSON).
+	rows  []cachedRow
+	rowMu sync.Mutex
+
 	// byID indexes live buffer entries for O(1) get(). Kept in sync with buf:
 	// an entry is added on write and removed when its slot is overwritten.
 	byID map[string]int
@@ -88,6 +92,7 @@ func newStore(capacity int, budgets ...int64) *store {
 	return &store{
 		buf:        make([]*api.Entry, capacity),
 		raw:        make([][]byte, capacity),
+		rows:       make([]cachedRow, capacity),
 		capacity:   capacity,
 		byteBudget: budget,
 		byID:       map[string]int{},
@@ -145,6 +150,7 @@ func (s *store) add(e *api.Entry) []byte {
 			delete(s.byID, old.ID)
 		}
 		s.retainedBytes -= int64(len(s.raw[s.next]))
+		s.dropRow(s.next)
 	} else {
 		s.live++
 	}
@@ -180,6 +186,7 @@ func (s *store) enforceByteBudget() {
 			}
 		}
 		s.retainedBytes -= int64(len(s.raw[oldest]))
+		s.dropRow(oldest)
 		s.buf[oldest] = nil
 		s.raw[oldest] = nil
 		s.live--
@@ -245,6 +252,7 @@ func (s *store) swap(prev, updated *api.Entry, raw []byte) (swapped, retry bool)
 	}
 	s.retainedBytes += int64(len(raw) - len(s.raw[idx]))
 	s.buf[idx], s.raw[idx] = updated, raw
+	s.dropRow(idx)
 	s.enforceByteBudget()
 	return s.buf[idx] == updated, false
 }

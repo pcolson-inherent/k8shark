@@ -23,9 +23,17 @@ func workerCmd() *cobra.Command {
 			if opts.HubToken == "" {
 				opts.HubToken = os.Getenv("K8SHARK_API_TOKEN")
 			}
+			if err := opts.ApplyCaptureProfile(cmd.Flags().Changed); err != nil {
+				log.Error("invalid capture options", "err", err)
+				return err
+			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return worker.Run(ctx, log, opts)
+			if err := worker.Run(ctx, log, opts); err != nil {
+				log.Error("worker failed", "err", err)
+				return err
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&opts.HubURL, "hub", "ws://localhost:8898/ws/worker", "hub worker WebSocket URL")
@@ -42,11 +50,15 @@ func workerCmd() *cobra.Command {
 	cmd.Flags().IntSliceVar(&opts.AMQPPorts, "amqp-ports", nil, "extra AMQP 0-9-1 ports (in addition to 5672)")
 	cmd.Flags().IntSliceVar(&opts.MemcachedPorts, "memcached-ports", nil, "extra Memcached text ports (in addition to 11211)")
 	cmd.Flags().IntSliceVar(&opts.HTTPPorts, "http-ports", nil, "extra TCP ports to admit through the kernel capture filter for HTTP traffic (in addition to 80/8080); userspace already dissects HTTP on any unclaimed port, this only unblocks the kernel filter")
+	cmd.Flags().StringVar(&opts.CaptureProfile, "capture-profile", worker.ProfileFull, "full, or metadata: no bodies, raw samples or header dump, essential headers only, no stored values; explicit capture flags override it")
+	cmd.Flags().StringVar(&opts.CaptureHeaders, "capture-headers", "", "HTTP headers to keep: all or essential (default: all, or essential with --capture-profile=metadata)")
 	cmd.Flags().BoolVar(&opts.CaptureBodies, "capture-bodies", true, "capture and store request/response bodies")
 	cmd.Flags().BoolVar(&opts.RedactHeaders, "redact-headers", true, "scrub credential-bearing HTTP header values (authorization, cookie, ...), sensitive query params (token, api_key, ...) and RESP auth command args (AUTH, HELLO, CONFIG SET requirepass); also masks those plus Postgres/MySQL/AMQP/Kafka/Mongo auth credentials in the raw view — use --raw-bytes=-1 to drop raw capture entirely")
 	cmd.Flags().BoolVar(&opts.RedactPGParams, "redact-pg-params", false, "replace all Postgres Bind parameter values with [REDACTED], and mask them in the raw view (all-or-nothing: bind params carry no name to redact selectively)")
 	cmd.Flags().IntVar(&opts.BodyBytes, "body-bytes", 0, "max body bytes per direction (0=default 4096)")
 	cmd.Flags().IntVar(&opts.RawBytes, "raw-bytes", 0, "max raw bytes hex-dumped per direction (0=default 2048, <0 disables)")
+	cmd.Flags().Int64Var(&opts.PendingBudgetBytes, "pending-budget-bytes", 0, "max bytes of request data held while awaiting replies; a connection that exceeds it is reported unpaired (0=default 32 MiB)")
+	cmd.Flags().Int64Var(&opts.QueueBudgetBytes, "queue-budget-bytes", 0, "max bytes of entries queued for the hub; newer entries are dropped beyond it (0=default 32 MiB)")
 	cmd.Flags().BoolVar(&opts.EnableTLS, "enable-tls", false, "attach eBPF uprobes to OpenSSL/boringssl to capture decrypted TLS traffic (linux only)")
 	cmd.Flags().BoolVar(&opts.EnableGoTLS, "enable-go-tls", false, "attach eBPF uprobes to Go crypto/tls (not yet implemented)")
 	cmd.Flags().StringVar(&opts.ProcRoot, "proc-root", "/proc", "proc filesystem root for eBPF TLS target discovery (e.g. /host/proc when bind-mounted)")

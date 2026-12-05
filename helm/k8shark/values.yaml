@@ -54,7 +54,8 @@ hub:
   #     bytes/entry × bufferSize × 2 (the store's JSON mirror) ≪ limits.memory
   # e.g. bufferSize 50000 → 15 KB × 50000 × 2 ≈ 1.5 GB of live heap, so it needs
   # limits.memory around 3Gi, not the default 1Gi. Lowering worker.capture
-  # .bodyBytes/.rawBytes shrinks bytes/entry and buys buffer depth for free.
+  # .bodyBytes/.rawBytes shrinks bytes/entry and buys buffer depth for free;
+  # worker.capture.profile=metadata drops payloads altogether.
   bufferSize: 0
   bufferBytes: 0 # serialized history JSON byte budget (0 = 64MiB)
   # apiToken: when set, /api and the WebSocket endpoints require
@@ -285,12 +286,36 @@ worker:
   # (see internal/worker/capture/bpf.go), without which it's silently dropped
   # before the worker ever sees it.
   httpPorts: []
-  # capture: per-direction extraction depth bounds. Bodies are captured with the
-  # built-in 4096 B cap; the raw hex view is trimmed below (see rawBytes).
+  # capture: what each entry carries.
   capture:
-    captureBodies: true # set false to omit request/response bodies entirely
+    # profile: full | metadata.
+    #   full (default): bodies, a raw sample and every header. Use it for a
+    #     targeted investigation, where you need to read the payloads.
+    #   metadata: no bodies, raw samples or L2-L4 header dump; only essential
+    #     headers (content-type/length/encoding, user-agent, trace ids,
+    #     x-forwarded-for, ...); no Redis values, WebSocket/AMQP payloads,
+    #     Postgres bind params or result columns. Methods, paths with their
+    #     query string, SQL text, Redis command lines (arguments included),
+    #     status, sizes, timing, pairing and namespaces are kept. Use it for
+    #     broad, long-running capture: entries are much smaller, so the hub's
+    #     ring buffer holds more history.
+    #     What loses fidelity: request.body / response.body filters and body
+    #     comparison match nothing; filters on other headers match nothing;
+    #     redis.reply only sees errors and status replies; PCAP export carries
+    #     one-line summaries instead of payloads; copy-as-cURL has no body and
+    #     few headers; the CrowdSec AppSec mirror gets no body and few headers,
+    #     so its detection is much weaker.
+    #   It is not a privacy mode: paths, query text and commands can hold
+    #   sensitive values.
+    # The options below override the profile when set; null leaves them to it.
+    profile: full
+    captureBodies: null # true/false (full: true, metadata: false)
+    headers: ""         # all | essential (full: all, metadata: essential)
     bodyBytes: 0        # 0 = default 4096; max body bytes per direction
-    # rawBytes: max raw bytes hex-dumped per direction. The chart ships 512
+    # rawBytes: max raw bytes hex-dumped per direction; null = 512 with the
+    # full profile, disabled with metadata. An upgrade with --reuse-values from
+    # an older chart carries 512 forward, which keeps raw samples on under
+    # metadata: pass rawBytes=null there. The full profile ships 512
     # rather than the binary's 2048 default because the raw view is stored and
     # shipped as hex — 2 chars per byte — so 2048 B/direction costs ~8 KB of
     # extra JSON per entry over the worker→hub→browser path *and* ~8 KB per
@@ -312,7 +337,7 @@ worker:
     # Raise it when you're actually debugging wire format; 0 = the binary
     # default 2048; <0 disables the raw hex view entirely (and with it the
     # payload of any pcap-exported entry that has no body).
-    rawBytes: 512
+    rawBytes: null
     # redactHeaders: scrub credential-bearing HTTP header values
     # (authorization, cookie, x-api-key, ...), sensitive query params (token,
     # api_key, ...) and RESP auth command args (AUTH, HELLO, CONFIG SET
@@ -328,6 +353,21 @@ worker:
     # query-value visibility. Turn on if queries in your cluster do carry
     # unparameterized secrets in bind values.
     redactPGParams: false
+  # budgets: bytes of captured data the worker may retain, on top of the entry
+  # and connection counts it already bounds. The 0 = 32 MiB defaults are sized
+  # for the 512Mi limit below (48 MiB AF_PACKET ring + ~95 MB of reassembly
+  # pages + 64 MiB TLS queue when tls.enabled, then these two, which Go's
+  # garbage collector can transiently double). Lower the limit and these should
+  # follow; raise them only with the limit.
+  budgets:
+    # Request data held while awaiting replies. A request that does not fit is
+    # reported unpaired, and its HTTP/Redis/SQL connection stops pairing rather
+    # than risk matching a reply to the wrong request
+    # (k8shark_worker_pending_budget_drops_total on the hub's /metrics).
+    pendingBytes: 0
+    # Entries queued for the hub. Newer entries are dropped beyond it
+    # (k8shark_worker_queue_budget_drops_total).
+    queueBytes: 0
   # tls: eBPF uprobe TLS capture (hybrid layer — keeps AF_PACKET for plaintext,
   # adds OpenSSL/boringssl uprobes for HTTPS). Off by default and fully
   # additive: AF_PACKET behavior is identical either way.

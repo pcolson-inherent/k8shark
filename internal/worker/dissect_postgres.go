@@ -76,7 +76,7 @@ func (p *pipeline) consumePostgresID(c connID, r io.Reader, isRequest bool) {
 	p.pgResponses(br, cr, c.responseFlow(api.ProtocolPostgres))
 }
 
-func (p *pipeline) pgRequests(br *bufio.Reader, cr *capReader, key string, src, dst api.Endpoint) {
+func (p *pipeline) pgRequests(br *bufio.Reader, cr *capReader, key connTuple, src, dst api.Endpoint) {
 	// Drain leading untyped messages. These have no type byte: StartupMessage,
 	// SSLRequest, CancelRequest — and with sslmode=prefer (libpq's default)
 	// against a non-TLS server the client sends an SSLRequest AND then a
@@ -260,6 +260,7 @@ func (p *pipeline) pgTake(flow responseFlow, want ...string) (*pendingReq, strin
 			if slices.Contains(want, pgOperation(pr)) {
 				cs.reqs[0] = nil
 				cs.reqs = cs.reqs[1:]
+				p.releasePendingLocked(&pr.charge)
 				p.mu.Unlock()
 				return pr, ""
 			}
@@ -301,6 +302,9 @@ func (p *pipeline) pgFinishSync(flow responseFlow, extended, failed bool, sessio
 			i := slices.IndexFunc(cs.reqs, func(pr *pendingReq) bool { return pgOperation(pr) == pgSync })
 			if i >= 0 {
 				skipped = cs.reqs[:i:i]
+				for _, pr := range cs.reqs[:i+1] {
+					p.releasePendingLocked(&pr.charge)
+				}
 				cs.reqs[i] = nil
 				cs.reqs = cs.reqs[i+1:]
 				p.mu.Unlock()

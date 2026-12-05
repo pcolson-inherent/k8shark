@@ -66,8 +66,17 @@ user-visible capability.
 - **Redaction**: credential headers, sensitive query params, Redis `AUTH`/`HELLO`/`CONFIG SET requirepass`,
   optional Postgres bind params (`--redact-pg-params`); the **raw hex view is scrubbed too** (HTTP, RESP,
   Postgres password/bind, MySQL auth, AMQP SASL, Kafka SASL, Mongo SASL), length-preserving.
+- **Capture profiles** (`--capture-profile=full|metadata`, Helm `worker.capture.profile`; default `full`):
+  `metadata` drops bodies, raw samples, the L2-L4 header dump, non-essential headers (`--capture-headers`) and
+  payload values (Redis values, WS/AMQP payloads, PG params/columns), keeping what filters, pairing, timing and
+  namespaces need; explicit capture flags override it. Loses body filters, PCAP payloads, cURL bodies and most
+  AppSec detection.
 - Capture tuning: `--body-bytes`, `--raw-bytes` (<0 disables raw), `--capture-bodies`, `--iface`, custom ports
   (`--http-ports`, `--redis-ports`, `--valkey-ports`, `--amqp-ports`, `--memcached-ports`).
+- **Byte budgets** (`--pending-budget-bytes`, `--queue-budget-bytes`; Helm `worker.budgets.*`; 32 MiB each):
+  requests awaiting a reply and entries queued for the hub are capped in bytes, not only in count. A request
+  that does not fit is emitted unpaired (FIFO protocols quarantine the connection); the queue drops newest.
+  High-water marks and drops are in the worker self-report.
 
 ### Protocols dissected (`pkg/api` `Protocol*`)
 - **HTTP/1.x** (methods, status, headers, bodies with bounded gzip/deflate decoding, HEAD and 1xx handling,
@@ -126,9 +135,18 @@ user-visible capability.
   `direction=outbound|inbound` around `focus`, `examples=true`, per-edge `protocols`, `focusCandidates`),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
   `/api/namespaces/flows`, capture session endpoints.
+- **Observation coverage history** (`GET /api/coverage`): bounded worker heartbeat/lifecycle and relay-wide
+  Hubble evidence, with separate entry-buffer occupancy. Requires an API token; see `docs/observation-coverage.md`.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
-  distinct filter, slow-client drop accounting. A corrected entry is filtered on its corrected fields: sent
-  again if it matches, retracted in the same live batch format if it matched before and no longer does.
+  distinct filter and view mode, slow-client drop accounting. A corrected entry is filtered on its corrected
+  fields: sent again if it matches, retracted in the same live batch format if it no longer matches.
+- **Compact rows** (`/ws?view=compact`, opt-in; other clients get full entries): an allow-list projection
+  (`internal/hub/row.go`, marked `compact`) without headers, bodies, raw samples or heavy protocol detail.
+  Payload previews are clipped at 512 bytes before the ellipsis. Filters evaluate full entries; compact
+  batches lead with `count` and, when different, `captures` (rows without a revision). They use the same
+  revision and retraction semantics as full batches.
+  Row JSON is cached on first use for each retained revision and counts toward the ring's byte budget.
+  Classify new `api.Entry`/`Payload` fields in the projection and its test.
 - **Auth**: separate API (read), worker (ingest) and admin (mutations) bearer tokens; WebSocket bearer via
   `Sec-WebSocket-Protocol`; same-origin CORS + `--allow-origin`; **cross-site mutation guard** (Origin /
   Sec-Fetch-Site); loud WARN + Helm NOTES when running unauthenticated; optional TLS (`--tls-cert/--tls-key`).
@@ -145,7 +163,7 @@ user-visible capability.
   attributes drops (`named-policy|default-deny|non-policy`) and reports `matched|no_observed_match|
   coverage_unknown` from the current stream span (`hubble.connectedSince`).
 - **Self-observability**: `/metrics` (Prometheus text: ingest, buffer, fan-out drops, export, per-worker
-  connected/capture_live/drops, enrichment failures), `/healthz`.
+  connected/capture_live/drops and byte-budget high-water marks/drops, enrichment failures), `/healthz`.
 - **CrowdSec AppSec mirror** (`crowdsec.appsec.*`, off by default): asynchronous, bounded, detection-only
   mirroring of captured HTTP to an AppSec endpoint using the remediation-component protocol; verdict attached
   to the entry as `appsec.action` (late copy-and-swap update), `/api/appsec` status, metrics; requires a
@@ -165,6 +183,10 @@ user-visible capability.
 - **List**: virtualized live table, pause/resume, protocol pills and status chips, entry detail (overview,
   request/response, headers, bodies with JSON rendering, raw hex, L4 metadata, Cilium verdict panel), copy as
   cURL, pin + **Compare** two entries (body diff), and a previewable plain-text finding with an entry permalink.
+- **Detail on demand**: opening or pinning a live row fetches `/api/entry/{id}`; compare can use the full pinned
+  snapshot even after eviction. The detail cache is bounded (50 entries, 30 s) and live corrections invalidate
+  it. If full detail is unavailable, the panel identifies the summary row; paused compact batches can be
+  counted without decoding the entries.
 - **Shared incident scope**: one Live/fixed time range (presets, editable bounds, URL-backed) across List, Top,
   Map and Failures; **drill-downs add removable filter chips** (`(base) and (chip)…`) instead of replacing the query;
   "open whole trace" with one-click restore of the previous scope.
@@ -177,11 +199,20 @@ user-visible capability.
 - **Compare windows**: server-ranked volume, error-rate, and p95 changes by workload, namespace, or HTTP
   route, with retained coverage and one-click switching between windows in List drill-downs.
 - **Failures**: ranked error/warning signatures, baseline status and retained coverage, and scoped examples.
+  **Explain a connection** queries retained metadata for a `namespace/pod` source via read-authenticated
+  `GET /api/explain-connection?source=&destination=&since=&until=`. Both bounds are required, the end is
+  exclusive, and the window is limited to one hour. Bounds accept RFC3339, Unix seconds or relative durations,
+  with `until=now` supported. Destination forms are `ip:<address>[:port]` (bracket IPv6 with a port),
+  `service:<namespace>/<name>` (retained label candidates plus current EndpointSlice readiness), and
+  `dns:<name>` (DNS queries only). Search-suffix attribution is heuristic. The result separates retained
+  observations, timestamped current Service inventory, and unknowns. Worker and Hubble signals cannot
+  establish continuous historical coverage.
 - Badges for unpaired entries and non-allow AppSec verdicts; DNS, Kafka (decode state, error partition, group)
   and AMQP (direction, channel, ack scope) details in entry detail.
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).
 - **Capture controls**: start/stop on-demand sessions with duration, "capture off" state, auto-off notice.
-- **Exports**: JSON, CSV, pcap (hub-synthesized).
+- **Exports**: JSON (fetches full entries; unavailable details remain marked `compact` in a `-partial` file),
+  CSV (summary columns), pcap (hub-synthesized; only full entries in the local fallback).
 - Light/dark theme, keyboard sorting and row navigation, a focus-trapped comparison dialog with focus
   restoration, and a resizable detail panel.
 

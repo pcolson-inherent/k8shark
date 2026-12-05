@@ -106,6 +106,18 @@ type sink struct {
 	tlsLagDrops    atomic.Uint64
 	tlsBudgetDrops atomic.Uint64
 
+	trim entryTrim // applied to every entry queued (capture profile); set before use
+
+	// queuedBytes is the entryBytes sum of what s.ch holds; queueBudget bounds
+	// it (see budget.go). pendingHighWater/pendingBudgetDrops are the same
+	// report for the pipeline's pairing maps, set from there.
+	queueBudget        int64
+	queuedBytes        atomic.Int64
+	queueHighWater     atomic.Uint64
+	queueBudgetDrops   atomic.Uint64
+	pendingHighWater   atomic.Uint64
+	pendingBudgetDrops atomic.Uint64
+
 	// tcpLossEvents counts AF_PACKET TCP stream directions truncated after a
 	// lost segment surfaced as tcpreader.DataLost (LossErrors): the
 	// connection's pending requests are purged and the direction dropped, so
@@ -123,6 +135,7 @@ func newSink(hubURL, hubToken, node string, log *slog.Logger) *sink {
 		dialer:       websocket.DefaultDialer,
 		ch:           make(chan *api.Entry, 1024),
 		pauseChanged: make(chan struct{}, 1),
+		queueBudget:  config.DefaultQueueBudgetBytes,
 	}
 }
 
@@ -152,17 +165,48 @@ func (s *sink) paused() bool {
 	return s.capturePaused.Load()
 }
 
-// emit queues an entry, dropping the incoming (newest) entry if the buffer is
-// full so capture never blocks. Full-buffer drops are counted and logged every
-// 1000 so they aren't completely invisible.
+// emit applies the capture profile before queuing a new entry.
 func (s *sink) emit(e *api.Entry) {
+	s.trim.apply(e)
+	s.enqueue(e)
+}
+
+// enqueue drops the newest entry if the buffer is full by count or by bytes.
+func (s *sink) enqueue(e *api.Entry) {
+	size := entryBytes(e)
+	var queued int64
+	for {
+		current := s.queuedBytes.Load()
+		if size > s.queueBudget-current {
+			s.queueBudgetDrops.Add(1)
+			s.countDrop("byte budget")
+			return
+		}
+		queued = current + size
+		if s.queuedBytes.CompareAndSwap(current, queued) {
+			break
+		}
+	}
 	select {
 	case s.ch <- e:
+		raiseHighWater(&s.queueHighWater, uint64(queued))
 	default:
-		// buffer full — drop this (newest) entry to keep capture non-blocking
-		if n := s.dropped.Add(1); n%1000 == 0 {
-			s.log.Warn("hub sink buffer full, dropping entries", "dropped", n)
-		}
+		s.queuedBytes.Add(-size)
+		s.countDrop("queue full")
+	}
+}
+
+func (s *sink) countDrop(reason string) {
+	if n := s.dropped.Add(1); n%1000 == 0 {
+		s.log.Warn("hub sink buffer full, dropping entries", "dropped", n, "reason", reason)
+	}
+}
+
+// dequeued returns an entry's bytes to the queue budget; call it for every
+// entry received from s.ch.
+func (s *sink) dequeued(e *api.Entry) {
+	if e != nil {
+		s.queuedBytes.Add(-entryBytes(e))
 	}
 }
 
@@ -293,6 +337,7 @@ drain:
 	for len(entries) < sinkBatchMaxEntries && size < sinkBatchMaxBytes {
 		select {
 		case e := <-s.ch:
+			s.dequeued(e)
 			if e == nil {
 				continue
 			}
@@ -332,6 +377,29 @@ func appendEntriesJSON(dst []byte, raws [][]byte) []byte {
 		dst = append(dst, r...)
 	}
 	return dst
+}
+
+// stats is the periodic self-report sent to the hub.
+func (s *sink) stats() *api.WorkerStats {
+	return &api.WorkerStats{
+		Node:           s.node,
+		EntriesSent:    s.sent.Load(),
+		Dropped:        s.dropped.Load(),
+		CaptureLive:    s.captureLive.Load(),
+		CaptureTLS:     s.captureTLS.Load(),
+		CapturePaused:  s.capturePaused.Load(),
+		RingPackets:    s.ringPackets.Load(),
+		RingDrops:      s.ringDrops.Load(),
+		FlowsEvicted:   s.flowsEvicted.Load(),
+		TLSLagDrops:    s.tlsLagDrops.Load(),
+		TLSBudgetDrops: s.tlsBudgetDrops.Load(),
+		TCPLossEvents:  s.tcpLossEvents.Load(),
+
+		PendingBytesHighWater: s.pendingHighWater.Load(),
+		PendingBudgetDrops:    s.pendingBudgetDrops.Load(),
+		QueueBytesHighWater:   s.queueHighWater.Load(),
+		QueueBudgetDrops:      s.queueBudgetDrops.Load(),
+	}
 }
 
 // pump writes buffered entries (plus a periodic self-report frame) to the
@@ -375,20 +443,7 @@ func (s *sink) pump(ctx context.Context, conn *websocket.Conn) {
 		case <-readerDone:
 			return
 		case <-stats.C:
-			b, err := json.Marshal(api.Envelope{Type: api.MsgWorkerStats, WorkerStats: &api.WorkerStats{
-				Node:           s.node,
-				EntriesSent:    s.sent.Load(),
-				Dropped:        s.dropped.Load(),
-				CaptureLive:    s.captureLive.Load(),
-				CaptureTLS:     s.captureTLS.Load(),
-				CapturePaused:  s.capturePaused.Load(),
-				RingPackets:    s.ringPackets.Load(),
-				RingDrops:      s.ringDrops.Load(),
-				FlowsEvicted:   s.flowsEvicted.Load(),
-				TLSLagDrops:    s.tlsLagDrops.Load(),
-				TLSBudgetDrops: s.tlsBudgetDrops.Load(),
-				TCPLossEvents:  s.tcpLossEvents.Load(),
-			}})
+			b, err := json.Marshal(api.Envelope{Type: api.MsgWorkerStats, WorkerStats: s.stats()})
 			if err != nil {
 				continue
 			}
@@ -397,6 +452,7 @@ func (s *sink) pump(ctx context.Context, conn *websocket.Conn) {
 				return
 			}
 		case e := <-s.ch:
+			s.dequeued(e)
 			if err := s.writeEntries(conn, e, time.Now().Add(sinkWriteTimeout)); err != nil {
 				return
 			}
@@ -412,9 +468,9 @@ func (s *sink) writeEntries(conn *websocket.Conn, first *api.Entry, deadline tim
 	_ = conn.SetWriteDeadline(deadline)
 	if err := conn.WriteMessage(websocket.TextMessage, frame); err != nil {
 		// Requeue exactly the in-flight entries so a reconnect can retry.
-		// emit keeps the buffer bounded if fresh capture has filled it.
+		// The capture profile was already applied when they were first emitted.
 		for _, e := range batched {
-			s.emit(e)
+			s.enqueue(e)
 		}
 		return err
 	}
@@ -430,6 +486,7 @@ func (s *sink) drain(conn *websocket.Conn, deadline time.Time) {
 	for time.Now().Before(deadline) {
 		select {
 		case e := <-s.ch:
+			s.dequeued(e)
 			if err := s.writeEntries(conn, e, deadline); err != nil {
 				return
 			}

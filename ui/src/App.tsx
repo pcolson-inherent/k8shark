@@ -3,6 +3,7 @@ import { effectiveFilter, incidentLink, incidentParams, readIncidentQuery, type 
 import { RangeBar } from "./components/RangeBar";
 import { useHub } from "./useHub";
 import { useCaptureSession } from "./useCaptureSession";
+import { fetchDetail } from "./entryDetail";
 import { StatsHeader } from "./components/StatsHeader";
 import { FilterBar } from "./components/FilterBar";
 import { Timeline } from "./components/Timeline";
@@ -114,7 +115,8 @@ export function App() {
 
   // Pin up to two entries for the compare view; pinning a third drops the
   // oldest pin. Pinning holds a snapshot of the entry, not just its id, so a
-  // pin survives the entry aging out of the live buffer.
+  // pin survives the entry aging out of the live buffer. A live row is
+  // upgraded to the full entry right away, while the hub still retains it.
   //
   // Every callback handed down from here is a useCallback with no (or only
   // rarely-changing) dependencies. App re-renders on every rAF flush of the
@@ -127,6 +129,13 @@ export function App() {
       if (prev.length >= 2) return [prev[1], e];
       return [...prev, e];
     });
+    if (!e.compact) return;
+    fetchDetail(e.id).then(
+      (full) => {
+        if (full) setPinned((prev) => prev.map((p) => (p === e ? full : p)));
+      },
+      () => {} // CompareView retries and reports it
+    );
   }, []);
 
   const openCompare = useCallback((restoreFocus: () => void) => {
