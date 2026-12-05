@@ -234,6 +234,28 @@ it("scopes the count, sequences and table to the selected pod", async () => {
   expect(within(table).getAllByRole("button", { name: "Open" })).toHaveLength(2);
 });
 
+it("keeps the selected pod when a fresh sample no longer contains it", async () => {
+  const api = paired({ pod: "api", qname: "api.example", transport: "udp", outcome: "answer", rcode: "0", at: 1_000 });
+  const web = paired({ pod: "web", qname: "web.example", transport: "udp", outcome: "answer", rcode: "0", at: 1_200 });
+  vi.useFakeTimers();
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(Response.json([api, web]))
+    .mockResolvedValueOnce(Response.json([web])));
+  await act(async () => { render(<DnsView filter="" range={null} onOpenEntry={vi.fn()} />); });
+  const selector = screen.getByLabelText("Source pod");
+  fireEvent.change(selector, { target: { value: "shop/api" } });
+  expect(screen.getByText("api.example")).toBeVisible();
+
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(selector).toHaveValue("shop/api");
+  expect(screen.getByText("0 of 1 DNS entries from shop/api · 0 inferred sequences")).toBeVisible();
+  expect(screen.getByText("No DNS entries from shop/api in this sample.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Open" })).not.toBeInTheDocument();
+
+  fireEvent.change(selector, { target: { value: "" } });
+  expect(screen.getByText("web.example")).toBeVisible();
+});
+
 it("retries an initial failure and keeps results visible after a failed poll", async () => {
   const entries: Entry[] = [
     paired({ pod: "api", qname: "ok.example", transport: "udp", outcome: "answer", rcode: "0", at: 1_000 }),

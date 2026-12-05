@@ -272,6 +272,18 @@ describe("groupDns: search-suffix retry chains", () => {
 });
 
 describe("groupDns: search-suffix name relationship", () => {
+  it("uses the observed unsuffixed query rather than the longest common prefix", () => {
+    const entries = [
+      paired({ pod: POD_A, qname: "api.prod.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000 }),
+      paired({ pod: POD_A, qname: "api.prod.example", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_300 }),
+      paired({ pod: POD_A, qname: "api", qtype: "A", transport: "udp", outcome: "answer", rcode: "0", at: 1_500 }),
+    ];
+    const { sequences } = groupDns(entries);
+    expect(sequences).toHaveLength(1);
+    expect(sequences[0].observations.map((o) => o.qname)).toEqual(["api.prod.local", "api.prod.example", "api"]);
+    expect(sequences[0].answerObserved).toBe(true);
+  });
+
   it("does not infer a walk from a shared prefix without an unsuffixed query", () => {
     const entries = [
       paired({ pod: POD_A, qname: "api.prod.example", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000 }),

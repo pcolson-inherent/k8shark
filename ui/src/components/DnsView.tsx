@@ -42,7 +42,7 @@ export function DnsView({ filter, range, onOpenEntry }: {
   range: HistoricalRange | null;
   onOpenEntry: (clause: string, id?: string) => void;
 }) {
-  const [selectedPod, setSelectedPod] = useState("");
+  const [pod, setPod] = useState("");
   const dnsFilter = effectiveFilter(filter, [{ kind: "clause", value: "protocol == dns" }]);
   const { result, retry } = usePollingJson<Entry[]>(
     `/api/entries?${trafficParams(dnsFilter, range, { limit: String(DNS_VIEW_LIMIT) })}`,
@@ -50,10 +50,6 @@ export function DnsView({ filter, range, onOpenEntry }: {
   const data = result?.data;
 
   const all = useMemo(() => groupDns(data ?? []), [data]);
-  // A pod that disappears from the fresh page falls back to "All pods".
-  const pod = all.pods.includes(selectedPod) ? selectedPod : "";
-  // The selected pod scopes everything below the selector: the count, the
-  // inferred sequences and the table (and so its Open buttons).
   const grouping = useMemo(() => (pod ? groupDns(data ?? [], pod) : all), [data, pod, all]);
   const { sequences, scoped: rows } = grouping;
   const capped = (data?.length ?? 0) >= DNS_VIEW_LIMIT;
@@ -63,8 +59,9 @@ export function DnsView({ filter, range, onOpenEntry }: {
       <div className="top-controls">
         <label>
           Source pod{" "}
-          <select value={pod} onChange={(event) => setSelectedPod(event.target.value)}>
+          <select value={pod} onChange={(event) => setPod(event.target.value)}>
             <option value="">All pods</option>
+            {pod && !all.pods.includes(pod) && <option value={pod}>{pod} (not in sample)</option>}
             {all.pods.map((name) => <option key={name} value={name}>{name}</option>)}
           </select>
         </label>
@@ -87,6 +84,9 @@ export function DnsView({ filter, range, onOpenEntry }: {
       )}
       {!result && <p role="status">Loading DNS observations…</p>}
       {data && data.length === 0 && <p role="status">No DNS traffic matches this scope.</p>}
+      {data && data.length > 0 && pod && rows.length === 0 && (
+        <p role="status">No DNS entries from {pod} in this sample.</p>
+      )}
       {!!sequences.length && (
         <div className="dns-sequences" role="list" aria-label="Inferred DNS sequences">
           {sequences.map((s) => (
