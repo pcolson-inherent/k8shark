@@ -215,6 +215,8 @@ user-visible capability.
   establish continuous historical coverage.
 - Badges for unpaired entries and non-allow AppSec verdicts; DNS, Kafka (decode state, error partition, group)
   and AMQP (direction, channel, ack scope) details in entry detail.
+- **DNS troubleshooting**: scoped observations and reply states, with a source-pod selector and inferred
+  UDP-to-TCP fallback and search-suffix retries (anchored to an observed unsuffixed query).
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).
 - **Capture controls**: start/stop on-demand sessions with duration, "capture off" state, auto-off notice.
 - **Exports**: JSON (fetches full entries; unavailable details remain marked `compact` in a `-partial` file),

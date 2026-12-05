@@ -12,6 +12,7 @@ import { TrafficEmptyState } from "./components/TrafficEmptyState";
 import { EntryDetail } from "./components/EntryDetail";
 import { ServiceMap } from "./components/ServiceMap";
 import { FailuresView } from "./components/FailuresView";
+import { DnsView } from "./components/DnsView";
 import { TrafficDiffView } from "./components/TrafficDiffView";
 import { TopView } from "./components/TopView";
 import { CompareView } from "./components/CompareView";
@@ -21,14 +22,14 @@ import { KonamiShark } from "./components/KonamiShark";
 import { isTypingTarget } from "./dom";
 import type { Entry, TrafficDiffWindows } from "./types";
 
-type View = "list" | "map" | "top" | "policies" | "namespaces" | "failures" | "compare";
+type View = "list" | "map" | "top" | "policies" | "namespaces" | "failures" | "compare" | "dns";
 
 // parseView maps the ?view= query param to a View, defaulting to the list.
 function parseView(search: string): View {
   const params = new URLSearchParams(search);
   const v = params.get("view");
   if (v === null && params.get("focus")) return "map";
-  return v === "map" || v === "top" || v === "policies" || v === "namespaces" || v === "failures" || v === "compare" ? v : "list";
+  return v === "map" || v === "top" || v === "policies" || v === "namespaces" || v === "failures" || v === "compare" || v === "dns" ? v : "list";
 }
 
 function focusFilter() {
@@ -448,6 +449,8 @@ export function App() {
           <TrafficDiffView filter={filter} range={range} onPivot={openComparisonEntries} />
         ) : view === "failures" ? (
           <FailuresView filter={filter} range={range} onExamples={openFailureExamples} />
+        ) : view === "dns" ? (
+          <DnsView filter={filter} range={range} onOpenEntry={openFailureExamples} />
         ) : view === "namespaces" ? (
           <NamespacesView filter={filter} range={range} onApply={showNamespaceEntries} />
         ) : (

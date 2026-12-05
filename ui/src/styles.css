@@ -580,6 +580,14 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 .top-table td.has-err { color: var(--err); }
 .top-empty { color: var(--text-dim); text-align: center; padding: 24px; }
 
+/* DNS troubleshooting view: inferred retry-sequence blocks above the
+   observations table (DnsView). */
+.dns-sequences { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 14px; }
+.dns-sequence { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+.dns-sequence > p { margin: 6px 0 4px; }
+.dns-seq-steps { margin: 0; padding-left: 20px; }
+.dns-seq-steps li { margin: 2px 0; }
+
 /* Konami code easter egg: a shark dances its way across the screen. The
    outer element handles the straight-line crossing; the inner span bounces
    and wiggles independently so the two transforms don't fight over the same
