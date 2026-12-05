@@ -68,6 +68,8 @@ A single Go binary provides three roles, selected by sub-command:
   seconds to send queued entries and a normal WebSocket close frame.
 - **Demo mode** — synthetic traffic generator (`--demo`, opt-in only) so the dashboard is populated for a first look, without privileged capture. A broken real capture never silently falls back to demo traffic — it logs an error and stays idle instead.
 
+For observed HTTP 5xx responses, the dashboard offers [Explain this error](docs/error-explanation.md).
+
 ## Quick start
 
 ### Locally, no cluster (`make dev`)

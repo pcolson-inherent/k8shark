@@ -345,6 +345,7 @@ func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 	mux.HandleFunc("/api/entries", s.handleEntries)
 	mux.HandleFunc("/api/entry/", s.handleEntry)
 	mux.HandleFunc("GET /api/entry/{id}/comparison", s.handleEntryComparison)
+	mux.HandleFunc("GET /api/entry/{id}/explanation", s.handleEntryExplanation)
 	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/api/stats/history", s.handleStatsHistory)
 	mux.HandleFunc("/api/summary", s.handleSummary)
