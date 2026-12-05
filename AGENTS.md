@@ -133,6 +133,8 @@ user-visible capability.
   `direction=outbound|inbound` around `focus`, `examples=true`, per-edge `protocols`, `focusCandidates`),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
   `/api/namespaces/flows`, capture session endpoints.
+- **Observation coverage history** (`GET /api/coverage`): bounded worker heartbeat/lifecycle and relay-wide
+  Hubble evidence, with separate entry-buffer occupancy. Requires an API token; see `docs/observation-coverage.md`.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
   distinct filter and view mode, slow-client drop accounting. A corrected entry is filtered on its corrected
   fields: sent again if it matches, retracted in the same live batch format if it no longer matches.
