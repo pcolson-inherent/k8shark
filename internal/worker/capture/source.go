@@ -38,7 +38,9 @@ type Ports struct {
 }
 
 // NewLive opens a live capture on the given interface ("" = auto/any). Only
-// implemented on Linux; elsewhere it returns ErrUnsupported.
-func NewLive(iface string, snaplen int, ports Ports, log *slog.Logger) (PacketSource, error) {
-	return newLive(iface, snaplen, ports, log)
+// implemented on Linux; elsewhere it returns ErrUnsupported. When admit
+// is set, rejected packets are discarded before handoff and no userspace
+// queue retains packets while the admission policy changes.
+func NewLive(iface string, snaplen int, ports Ports, log *slog.Logger, admit func(gopacket.Packet) bool) (PacketSource, error) {
+	return newLive(iface, snaplen, ports, log, admit)
 }

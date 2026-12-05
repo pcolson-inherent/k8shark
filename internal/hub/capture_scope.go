@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -187,13 +186,15 @@ func (s *Server) initCaptureScope(opts Options) {
 	}
 	s.scope = &captureScope{namespaces: make(map[string]bool), podName: opts.CapturePod}
 	for _, ns := range opts.CaptureNamespaces {
-		if ns == "" || strings.TrimSpace(ns) != ns {
+		if !validNamespace(ns) {
 			s.scopeErr = fmt.Errorf("invalid capture namespace %q", ns)
+			return
 		}
 		s.scope.namespaces[ns] = true
 	}
-	if strings.TrimSpace(opts.CapturePod) != opts.CapturePod {
+	if opts.CapturePod != "" && !explainName(opts.CapturePod) {
 		s.scopeErr = errors.New("capture pod must be an exact pod name")
+		return
 	}
 	if opts.Hubble.Relay != "" || opts.Isolation.Demo {
 		s.scopeErr = errors.New("targeted capture is incompatible with Hubble and isolation demo")

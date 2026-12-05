@@ -153,6 +153,13 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 	// AF_PACKET ring geometry (see afpacketComputeSize) — reused verbatim by
 	// reopenLive below so a post-pause reopen matches the startup config.
 	const snaplen = 65536
+	var admit func(gopacket.Packet) bool
+	if s.scope != nil {
+		admit = s.scope.admitPacket
+	}
+	openLive := func() (capture.PacketSource, error) {
+		return capture.NewLive(opts.Iface, snaplen, capturePorts(opts), log, admit)
+	}
 
 	// Offline pcap ingest (EXT-2) takes precedence over live capture and needs
 	// no privileges — replay a file through the same dissectors.
@@ -172,7 +179,7 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		defer src.Close()
 		s.captureLive.Store(true)
 		log.Info("pcap file ingest started", "node", opts.Node, "path", opts.PcapFile)
-	} else if live, err := capture.NewLive(opts.Iface, snaplen, capturePorts(opts), log); err != nil {
+	} else if live, err := openLive(); err != nil {
 		// AF_PACKET (plaintext L3/L4/L7) — best effort. A failure here does NOT
 		// fall back to synthetic traffic: demo is opt-in (--demo) only, so a
 		// broken capture surfaces loudly instead of masquerading as realistic
@@ -188,9 +195,7 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		// the time Run() returns — no defer src.Close() here.
 		s.captureLive.Store(true)
 		log.Info("AF_PACKET capture started", "node", opts.Node, "iface", opts.Iface)
-		reopenLive = func() (capture.PacketSource, error) {
-			return capture.NewLive(opts.Iface, snaplen, capturePorts(opts), log)
-		}
+		reopenLive = openLive
 	}
 
 	// eBPF TLS (decrypted plaintext) — independent of AF_PACKET, so it still

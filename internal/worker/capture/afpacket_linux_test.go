@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/afpacket"
@@ -31,7 +32,7 @@ func TestStreamLivePacketsHandlesPollErrors(t *testing.T) {
 		}
 	}), layers.LayerTypeEthernet)
 	packets := make(chan gopacket.Packet, 1)
-	if err := streamLivePackets(src, packets, nil); !errors.Is(err, afpacket.ErrPoll) {
+	if err := streamLivePackets(src, packets, nil, nil); !errors.Is(err, afpacket.ErrPoll) {
 		t.Fatalf("streamLivePackets: got %v, want %v", err, afpacket.ErrPoll)
 	}
 	pkt, ok := <-packets
@@ -52,7 +53,7 @@ func TestStreamLivePacketsStopsWithBackpressure(t *testing.T) {
 		packets := make(chan gopacket.Packet, 1)
 		stop := make(chan struct{})
 		done := make(chan error, 1)
-		go func() { done <- streamLivePackets(src, packets, stop) }()
+		go func() { done <- streamLivePackets(src, packets, stop, nil) }()
 		synctest.Wait()
 		if len(packets) != cap(packets) {
 			t.Fatal("expected the packet queue to fill")
@@ -62,4 +63,32 @@ func TestStreamLivePacketsStopsWithBackpressure(t *testing.T) {
 			t.Fatalf("stopping the reader: %v", err)
 		}
 	})
+}
+
+func TestStreamLivePacketsAdmitsBeforeHandoff(t *testing.T) {
+	frame := ipv4Frame(protoTCP, 0, tcpSeg(49152, 80))
+	start := time.Unix(1, 0)
+	reads := 0
+	src := gopacket.NewPacketSource(packetReadFunc(func() ([]byte, gopacket.CaptureInfo, error) {
+		reads++
+		if reads > 2 {
+			return nil, gopacket.CaptureInfo{}, afpacket.ErrPoll
+		}
+		return frame, gopacket.CaptureInfo{
+			Timestamp: start.Add(time.Duration(reads) * time.Second), Length: len(frame), CaptureLength: len(frame),
+		}, nil
+	}), layers.LayerTypeEthernet)
+	packets := make(chan gopacket.Packet, 2)
+	allowed := start.Add(2 * time.Second)
+	if err := streamLivePackets(src, packets, nil, func(p gopacket.Packet) bool {
+		return p.Metadata().Timestamp.Equal(allowed)
+	}); !errors.Is(err, afpacket.ErrPoll) {
+		t.Fatalf("streamLivePackets: got %v, want %v", err, afpacket.ErrPoll)
+	}
+	if pkt, ok := <-packets; !ok || !pkt.Metadata().Timestamp.Equal(allowed) {
+		t.Fatal("only the admitted packet should reach the consumer")
+	}
+	if _, ok := <-packets; ok {
+		t.Fatal("an unadmitted packet reached the consumer")
+	}
 }

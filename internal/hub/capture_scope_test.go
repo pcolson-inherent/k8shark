@@ -12,6 +12,22 @@ import (
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
+func TestCaptureScopeValidatesSelectors(t *testing.T) {
+	for _, opts := range []Options{
+		{CaptureNamespaces: []string{"valid", "bad.namespace"}},
+		{CaptureNamespaces: []string{"Uppercase"}},
+		{CapturePod: "app*"},
+		{CapturePod: "web..example"},
+	} {
+		if s := New(discardLogger(), opts); s.scopeErr == nil {
+			t.Fatalf("malformed targeted selector accepted: namespaces=%v pod=%q", opts.CaptureNamespaces, opts.CapturePod)
+		}
+	}
+	if s := New(discardLogger(), Options{CaptureNamespaces: []string{"app"}, CapturePod: "web-0.example"}); s.scopeErr != nil {
+		t.Fatalf("valid targeted selector rejected: %v", s.scopeErr)
+	}
+}
+
 func TestCaptureScopeInventory(t *testing.T) {
 	pod := func(ns, name, uid, ip, status string, host bool) string {
 		return fmt.Sprintf(`{"metadata":{"namespace":%q,"name":%q,"uid":%q},"spec":{"hostNetwork":%t},"status":{"phase":"Running","podIP":%q%s}}`, ns, name, uid, host, ip, status)
