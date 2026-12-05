@@ -195,6 +195,14 @@ user-visible capability.
 - **Compare windows**: server-ranked volume, error-rate, and p95 changes by workload, namespace, or HTTP
   route, with retained coverage and one-click switching between windows in List drill-downs.
 - **Failures**: ranked error/warning signatures, baseline status and retained coverage, and scoped examples.
+  **Explain a connection** queries retained metadata for a `namespace/pod` source via read-authenticated
+  `GET /api/explain-connection?source=&destination=&since=&until=`. Both bounds are required, the end is
+  exclusive, and the window is limited to one hour. Bounds accept RFC3339, Unix seconds or relative durations,
+  with `until=now` supported. Destination forms are `ip:<address>[:port]` (bracket IPv6 with a port),
+  `service:<namespace>/<name>` (retained label candidates plus current EndpointSlice readiness), and
+  `dns:<name>` (DNS queries only). Search-suffix attribution is heuristic. The result separates retained
+  observations, timestamped current Service inventory, and unknowns. Worker and Hubble signals cannot
+  establish continuous historical coverage.
 - Badges for unpaired entries and non-allow AppSec verdicts; DNS, Kafka (decode state, error partition, group)
   and AMQP (direction, channel, ack scope) details in entry detail.
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).

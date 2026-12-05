@@ -17,6 +17,9 @@ metadata:
   labels:
     {{- include "k8shark.labels" . | nindent 4 }}
 rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list"]
   - apiGroups: ["apps"]
     resources: ["daemonsets"]
     resourceNames: ["k8shark-worker"]

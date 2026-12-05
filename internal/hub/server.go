@@ -362,6 +362,7 @@ func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 		s.handlePolicies(ctx, w, r)
 	})
 	mux.HandleFunc("GET /api/policy-verdicts", s.handlePolicyVerdicts)
+	mux.HandleFunc("GET /api/explain-connection", s.handleExplainConnection)
 	mux.HandleFunc("/api/appsec", s.handleAppSec)
 	mux.HandleFunc("GET /api/namespaces/flows", s.handleNamespaceFlows)
 	mux.HandleFunc("/api/fields", s.handleFields)
