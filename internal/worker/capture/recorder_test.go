@@ -80,7 +80,7 @@ func TestRecorderRoundTripPreservesEverything(t *testing.T) {
 	}{
 		{recorderCI(base, 64, 64), frameA, recorderCI(base, 64, 64)},
 		{recorderCI(base.Add(time.Second), 40, 1514), frameB, recorderCI(base.Add(time.Second), 40, 1514)},
-		{recorderCI(base.Add(2*time.Second+1600*time.Nanosecond), 90, 90), frameC, recorderCI(base.Add(2*time.Second+time.Microsecond), 90, 90)},
+		{recorderCI(time.Unix(math.MaxUint32, 1600), 90, 90), frameC, recorderCI(time.Unix(math.MaxUint32, 1000), 90, 90)},
 	}
 	for _, c := range cases {
 		if err := r.Write(c.ci, c.raw); err != nil {
@@ -228,6 +228,10 @@ func TestRecorderRejectsInvalidPackets(t *testing.T) {
 		{
 			name: "pre-epoch timestamp", snaplen: 128,
 			ci: recorderCI(time.Unix(-1, 5e8), 64, 64), data: frame, want: ErrInvalidPacket,
+		},
+		{
+			name: "timestamp beyond pcap format", snaplen: 128,
+			ci: recorderCI(time.Unix(math.MaxUint32+1, 0), 64, 64), data: frame, want: ErrInvalidPacket,
 		},
 		{
 			name: "empty frame", snaplen: 128,

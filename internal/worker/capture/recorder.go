@@ -203,8 +203,8 @@ func NewRecorder(w io.Writer, adm Admission, cfg RecorderConfig) (*Recorder, err
 //
 // The packet contract (every violation is an error; nothing is repaired):
 //
-//   - ci.Timestamp must be the original capture time: non-zero, not before
-//     the unix epoch, with an in-range nanosecond component. A zero timestamp
+//   - ci.Timestamp must be the original capture time: non-zero, with Unix
+//     seconds in the pcap uint32 range and valid nanoseconds. A zero timestamp
 //     is refused rather than stamped with time.Now() — pcapgo would silently
 //     invent one, and an invented capture time is invented metadata.
 //   - data is the frame's captured bytes; ci.CaptureLength must equal
@@ -278,8 +278,10 @@ func validateCapturedPacket(ci gopacket.CaptureInfo, data []byte, snaplen int) e
 	if ts.IsZero() {
 		return fmt.Errorf("%w: zero timestamp (the recorder never invents one)", ErrInvalidPacket)
 	}
-	if ts.Unix() < 0 {
+	if seconds := ts.Unix(); seconds < 0 {
 		return fmt.Errorf("%w: timestamp %s is before the unix epoch", ErrInvalidPacket, ts)
+	} else if seconds > math.MaxUint32 {
+		return fmt.Errorf("%w: timestamp %s exceeds the pcap seconds field", ErrInvalidPacket, ts)
 	}
 	if ns := ts.Nanosecond(); ns < 0 || ns >= int(time.Second) {
 		return fmt.Errorf("%w: timestamp %s has out-of-range nanoseconds %d", ErrInvalidPacket, ts, ns)
