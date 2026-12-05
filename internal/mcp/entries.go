@@ -103,6 +103,9 @@ func listEntryRecord(e api.Entry) ([]byte, error) {
 	if e.Response.Summary != "" {
 		rec["response"] = e.Response.Summary
 	}
+	if e.LatencyUnknown {
+		rec["latencyUnknown"] = true
+	}
 	b, err := json.Marshal(rec)
 	if err != nil || len(b) <= maxToolTextBytes-entryPageOverhead-1 {
 		return b, err

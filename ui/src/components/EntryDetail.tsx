@@ -147,7 +147,7 @@ export function EntryDetail({
         <span className="detail-title mono">
           {entry.pairing === "unpaired-response" ? entry.response.summary : entry.request.summary}
         </span>
-        {entry.protocol === "http" && entry.pairing !== "unpaired-response" && (
+        {entry.protocol === "http" && !entry.http2 && entry.pairing !== "unpaired-response" && (
           <CurlButton entry={entry} disabled={!!entry.compact} />
         )}
         <button type="button" className="toggle" disabled={state === "loading"} onClick={() => setFindingId(entry.id)}>
@@ -190,7 +190,7 @@ export function EntryDetail({
 
       <div className="detail-meta">
         <Meta k="status" v={String(entry.statusCode || entry.status || (entry.protocol === "kafka" ? "unknown" : "—"))} />
-        {entry.protocol !== "amqp" && <Meta k="latency" v={entry.pairing || entry.response.http?.bodyState === "open" ? "—" : `${entry.elapsedMs} ms`} />}
+        {entry.protocol !== "amqp" && <Meta k="latency" v={entry.latencyUnknown || entry.pairing || entry.response.http?.bodyState === "open" ? "—" : `${entry.elapsedMs} ms`} />}
         <Meta k="node" v={entry.node} sub={entry.nodeIp} />
         <Meta k="time" v={new Date(entry.timestamp).toLocaleString([], { hour12: false })} />
         {entry.appsec && (
@@ -305,6 +305,19 @@ function OverviewTab({ entry }: { entry: Entry }) {
     push(rows, "host", rq.host);
     push(rows, "status", rs.statusCode);
     push(rows, "content-type", rs.contentType);
+    if (entry.http2) {
+      push(rows, "version", rq.http?.version);
+      push(rows, "HTTP/2 stream", entry.http2.streamId);
+      push(rows, "outcome", entry.http2.outcome);
+      push(rows, "reason", entry.http2.reason);
+      push(rows, "reset code", entry.http2.resetCode?.toString());
+      const grpc = entry.http2.grpc;
+      if (grpc) {
+        push(rows, "gRPC service", grpc.service);
+        push(rows, "gRPC method", grpc.method);
+        push(rows, "gRPC status", grpc.status?.toString() ?? "not known");
+      }
+    }
   } else if (proto === "dns") {
     const dns = rs.dns ?? rq.dns;
     push(rows, "question", rq.question);
@@ -362,6 +375,7 @@ function OverviewTab({ entry }: { entry: Entry }) {
     <>
       <Section title="overview">
         <KV rows={rows} />
+        {entry.http2 && <p>Metadata only. Headers, query strings, and message bodies are not shown.</p>}
         {rs.http?.bodyState && <div className="subhead">response body <HTTPBodyBadge p={rs} /></div>}
       </Section>
       {proto === "http" && <HTTPTiming entry={entry} />}
@@ -380,7 +394,9 @@ function HTTPTiming({ entry }: { entry: Entry }) {
   const wait = response?.finalTtfbMs;
   const download = response?.downloadMs;
   const overlap = response?.uploadOverlapMs;
-  const responseStart = Math.max(0, (upload ?? 0) + (wait ?? 0) - (overlap ?? 0));
+  const responseStart = entry.http2 && response?.ttfbMs !== undefined
+    ? response.ttfbMs
+    : Math.max(0, (upload ?? 0) + (wait ?? 0) - (overlap ?? 0));
   const total = Math.max(1, upload ?? 0, responseStart + (download ?? 0));
   const rows = [
     { label: "Upload", ms: upload, start: 0 },

@@ -131,7 +131,7 @@ function cellContent(key: string, e: Entry): ReactNode {
     case "destination":
       return endpoint(e.dst);
     case "latency":
-      return e.pairing || e.response.http?.bodyState === "open" ? "—" : `${e.elapsedMs}ms`;
+      return e.latencyUnknown || e.pairing || e.response.http?.bodyState === "open" ? "—" : `${e.elapsedMs}ms`;
     case "time":
       return time(e.timestamp);
     case "node":

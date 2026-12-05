@@ -113,6 +113,11 @@ var fieldCatalog = []FieldSpec{
 	// Richer sub-object fields (WS3). Enum/low-cardinality fields are tracked;
 	// freetext and high-cardinality numerics are not (see performance bounds).
 	{Name: "http.version", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
+	{Name: "http2.outcome", Type: FieldTypeEnum, Operators: opsEnum,
+		EnumValues: []string{"complete", "incomplete", "reset", "unknown"}},
+	{Name: "grpc.service", Type: FieldTypeString, Operators: opsString},
+	{Name: "grpc.method", Type: FieldTypeString, Operators: opsString},
+	{Name: "grpc.status", Type: FieldTypeNumber, Operators: opsNumber},
 	{Name: "response.contenttype", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "dns.rcode", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
 	{Name: "dns.type", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},

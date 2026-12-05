@@ -23,7 +23,7 @@ function operation(entry: Entry): string | undefined {
 export function findingText(entry: Entry, permalink: string): string {
   const action = operation(entry);
   const status = [entry.status, entry.statusCode || ""].filter(Boolean).join(" ") || "unknown";
-  const latency = entry.pairing || entry.protocol === "amqp" || entry.response.http?.bodyState === "open"
+  const latency = entry.latencyUnknown || entry.pairing || entry.protocol === "amqp" || entry.response.http?.bodyState === "open"
     ? "unavailable" : `${entry.elapsedMs} ms`;
   return [
     `${entry.timestamp} · ${entry.protocol} · ${endpoint(entry.src)} → ${endpoint(entry.dst)}`,

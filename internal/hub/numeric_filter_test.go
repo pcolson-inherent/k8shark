@@ -92,6 +92,7 @@ func TestHTTPTimingFilterDistinguishesZeroFromMissing(t *testing.T) {
 		Request:  api.Payload{HTTP: &api.HTTPDetail{UploadMs: new(int64(20))}},
 		Response: api.Payload{HTTP: &api.HTTPDetail{FinalTTFBMs: new(int64(0)), DownloadMs: new(int64(50))}},
 	}
+
 	pred, err := CompileFilter("http.uploadMs < 25 and http.finalTtfbMs == 0 and http.downloadMs >= 50")
 	if err != nil {
 		t.Fatal(err)
@@ -102,5 +103,45 @@ func TestHTTPTimingFilterDistinguishesZeroFromMissing(t *testing.T) {
 	e.Response.HTTP.FinalTTFBMs = nil
 	if pred(e) {
 		t.Fatal("missing wait must not match a recorded zero")
+	}
+}
+
+func TestH2CFilterDistinguishesOKFromMissingGRPCStatus(t *testing.T) {
+	e := &api.Entry{
+		Request:  api.Payload{HTTP: &api.HTTPDetail{Version: "HTTP/2.0"}},
+		Response: api.Payload{HTTP: &api.HTTPDetail{}},
+		HTTP2: &api.HTTP2Detail{Outcome: "complete", GRPC: &api.GRPCDetail{
+			Service: "demo.Users", Method: "Get", Status: new(0),
+		}},
+	}
+	pred, err := CompileFilter(`http.version == "HTTP/2.0" and http2.outcome == complete and grpc.service == "demo.Users" and grpc.method == Get and grpc.status == 0`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pred(e) {
+		t.Fatal("expected an observed gRPC OK to match")
+	}
+	e.HTTP2.GRPC.Status = nil
+	if pred(e) || fieldGetter("grpc.status")(e) != "" {
+		t.Fatal("a missing terminal gRPC status must not match OK")
+	}
+	ttfb, err := CompileFilter("http.ttfbms == 0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ttfb(e) {
+		t.Fatal("missing HTTP/2 timing matched a measured zero")
+	}
+	e.Response.HTTP.TimingSource = "capture"
+	if !ttfb(e) {
+		t.Fatal("measured HTTP/2 zero TTFB did not match")
+	}
+	elapsed, err := CompileFilter("elapsedMs == 0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.LatencyUnknown = true
+	if elapsed(e) {
+		t.Fatal("HTTP/2 with no END_STREAM timing must not match zero latency")
 	}
 }

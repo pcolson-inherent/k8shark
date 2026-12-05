@@ -66,6 +66,12 @@ func entryBytes(e *api.Entry) int64 {
 	if e.L4 != nil {
 		n += len(e.L4.HeaderHex)
 	}
+	if d := e.HTTP2; d != nil {
+		n += 64 + len(d.Outcome) + len(d.Reason)
+		if d.GRPC != nil {
+			n += 48 + len(d.GRPC.Service) + len(d.GRPC.Method)
+		}
+	}
 	return int64(n)
 }
 

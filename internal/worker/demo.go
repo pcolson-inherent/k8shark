@@ -170,6 +170,8 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		src, dst, kind = demoServices[5], demoServices[1], 11
 	case 2:
 		src, dst, kind, hairpin = demoServices[0], service{ip: "192.0.2.10"}, 11, true
+	case 3:
+		kind = 13
 	}
 	now := time.Now()
 	id := node + "-" + strconv.FormatInt(now.UnixNano(), 36) + "-" + strconv.FormatInt(seq, 36)
@@ -352,6 +354,24 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		e.Response = api.Payload{Summary: op.summary}
 		e.Status, e.StatusCode = op.status, 0
 		e.ElapsedMs = 0
+	case 13: // h2c gRPC
+		const mediaType = "application/grpc"
+		e.Protocol = api.ProtocolHTTP
+		e.Destination = api.Endpoint{IP: dst.ip, Port: 8080, Name: dst.name, Namespace: dst.ns}
+		e.Request = api.Payload{
+			Method: "POST", Path: "/demo.Catalog/GetItem", Host: dst.name + "." + dst.ns,
+			Summary: "POST /demo.Catalog/GetItem", ContentType: mediaType,
+			HTTP: &api.HTTPDetail{Version: h2Version, ContentType: mediaType, TimingSource: "demo"},
+		}
+		e.Response = api.Payload{
+			StatusCode: 200, Summary: "200 OK", ContentType: mediaType,
+			HTTP: &api.HTTPDetail{Version: h2Version, ContentType: mediaType, TimingSource: "demo", TTFBMs: elapsed},
+		}
+		e.HTTP2 = &api.HTTP2Detail{
+			StreamID: 1, Outcome: "complete",
+			GRPC: &api.GRPCDetail{Service: "demo.Catalog", Method: "GetItem", Status: new(0)},
+		}
+		e.StatusCode, e.Status = 200, classifyHTTP(200)
 	default: // HTTP
 		method := httpMethods[rnd.Intn(len(httpMethods))]
 		path := httpPaths[rnd.Intn(len(httpPaths))]

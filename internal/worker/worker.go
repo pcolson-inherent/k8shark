@@ -370,7 +370,8 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 					log.Error("AF_PACKET packet stream ended unexpectedly; exiting worker")
 					return errors.New("AF_PACKET packet stream ended unexpectedly")
 				}
-				packets = nil // normal pcap EOF: keep the connection and periodic flow flushes alive
+				assembler.FlushAll() // pcap EOF: finish incomplete streams without waiting for wall-clock expiry
+				packets = nil        // keep the hub connection and periodic flow flushes alive
 				continue
 			}
 			syncScope()

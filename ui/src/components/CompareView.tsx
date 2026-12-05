@@ -77,7 +77,7 @@ function BodyDiff({ a, b }: { a: string; b: string }) {
 const META_ROWS: Array<[string, (e: Entry) => string]> = [
   ["protocol", (e) => e.protocol],
   ["status", (e) => String(e.statusCode || e.status || "—")],
-  ["latency", (e) => `${e.elapsedMs} ms`],
+  ["latency", (e) => e.latencyUnknown ? "—" : `${e.elapsedMs} ms`],
   ["time", (e) => new Date(e.timestamp).toLocaleString([], { hour12: false })],
   ["source", (e) => e.src.name || e.src.ip],
   ["destination", (e) => e.dst.name || e.dst.ip],
