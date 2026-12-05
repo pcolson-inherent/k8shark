@@ -132,13 +132,14 @@ user-visible capability.
   (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded;
   `direction=outbound|inbound` around `focus`, `examples=true`, per-edge `protocols`, `focusCandidates`),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
-  `/api/namespaces/flows`, `/api/changes` (opt-in `changes.enabled`/`--change-timeline`: namespace-scoped
-  Kubernetes rollout/pod lifecycle events for a bounded `[since, until)` window, normalized allow-listed
-  markers only — never event messages/annotations; `status` distinguishes disabled/unavailable/partial/
-  empty/ok, `partial` when the item/page/byte cap is hit (no watch-cache `resourceVersion=0`, bounds enforced
-  while streaming); markers sit only on a recorded first/last observation inside the window, out-of-window
-  observations are flags, spanning rollups are counted as `unplacedAggregates`; needs `list` on core v1
-  events), capture session endpoints.
+  `/api/namespaces/flows`, capture session endpoints.
+- **Observation coverage history** (`GET /api/coverage`): bounded worker heartbeat/lifecycle and relay-wide
+  Hubble evidence, with separate entry-buffer occupancy. Requires an API token; see `docs/observation-coverage.md`.
+- **Kubernetes change timeline** (`GET /api/changes`, opt-in `changes.enabled`/`--change-timeline`):
+  namespace-scoped rollout/pod lifecycle markers for a bounded `[since, until)` window, without event
+  messages or annotations. Streaming item/page/byte limits report `partial`; markers use only recorded
+  first/last observations inside the window, and spanning rollups with neither observation inside are
+  counted as `unplacedAggregates`. Requires `list` on core v1 events.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
   distinct filter and view mode, slow-client drop accounting. A corrected entry is filtered on its corrected
   fields: sent again if it matches, retracted in the same live batch format if it no longer matches.
@@ -201,6 +202,14 @@ user-visible capability.
 - **Compare windows**: server-ranked volume, error-rate, and p95 changes by workload, namespace, or HTTP
   route, with retained coverage and one-click switching between windows in List drill-downs.
 - **Failures**: ranked error/warning signatures, baseline status and retained coverage, and scoped examples.
+  **Explain a connection** queries retained metadata for a `namespace/pod` source via read-authenticated
+  `GET /api/explain-connection?source=&destination=&since=&until=`. Both bounds are required, the end is
+  exclusive, and the window is limited to one hour. Bounds accept RFC3339, Unix seconds or relative durations,
+  with `until=now` supported. Destination forms are `ip:<address>[:port]` (bracket IPv6 with a port),
+  `service:<namespace>/<name>` (retained label candidates plus current EndpointSlice readiness), and
+  `dns:<name>` (DNS queries only). Search-suffix attribution is heuristic. The result separates retained
+  observations, timestamped current Service inventory, and unknowns. Worker and Hubble signals cannot
+  establish continuous historical coverage.
 - Badges for unpaired entries and non-allow AppSec verdicts; DNS, Kafka (decode state, error partition, group)
   and AMQP (direction, channel, ack scope) details in entry detail.
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).

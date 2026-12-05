@@ -257,6 +257,10 @@ Origins allowed on the API/WebSockets; default is same-origin only),
 `--tls-cert` / `--tls-key` (serve HTTPS/wss; the worker takes `--hub-ca` to
 verify a private-CA cert on its `wss://` hub connection).
 
+With an API token configured, [`GET /api/coverage`](docs/observation-coverage.md)
+shows recent worker and Hubble observation evidence, independently of captured
+entry retention.
+
 ## Configuration (Helm values)
 
 | Value | Default | Description |
