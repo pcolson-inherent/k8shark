@@ -272,6 +272,14 @@ describe("groupDns: search-suffix retry chains", () => {
 });
 
 describe("groupDns: search-suffix name relationship", () => {
+  it("does not infer a walk from a shared prefix without an unsuffixed query", () => {
+    const entries = [
+      paired({ pod: POD_A, qname: "api.prod.example", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000 }),
+      paired({ pod: POD_A, qname: "api.dev.example", qtype: "A", transport: "udp", outcome: "answer", rcode: "0", at: 1_300 }),
+    ];
+    expect(groupDns(entries).sequences).toEqual([]);
+  });
+
   it("does not label unrelated NXDOMAIN lookups inside the retry window as a walk", () => {
     const entries: Entry[] = [
       paired({ pod: POD_A, qname: "cache.shop.svc.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000 }),

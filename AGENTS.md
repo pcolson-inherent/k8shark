@@ -195,6 +195,8 @@ user-visible capability.
 - **Compare windows**: server-ranked volume, error-rate, and p95 changes by workload, namespace, or HTTP
   route, with retained coverage and one-click switching between windows in List drill-downs.
 - **Failures**: ranked error/warning signatures, baseline status and retained coverage, and scoped examples.
+- **DNS troubleshooting**: scoped observations and reply states, with a source-pod selector and inferred
+  UDP-to-TCP fallback and search-suffix retries (anchored to an observed unsuffixed query).
 - Badges for unpaired entries and non-allow AppSec verdicts; DNS, Kafka (decode state, error partition, group)
   and AMQP (direction, channel, ack scope) details in entry detail.
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).
