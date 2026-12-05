@@ -23,14 +23,30 @@ func TestEntryExplanation(t *testing.T) {
 		Response: api.Payload{StatusCode: 500, Body: "private-body"}})
 	s.store.add(&api.Entry{ID: "502", Protocol: api.ProtocolHTTP, StatusCode: 502,
 		Timestamp: at, TraceID: "private-trace", Destination: proxy})
-	s.store.add(&api.Entry{ID: "leg", Protocol: api.ProtocolHTTP, Timestamp: at.Add(time.Second),
-		TraceID: "private-trace", Node: "n1", Source: caller, Destination: backend})
-	reset := api.Entry{ID: "unrelated", Protocol: api.ProtocolTCP, Timestamp: at,
+	// A separate TCP entry on the downstream tuple is never live evidence: the
+	// worker does not emit generic flows for L7-dissected connections.
+	s.store.add(&api.Entry{ID: "tcp", Protocol: api.ProtocolTCP, Timestamp: at,
 		Node: "n1", Source: caller, Destination: backend,
-		L4: &api.L4Info{ServerTCPFlags: "ACK,RST", DurationMs: 2000}}
-	unrelated := reset
-	unrelated.Source.Port++
-	s.store.add(&unrelated)
+		L4: &api.L4Info{ServerTCPFlags: "ACK,RST", DurationMs: 2000}})
+	// Legs that must not correlate: another trace, another source, a client-only reset.
+	s.store.add(&api.Entry{ID: "other-trace", Protocol: api.ProtocolHTTP, Timestamp: at,
+		TraceID: "private-other", Node: "n1", Source: caller, Destination: backend,
+		Pairing: api.PairingUnpairedRequest, L4: &api.L4Info{ServerTCPFlags: "ACK,RST"}})
+	s.store.add(&api.Entry{ID: "other-source", Protocol: api.ProtocolHTTP, Timestamp: at,
+		TraceID: "private-trace", Node: "n1", Source: api.Endpoint{IP: "10.0.0.9", Port: 34567}, Destination: backend,
+		Pairing: api.PairingUnpairedRequest, L4: &api.L4Info{ServerTCPFlags: "ACK,RST"}})
+	s.store.add(&api.Entry{ID: "client-reset", Protocol: api.ProtocolHTTP, Timestamp: at,
+		TraceID: "private-trace", Node: "n1", Source: caller, Destination: backend,
+		Pairing: api.PairingUnpairedRequest, L4: &api.L4Info{ClientTCPFlags: "ACK,RST", ServerTCPFlags: "SYN,ACK"}})
+	// The live shape: the downstream request left unpaired when the backend
+	// reset the connection, carrying the server RST in its own L4 snapshot.
+	leg := api.Entry{ID: "pending", Protocol: api.ProtocolHTTP, Timestamp: at.Add(time.Second),
+		TraceID: "private-trace", Node: "n1", Source: caller, Destination: backend,
+		Pairing: api.PairingUnpairedRequest, L4: &api.L4Info{ServerTCPFlags: "SYN,ACK,RST"}}
+	late := leg
+	late.ID = "late"
+	late.Timestamp = at.Add(explanationWindow + time.Second)
+	s.store.add(&late)
 
 	get := func(id string, auth bool, status int) errorExplanation {
 		t.Helper()
@@ -63,9 +79,10 @@ func TestEntryExplanation(t *testing.T) {
 	if got := get("502", true, http.StatusOK); got.BackendReset != nil {
 		t.Fatal("unrelated reset was included")
 	}
-	reset.ID = "linked"
-	s.store.add(&reset)
-	if got := get("502", true, http.StatusOK); got.StatusCode != 502 || got.BackendReset == nil {
+	leg.ID = "linked"
+	s.store.add(&leg)
+	if got := get("502", true, http.StatusOK); got.StatusCode != 502 || got.BackendReset == nil ||
+		!got.BackendReset.Equal(leg.Timestamp) {
 		t.Fatalf("linked HTTP 502 explanation = %+v", got)
 	}
 	get("linked", true, http.StatusBadRequest)

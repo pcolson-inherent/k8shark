@@ -44,53 +44,28 @@ func observedHTTPStatus(entry *api.Entry) int {
 	return entry.StatusCode
 }
 
-type explanationTuple struct {
-	node, src, dst   string
-	srcPort, dstPort int
-}
-
-func explanationConnection(e *api.Entry) explanationTuple {
-	return explanationTuple{e.Node, e.Source.IP, e.Destination.IP, e.Source.Port, e.Destination.Port}
-}
-
+// findBackendReset looks for a server-side TCP reset on a downstream HTTP leg
+// of the selected request. The reset is only taken from the leg's own L4
+// snapshot: once a connection carries a dissected L7 request the worker marks
+// it L7 and never emits it again as a generic TCP flow, so a separate TCP
+// entry for the same tuple is not live evidence and is deliberately ignored.
+// Nothing is inferred from temporal proximity alone.
 func (s *Server) findBackendReset(anchor *api.Entry) *time.Time {
 	window := queryWindow{Since: anchor.Timestamp.Add(-explanationWindow), Until: anchor.Timestamp.Add(explanationWindow)}
 	// A trace alone can be reused. Require a downstream HTTP observation from
-	// the selected destination, then match the capturing node and full tuple.
+	// the selected destination, captured on a known node with a full tuple,
+	// whose own L4 snapshot records the server's RST.
 	legs := s.store.recent(32, func(e *api.Entry) bool {
 		return e.ID != anchor.ID && e.Protocol == api.ProtocolHTTP && e.TraceID == anchor.TraceID &&
 			e.Source.IP == anchor.Destination.IP && e.Destination.IP != "" &&
 			e.Node != "" && e.Source.Port > 0 && e.Destination.Port > 0 && window.contains(e.Timestamp)
 	})
-	connections := make(map[explanationTuple]time.Time, len(legs))
 	for _, leg := range legs {
-		// Workers can attach the reset flags directly to a decoded HTTP leg
-		// instead of emitting a separate TCP entry.
 		if hasBackendReset(leg) {
 			return &leg.Timestamp
 		}
-		key := explanationConnection(leg)
-		if connections[key].Before(leg.Timestamp) {
-			connections[key] = leg.Timestamp
-		}
 	}
-	if len(connections) == 0 {
-		return nil
-	}
-	resets := s.store.recent(1, func(e *api.Entry) bool {
-		if e.Protocol != api.ProtocolTCP || !hasBackendReset(e) || e.L4.DurationMs < 0 ||
-			e.L4.DurationMs > int64((1<<63-1)/time.Millisecond) {
-			return false
-		}
-		requestTime, found := connections[explanationConnection(e)]
-		resetTime := e.Timestamp.Add(time.Duration(e.L4.DurationMs) * time.Millisecond)
-		return found && !requestTime.Before(e.Timestamp) && !resetTime.Before(requestTime) && window.contains(resetTime)
-	})
-	if len(resets) == 0 {
-		return nil
-	}
-	reset := resets[0]
-	return &reset.Timestamp
+	return nil
 }
 
 func hasBackendReset(e *api.Entry) bool {
