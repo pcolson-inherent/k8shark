@@ -57,6 +57,15 @@ type Options struct {
 	BodyBytes     int  // per-direction body cap (0 => DefaultBodyCaptureBytes)
 	RawBytes      int  // per-direction raw hex cap (0 => DefaultRawCaptureBytes; <0 disables raw)
 
+	// CaptureProfile ("" = full) and CaptureHeaders ("" = the profile's) are
+	// resolved by ApplyCaptureProfile, see profile.go.
+	CaptureProfile string
+	CaptureHeaders string
+
+	// Byte budgets (0 => the config defaults), see budget.go.
+	PendingBudgetBytes int64 // request data held while awaiting replies
+	QueueBudgetBytes   int64 // entries queued for the hub
+
 	// RedactHeaders scrubs the values of well-known credential-bearing HTTP
 	// headers (authorization, cookie, ...), sensitive HTTP query params
 	// (token, api_key, ...) and RESP auth command arguments (AUTH, HELLO's
@@ -85,10 +94,23 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 	if opts.Targeted && (opts.Demo || opts.PcapFile != "" || opts.EnableTLS || opts.EnableGoTLS) {
 		return errors.New("targeted capture requires AF_PACKET alone")
 	}
+	if opts.PendingBudgetBytes < 0 {
+		return fmt.Errorf("--pending-budget-bytes must be non-negative")
+	}
+	if opts.QueueBudgetBytes < 0 {
+		return fmt.Errorf("--queue-budget-bytes must be non-negative")
+	}
 	if opts.DemoRPS <= 0 {
 		opts.DemoRPS = 25
 	}
 	s := newSink(opts.HubURL, opts.HubToken, opts.Node, log)
+	if opts.QueueBudgetBytes > 0 {
+		s.queueBudget = opts.QueueBudgetBytes
+	}
+	s.trim = opts.entryTrim()
+	if opts.CaptureProfile == ProfileMetadata {
+		log.Info("metadata capture profile", "bodies", opts.CaptureBodies, "raw", opts.RawBytes >= 0, "headers", opts.CaptureHeaders)
+	}
 	if opts.HubCA != "" {
 		if err := s.setHubCA(opts.HubCA); err != nil {
 			return fmt.Errorf("loading --hub-ca: %w", err)
@@ -184,12 +206,12 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 			"hint", "check privileges (root, NET_RAW, BPF) or pass --demo for synthetic traffic")
 	}
 
-	p.captureOpts = opts
 	return captureLoop(ctx, log, p, src, reopenLive)
 }
 
 func configuredPipeline(s *sink, log *slog.Logger, opts Options) *pipeline {
 	p := newPipeline(s, opts.Node, opts.NodeIP, log)
+	p.captureOpts = opts
 	if len(opts.RedisPorts) > 0 || len(opts.ValkeyPorts) > 0 {
 		p.respPorts = buildRespPorts(opts.RedisPorts, opts.ValkeyPorts)
 	}
@@ -241,7 +263,6 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 	assembler := newWorkerAssembler(p, &liveStreams, &streamCreates)
 	assemblerCreated := streamCreates.Load()
 	var scopeChanged <-chan struct{}
-	opts := p.captureOpts
 	if p.sink.scope != nil {
 		scopeChanged = p.sink.scope.changed
 	}
@@ -251,15 +272,13 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 		}
 		lease := p.sink.scope.lease.Load()
 		if lease != nil && lease.epoch != p.scopeEpoch {
-			assembler.FlushAll()
-			p = configuredPipeline(p.sink, log, opts)
-			p.scopeEpoch = lease.epoch
+			p = rotateScopePipeline(p, assembler, lease.epoch)
 			assembler = newWorkerAssembler(p, &liveStreams, &streamCreates)
 			assemblerCreated = streamCreates.Load()
 		}
 	}
 	if scopeChanged != nil {
-		defer func() { assembler.FlushAll() }()
+		defer func() { retireScopePipeline(p, assembler) }()
 	}
 
 	var packets <-chan gopacket.Packet
@@ -355,6 +374,23 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 	}
 }
 
+func retireScopePipeline(p *pipeline, assembler *tcpassembly.Assembler) {
+	assembler.FlushAll()
+	p.scopeReaders.Wait()
+	p.conns, p.dns, p.mongo, p.kafka = nil, nil, nil, nil
+	p.flows, p.pairingStreams = nil, nil
+	p.pendingBytes = 0
+}
+
+func rotateScopePipeline(p *pipeline, assembler *tcpassembly.Assembler, epoch uint64) *pipeline {
+	// FlushAll signals EOF; it does not join the parsers. Don't start a second
+	// budget-bearing pipeline until the old readers have finished.
+	retireScopePipeline(p, assembler)
+	next := configuredPipeline(p.sink, p.log, p.captureOpts)
+	next.scopeEpoch = epoch
+	return next
+}
+
 func newWorkerAssembler(p *pipeline, liveStreams *atomic.Int64, streamCreates *atomic.Uint64) *tcpassembly.Assembler {
 	a := tcpassembly.NewAssembler(tcpassembly.NewStreamPool(&tcpStreamFactory{p: p, liveStreams: liveStreams, streamCreates: streamCreates}))
 	a.MaxBufferedPagesTotal = maxBufferedPagesTotal
@@ -447,8 +483,6 @@ func (p *pipeline) route(assembler *tcpassembly.Assembler, pkt gopacket.Packet) 
 		return // hub told this worker to stop turning capture into entries
 	}
 	if scope := p.sink.scope; scope != nil {
-		scope.mu.RLock()
-		defer scope.mu.RUnlock()
 		lease := scope.lease.Load()
 		if !lease.allows(p.scopeEpoch, time.Now()) || !lease.matches(pkt) {
 			return

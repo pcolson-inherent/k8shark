@@ -75,6 +75,7 @@ type kafkaPending struct {
 	src, dst   api.Endpoint
 	ts         time.Time
 	raw        *api.RawView
+	charge     int // see pendingReq.charge
 }
 
 // consumeKafkaID dissects one direction of a Kafka connection. isRequest means
@@ -121,7 +122,7 @@ func readKafkaFrame(br *bufio.Reader) ([]byte, error) {
 	return buf, nil
 }
 
-func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key string, src, dst api.Endpoint) {
+func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key connTuple, src, dst api.Endpoint) {
 	marked := false
 	for {
 		payload, err := readKafkaFrame(br)
@@ -157,7 +158,7 @@ func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key string, sr
 	}
 }
 
-func (p *pipeline) kafkaResponses(br *bufio.Reader, cr *capReader, key string) {
+func (p *pipeline) kafkaResponses(br *bufio.Reader, cr *capReader, key connTuple) {
 	for {
 		payload, err := readKafkaFrame(br)
 		if err != nil {
@@ -171,39 +172,36 @@ func (p *pipeline) kafkaResponses(br *bufio.Reader, cr *capReader, key string) {
 	}
 }
 
-func (p *pipeline) kafkaStore(key string, corrID int32, pend *kafkaPending) {
+func (p *pipeline) kafkaStore(key connTuple, corrID int32, pend *kafkaPending) {
+	charge := pendingOverhead + len(pend.topic) + len(pend.clientID) +
+		len(pend.groupID) + len(pend.summary) + rawBytes(pend.raw)
+	rk := reqKey{key, corrID}
 	p.mu.Lock()
-	p.kafka[kafkaKey(key, corrID)] = pend
-	evictOverCapLocked(p.kafka, p.maxPending, nil)
+	// A reused id must never leave the older request there to take the reply.
+	if previous := p.kafka[rk]; previous != nil {
+		delete(p.kafka, rk)
+		p.releasePendingLocked(&previous.charge)
+	}
+	if !p.reservePendingLocked(charge) {
+		p.mu.Unlock()
+		p.emit(p.kafkaEntry(pend, api.PairingUnpairedRequest, pairingBudget))
+		return
+	}
+	pend.charge = charge
+	p.kafka[rk] = pend
+	if evicted := evictOverCapLocked(p.kafka, p.maxPending, nil); evicted != nil {
+		p.releasePendingLocked(&evicted.charge)
+	}
 	p.mu.Unlock()
 }
 
-func (p *pipeline) kafkaComplete(key string, corrID int32, body []byte, raw *api.RawView) {
-	mk := kafkaKey(key, corrID)
-	p.mu.Lock()
-	pend := p.kafka[mk]
-	delete(p.kafka, mk)
-	p.mu.Unlock()
-	if pend == nil {
-		return // no matching request (capture started mid-connection)
-	}
-	respDetail := kafkaResponseOutcome(pend.apiKey, pend.apiVersion, body)
-	status, summary := "", "outcome unknown"
-	switch {
-	case respDetail.ErrorCode != 0:
-		status = "error"
-		summary = "error " + strconv.Itoa(respDetail.ErrorCode)
-	case respDetail.DecodeState == api.KafkaDecoded:
-		status, summary = "success", "ok"
-	case respDetail.DecodeState == api.KafkaPartial:
-		summary = "outcome partially decoded"
-	}
-	now := time.Now()
-	p.emit(&api.Entry{
+// kafkaEntry builds the request half of an entry. With a pairing set it is a
+// complete one-sided observation.
+func (p *pipeline) kafkaEntry(pend *kafkaPending, pairing, reason string) *api.Entry {
+	e := &api.Entry{
 		ID:          p.node + "-kafka-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolKafka,
 		Timestamp:   pend.ts,
-		ElapsedMs:   now.Sub(pend.ts).Milliseconds(),
 		Node:        p.node,
 		NodeIP:      p.nodeIP,
 		Source:      pend.src,
@@ -220,17 +218,47 @@ func (p *pipeline) kafkaComplete(key string, corrID int32, body []byte, raw *api
 				CorrelationID: pend.corrID,
 			},
 		},
-		Response: api.Payload{
-			Summary: summary,
-			Raw:     raw,
-			Kafka:   &respDetail,
-		},
-		Status: status,
-	})
+		Pairing:       pairing,
+		PairingReason: reason,
+	}
+	if pairing != "" {
+		e.Status = "warning"
+	}
+	return e
 }
 
-func kafkaKey(connKey string, corrID int32) string {
-	return connKey + "/" + strconv.FormatInt(int64(corrID), 10)
+func (p *pipeline) kafkaComplete(key connTuple, corrID int32, body []byte, raw *api.RawView) {
+	mk := reqKey{key, corrID}
+	p.mu.Lock()
+	pend := p.kafka[mk]
+	delete(p.kafka, mk)
+	if pend != nil {
+		p.releasePendingLocked(&pend.charge)
+	}
+	p.mu.Unlock()
+	if pend == nil {
+		return // no matching request (capture started mid-connection)
+	}
+	respDetail := kafkaResponseOutcome(pend.apiKey, pend.apiVersion, body)
+	status, summary := "", "outcome unknown"
+	switch {
+	case respDetail.ErrorCode != 0:
+		status = "error"
+		summary = "error " + strconv.Itoa(respDetail.ErrorCode)
+	case respDetail.DecodeState == api.KafkaDecoded:
+		status, summary = "success", "ok"
+	case respDetail.DecodeState == api.KafkaPartial:
+		summary = "outcome partially decoded"
+	}
+	e := p.kafkaEntry(pend, "", "")
+	e.ElapsedMs = time.Since(pend.ts).Milliseconds()
+	e.Response = api.Payload{
+		Summary: summary,
+		Raw:     raw,
+		Kafka:   &respDetail,
+	}
+	e.Status = status
+	p.emit(e)
 }
 
 // kafkaSummary renders the human one-line description, e.g.

@@ -56,6 +56,7 @@ const (
 // are buffered on a channel; if the hub is unreachable the buffer drops the
 // newest (incoming) entry rather than blocking capture.
 type sink struct {
+	seq      atomic.Uint64 // shared by all scope epochs for the lifetime of the worker
 	scope    *workerScope
 	hubURL   string
 	hubToken string // bearer token sent on dial ("" = no auth)
@@ -108,6 +109,18 @@ type sink struct {
 	tlsLagDrops    atomic.Uint64
 	tlsBudgetDrops atomic.Uint64
 
+	trim entryTrim // applied to every entry queued (capture profile); set before use
+
+	// queuedBytes is the entryBytes sum of what s.ch holds; queueBudget bounds
+	// it (see budget.go). pendingHighWater/pendingBudgetDrops are the same
+	// report for the pipeline's pairing maps, set from there.
+	queueBudget        int64
+	queuedBytes        atomic.Int64
+	queueHighWater     atomic.Uint64
+	queueBudgetDrops   atomic.Uint64
+	pendingHighWater   atomic.Uint64
+	pendingBudgetDrops atomic.Uint64
+
 	// tcpLossEvents counts AF_PACKET TCP stream directions truncated after a
 	// lost segment surfaced as tcpreader.DataLost (LossErrors): the
 	// connection's pending requests are purged and the direction dropped, so
@@ -125,6 +138,7 @@ func newSink(hubURL, hubToken, node string, log *slog.Logger) *sink {
 		dialer:       websocket.DefaultDialer,
 		ch:           make(chan *api.Entry, 1024),
 		pauseChanged: make(chan struct{}, 1),
+		queueBudget:  config.DefaultQueueBudgetBytes,
 	}
 }
 
@@ -154,17 +168,55 @@ func (s *sink) paused() bool {
 	return s.capturePaused.Load()
 }
 
-// emit queues an entry, dropping the incoming (newest) entry if the buffer is
-// full so capture never blocks. Full-buffer drops are counted and logged every
-// 1000 so they aren't completely invisible.
+// emit applies the capture profile before queuing a new entry.
 func (s *sink) emit(e *api.Entry) {
+	s.trim.apply(e)
+	s.enqueue(e)
+}
+
+// enqueue drops the newest entry if the buffer is full by count or by bytes.
+func (s *sink) enqueue(e *api.Entry) {
+	size := entryBytes(e)
+	if c := s.scope; c != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !s.entryInScope(e) {
+			return
+		}
+	}
+	var queued int64
+	for {
+		current := s.queuedBytes.Load()
+		if size > s.queueBudget-current {
+			s.queueBudgetDrops.Add(1)
+			s.countDrop("byte budget")
+			return
+		}
+		queued = current + size
+		if s.queuedBytes.CompareAndSwap(current, queued) {
+			break
+		}
+	}
 	select {
 	case s.ch <- e:
+		raiseHighWater(&s.queueHighWater, uint64(queued))
 	default:
-		// buffer full — drop this (newest) entry to keep capture non-blocking
-		if n := s.dropped.Add(1); n%1000 == 0 {
-			s.log.Warn("hub sink buffer full, dropping entries", "dropped", n)
-		}
+		s.queuedBytes.Add(-size)
+		s.countDrop("queue full")
+	}
+}
+
+func (s *sink) countDrop(reason string) {
+	if n := s.dropped.Add(1); n%1000 == 0 {
+		s.log.Warn("hub sink buffer full, dropping entries", "dropped", n, "reason", reason)
+	}
+}
+
+// dequeued returns an entry's bytes to the queue budget; call it for every
+// entry received from s.ch.
+func (s *sink) dequeued(e *api.Entry) {
+	if e != nil {
+		s.queuedBytes.Add(-entryBytes(e))
 	}
 }
 
@@ -294,23 +346,21 @@ func (s *sink) assembleBatch(first *api.Entry) ([]byte, []*api.Entry) {
 	entries := []*api.Entry{first}
 	size := len(b)
 
-drain:
 	for len(entries) < sinkBatchMaxEntries && size < sinkBatchMaxBytes {
-		select {
-		case e := <-s.ch:
-			if e == nil || !s.entryInScope(e) {
-				continue
-			}
-			eb, err := json.Marshal(e)
-			if err != nil {
-				continue // same silent skip a marshal failure got before batching
-			}
-			add(e, eb)
-			entries = append(entries, e)
-			size += len(eb)
-		default:
-			break drain // nothing else queued — send now rather than wait for more
+		e, ok := s.takeBatchEntry(first)
+		if !ok {
+			break // nothing else queued — send now rather than wait for more
 		}
+		if e == nil {
+			continue
+		}
+		eb, err := json.Marshal(e)
+		if err != nil {
+			continue // same silent skip a marshal failure got before batching
+		}
+		add(e, eb)
+		entries = append(entries, e)
+		size += len(eb)
 	}
 
 	if len(entries) == 1 && len(updates) == 0 {
@@ -329,6 +379,24 @@ drain:
 	return append(frame, `]}`...), entries
 }
 
+func (s *sink) takeBatchEntry(first *api.Entry) (*api.Entry, bool) {
+	if c := s.scope; c != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		// Don't take entries of a newer epoch while assembling an old frame.
+		if !s.entryInScope(first) {
+			return nil, false
+		}
+	}
+	select {
+	case e := <-s.ch:
+		s.dequeued(e)
+		return e, true
+	default:
+		return nil, false
+	}
+}
+
 func appendEntriesJSON(dst []byte, raws [][]byte) []byte {
 	for i, r := range raws {
 		if i > 0 {
@@ -337,6 +405,29 @@ func appendEntriesJSON(dst []byte, raws [][]byte) []byte {
 		dst = append(dst, r...)
 	}
 	return dst
+}
+
+// stats is the periodic self-report sent to the hub.
+func (s *sink) stats() *api.WorkerStats {
+	return &api.WorkerStats{
+		Node:           s.node,
+		EntriesSent:    s.sent.Load(),
+		Dropped:        s.dropped.Load(),
+		CaptureLive:    s.captureLive.Load(),
+		CaptureTLS:     s.captureTLS.Load(),
+		CapturePaused:  s.capturePaused.Load(),
+		RingPackets:    s.ringPackets.Load(),
+		RingDrops:      s.ringDrops.Load(),
+		FlowsEvicted:   s.flowsEvicted.Load(),
+		TLSLagDrops:    s.tlsLagDrops.Load(),
+		TLSBudgetDrops: s.tlsBudgetDrops.Load(),
+		TCPLossEvents:  s.tcpLossEvents.Load(),
+
+		PendingBytesHighWater: s.pendingHighWater.Load(),
+		PendingBudgetDrops:    s.pendingBudgetDrops.Load(),
+		QueueBytesHighWater:   s.queueHighWater.Load(),
+		QueueBudgetDrops:      s.queueBudgetDrops.Load(),
+	}
 }
 
 // pump writes buffered entries (plus a periodic self-report frame) to the
@@ -380,20 +471,7 @@ func (s *sink) pump(ctx context.Context, conn *websocket.Conn) {
 		case <-readerDone:
 			return
 		case <-stats.C:
-			b, err := json.Marshal(api.Envelope{Type: api.MsgWorkerStats, WorkerStats: &api.WorkerStats{
-				Node:           s.node,
-				EntriesSent:    s.sent.Load(),
-				Dropped:        s.dropped.Load(),
-				CaptureLive:    s.captureLive.Load(),
-				CaptureTLS:     s.captureTLS.Load(),
-				CapturePaused:  s.capturePaused.Load(),
-				RingPackets:    s.ringPackets.Load(),
-				RingDrops:      s.ringDrops.Load(),
-				FlowsEvicted:   s.flowsEvicted.Load(),
-				TLSLagDrops:    s.tlsLagDrops.Load(),
-				TLSBudgetDrops: s.tlsBudgetDrops.Load(),
-				TCPLossEvents:  s.tcpLossEvents.Load(),
-			}})
+			b, err := json.Marshal(api.Envelope{Type: api.MsgWorkerStats, WorkerStats: s.stats()})
 			if err != nil {
 				continue
 			}
@@ -402,6 +480,7 @@ func (s *sink) pump(ctx context.Context, conn *websocket.Conn) {
 				return
 			}
 		case e := <-s.ch:
+			s.dequeued(e)
 			if err := s.writeEntries(conn, e, time.Now().Add(sinkWriteTimeout)); err != nil {
 				return
 			}
@@ -414,23 +493,42 @@ func (s *sink) entryInScope(e *api.Entry) bool {
 }
 
 func (s *sink) writeEntries(conn *websocket.Conn, first *api.Entry, deadline time.Time) error {
-	if s.scope != nil {
-		s.scope.mu.RLock()
-		defer s.scope.mu.RUnlock()
-		if lease := s.scope.lease.Load(); lease != nil && lease.expires.Before(deadline) {
-			deadline = lease.expires
-		}
-	}
 	frame, batched := s.assembleBatch(first)
 	if len(batched) == 0 {
 		return nil
 	}
+	if c := s.scope; c != nil {
+		c.mu.Lock()
+		lease := c.lease.Load()
+		if !lease.allows(first.CaptureEpoch, time.Now()) {
+			c.mu.Unlock()
+			return nil
+		}
+		c.writing = conn
+		c.mu.Unlock()
+		defer func() {
+			c.mu.Lock()
+			if c.writing == conn {
+				c.writing = nil
+			}
+			c.mu.Unlock()
+		}()
+		if lease.expires.Before(deadline) {
+			deadline = lease.expires
+		}
+		// The hub checks its own generation too: closing a socket cannot
+		// retract a complete frame already buffered on the receiver.
+		generation, _ := json.Marshal(lease.generation)
+		frame = append(frame[:len(frame)-1], `,"captureGeneration":`...)
+		frame = append(frame, generation...)
+		frame = append(frame, '}')
+	}
 	_ = conn.SetWriteDeadline(deadline)
 	if err := conn.WriteMessage(websocket.TextMessage, frame); err != nil {
 		// Requeue exactly the in-flight entries so a reconnect can retry.
-		// emit keeps the buffer bounded if fresh capture has filled it.
+		// The capture profile was already applied when they were first emitted.
 		for _, e := range batched {
-			s.emit(e)
+			s.enqueue(e)
 		}
 		return err
 	}
@@ -446,6 +544,7 @@ func (s *sink) drain(conn *websocket.Conn, deadline time.Time) {
 	for time.Now().Before(deadline) {
 		select {
 		case e := <-s.ch:
+			s.dequeued(e)
 			if err := s.writeEntries(conn, e, deadline); err != nil {
 				return
 			}

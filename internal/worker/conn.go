@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"net/netip"
 	"strconv"
 
 	"github.com/google/gopacket"
@@ -21,17 +22,56 @@ type connID struct {
 	dstPort int
 }
 
-// key returns the canonical connection key. It MUST order identically to the
-// existing connKey(netFlow, transport) so entries reaching the pipeline via
-// different sources (AF_PACKET vs. eBPF) still join the same FIFO pairing
-// state when they happen to share a key.
-func (c connID) key() string {
+// connTuple is the canonical, direction-independent identity of a connection,
+// keying the pairing and flow maps. It is comparable and, for IP connections,
+// built without allocating: trackTCP needs one for every captured packet, so
+// formatting a string there dominated TCP accounting's allocations.
+type connTuple struct {
+	lo, hi netip.AddrPort // ordered so both directions produce the same value
+	// synthetic identifies the connections that have no IP tuple: eBPF TLS
+	// streams whose socket was not resolved are named "pid:<n>" and carry a
+	// thread id where the port would be, which does not fit an AddrPort.
+	synthetic string
+}
+
+// reqKey pairs the protocols that correlate by request id rather than by order
+// (MongoDB requestID, Kafka correlation_id).
+type reqKey struct {
+	conn connTuple
+	id   int32
+}
+
+func newConnTuple(a, b netip.AddrPort) connTuple {
+	if b.Compare(a) < 0 {
+		a, b = b, a
+	}
+	return connTuple{lo: a, hi: b}
+}
+
+// key returns the canonical connection key. It MUST equal connKey(netFlow,
+// transport) for the same connection so entries reaching the pipeline via
+// different sources (AF_PACKET vs. eBPF) join the same FIFO pairing state.
+// IPv4-mapped IPv6 addresses (a dual-stack socket) are unmapped on both paths.
+func (c connID) key() connTuple {
+	src, srcOK := parseAddrPort(c.srcIP, c.srcPort)
+	dst, dstOK := parseAddrPort(c.dstIP, c.dstPort)
+	if srcOK && dstOK {
+		return newConnTuple(src, dst)
+	}
 	a := c.srcIP + ":" + strconv.Itoa(c.srcPort)
 	b := c.dstIP + ":" + strconv.Itoa(c.dstPort)
-	if a < b {
-		return a + "|" + b
+	if b < a {
+		a, b = b, a
 	}
-	return b + "|" + a
+	return connTuple{synthetic: a + "|" + b}
+}
+
+func parseAddrPort(ip string, port int) (netip.AddrPort, bool) {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || port < 0 || port > 0xffff {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(addr.Unmap(), uint16(port)), true
 }
 
 // endpoints returns the (src, dst) api.Endpoint pair, unresolved (Name/
@@ -42,7 +82,7 @@ func (c connID) endpoints() (src, dst api.Endpoint) {
 }
 
 type responseFlow struct {
-	key            string
+	key            connTuple
 	protocol       api.Protocol
 	client, server api.Endpoint
 }

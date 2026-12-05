@@ -220,7 +220,7 @@ func (p *pipeline) evictOverCapLocked() {
 
 // markL7 flags a connection as L7-dissected so trackTCP won't emit a duplicate
 // generic flow for it.
-func (p *pipeline) markL7(key string) {
+func (p *pipeline) markL7(key connTuple) {
 	p.flowMu.Lock()
 	if f := p.flows[key]; f != nil {
 		f.l7 = true
@@ -401,7 +401,7 @@ func buildL4Info(f *flowState) *api.L4Info {
 
 // snapshotL4 returns a copy of the L4Info for a connection, or nil if unknown.
 // It takes only flowMu (never nested inside p.mu) to avoid lock-order deadlock.
-func (p *pipeline) snapshotL4(key string) *api.L4Info {
+func (p *pipeline) snapshotL4(key connTuple) *api.L4Info {
 	p.flowMu.Lock()
 	f := p.flows[key]
 	if f == nil || f.firstSeen.IsZero() {
@@ -475,7 +475,7 @@ func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length i
 func (p *pipeline) flushFlows(idle time.Duration) {
 	now := time.Now()
 	var toEmit []*flowState
-	var stale []string
+	var stale []connTuple
 
 	p.flowMu.Lock()
 	for k, f := range p.flows {

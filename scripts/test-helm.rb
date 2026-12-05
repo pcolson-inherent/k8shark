@@ -130,6 +130,7 @@ check(hub.fetch("volumes").any? { |volume| volume == { "name" => "export", "empt
 _, errors, status = render("--set-string", "hub.export.file=/entries.jsonl")
 check(!status.success? && errors.include?("hub.export.file must be a file directly under"), "unsafe export path should fail rendering")
 
+worker_args = ->(documents) { pod(documents, "k8shark-worker").fetch("containers").first.fetch("args") }
 worker = pod(defaults, "k8shark-worker")
 check(!worker.key?("priorityClassName") && worker["terminationGracePeriodSeconds"] == 10, "unexpected worker scheduling defaults")
 hub_priority = chart("--set", "priorityClassName=hub-priority")
@@ -139,6 +140,27 @@ custom = chart("--set", "worker.priorityClassName=system-node-critical,worker.te
 worker = pod(custom, "k8shark-worker")
 check(worker["priorityClassName"] == "system-node-critical" && worker["terminationGracePeriodSeconds"] == 0, "missing worker overrides")
 check(!pod(custom, "k8shark-hub").key?("priorityClassName"), "worker priority class must not affect the hub")
+
+check(worker_args.call(defaults).none? { |arg| arg.include?("-budget-bytes") }, "default budgets belong to the binary")
+budgets = worker_args.call(chart("--set", "worker.budgets.pendingBytes=16777216,worker.budgets.queueBytes=67108864"))
+check(budgets.include?("--pending-budget-bytes=16777216") && budgets.include?("--queue-budget-bytes=67108864"),
+      "worker budgets must render as plain integers")
+
+capture_args = lambda do |*overrides|
+  worker_args.call(chart(*overrides)).grep(/\A--(capture-|raw-bytes|body-bytes)/)
+end
+check(capture_args.call == ["--raw-bytes=512"], "default capture must stay full with 512 raw bytes")
+check(capture_args.call("--set", "worker.capture.captureBodies=true,worker.capture.rawBytes=0").empty?,
+      "full profile leaves the binary defaults alone")
+check(capture_args.call("--set", "worker.capture.captureBodies=false,worker.capture.rawBytes=-1") == ["--capture-bodies=false", "--raw-bytes=-1"],
+      "full profile keeps explicit capture options")
+check(capture_args.call("--set", "worker.capture.profile=metadata") == ["--capture-profile=metadata"],
+      "metadata profile must not be overridden by chart defaults")
+overrides = capture_args.call("--set", "worker.capture.profile=metadata,worker.capture.captureBodies=true,worker.capture.rawBytes=256,worker.capture.headers=all")
+check(overrides == ["--capture-profile=metadata", "--capture-bodies=true", "--capture-headers=all", "--raw-bytes=256"],
+      "explicit options must override the metadata profile")
+_, errors, status = render("--set", "worker.capture.profile=tiny")
+check(!status.success? && errors.include?("worker.capture.profile must be full or metadata"), "unknown profile should fail rendering")
 
 json = chart("--set", "logFormat=json")
 %w[k8shark-hub k8shark-worker].each do |name|
@@ -182,3 +204,23 @@ prom_rules = alerts.find { |doc| doc["kind"] == "PrometheusRule" }.dig("spec", "
 check(prom_rules.map { |r| r["alert"] } == %w[K8sharkUnexpectedNamespaceCrossing K8sharkIngressHairpin], "missing isolation alerts")
 check(prom_rules.all? { |r| r["for"] == "1m" && r["expr"].include?("src_namespace, dst_namespace") && r["annotations"]["summary"].include?("{{ $labels.dst_namespace }}") },
       "alerts must retain the namespaces and have a hold time")
+
+# Connection explanations list EndpointSlices in the *target* namespace, so the
+# grant must come from the cluster-wide enrichment ClusterRole bound to the hub
+# ServiceAccount — never from the release-namespaced capture-session Role.
+def endpointslice_rules(rules)
+  (rules || []).select { |r| r.fetch("apiGroups") == ["discovery.k8s.io"] && r.fetch("resources").include?("endpointslices") }
+end
+
+[defaults, chart("--set", "capture.onDemand.enabled=true")].each do |docs|
+  role = docs.find { |doc| doc["kind"] == "ClusterRole" }
+  eps = endpointslice_rules(role.fetch("rules"))
+  check(eps.size == 1 && eps.first.fetch("resources") == ["endpointslices"] && eps.first.fetch("verbs") == ["list"],
+        "enrichment ClusterRole must grant list-only EndpointSlices")
+  binding = docs.find { |doc| doc["kind"] == "ClusterRoleBinding" && doc.dig("roleRef", "name") == role.dig("metadata", "name") }
+  check(binding && binding.dig("roleRef", "kind") == "ClusterRole" &&
+        binding.fetch("subjects").any? { |s| s["kind"] == "ServiceAccount" && s["name"] == "k8shark-hub" },
+        "EndpointSlice ClusterRole must be bound cluster-wide to the hub ServiceAccount")
+  check(docs.select { |doc| doc["kind"] == "Role" }.all? { |r| endpointslice_rules(r["rules"]).empty? },
+        "EndpointSlice RBAC must not live in a namespaced Role")
+end

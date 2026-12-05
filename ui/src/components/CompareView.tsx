@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { Modal } from "./Modal";
+import { useEntryDetail, type DetailState } from "../useEntryDetail";
 import type { Entry } from "../types";
 
 // Above this many lines the O(n*m) LCS diff below gets expensive; just show
@@ -83,12 +84,25 @@ const META_ROWS: Array<[string, (e: Entry) => string]> = [
   ["summary", (e) => e.request.summary || "—"],
 ];
 
-export function CompareView({ a, b, onClose, restoreFocus }: {
+const BODY_UNAVAILABLE: Record<Exclude<DetailState, "full">, string> = {
+  loading: "loading…",
+  missing: "entry no longer retained by the hub",
+  failed: "could not load the entry",
+};
+
+export function CompareView({ a: pinnedA, b: pinnedB, onClose, restoreFocus }: {
   a: Entry;
   b: Entry;
   onClose: () => void;
   restoreFocus: () => void;
 }) {
+  const detailA = useEntryDetail(pinnedA);
+  const detailB = useEntryDetail(pinnedB);
+  const a = detailA.entry;
+  const b = detailB.entry;
+  // Rows carry no bodies, so a diff against one would claim a false difference.
+  const unavailable = ([["A", detailA.state], ["B", detailB.state]] as const)
+    .flatMap(([side, state]) => (state === "full" ? [] : [`${side}: ${BODY_UNAVAILABLE[state]}`]));
   const bodyA = a.response.body ?? "";
   const bodyB = b.response.body ?? "";
   const hasBodies = !!(a.response.body || b.response.body);
@@ -122,7 +136,14 @@ export function CompareView({ a, b, onClose, restoreFocus }: {
           </tbody>
         </table>
 
-        {hasBodies && (
+        {unavailable.length > 0 && (
+          <div className="empty-note" role="status">
+            response body diff unavailable ({unavailable.join(", ")})
+            {detailA.state === "failed" && <button type="button" className="toggle" onClick={detailA.retry}>Retry A</button>}
+            {detailB.state === "failed" && <button type="button" className="toggle" onClick={detailB.retry}>Retry B</button>}
+          </div>
+        )}
+        {unavailable.length === 0 && hasBodies && (
           <>
             <div className="subhead">response body diff</div>
             <BodyDiff a={bodyA} b={bodyB} />

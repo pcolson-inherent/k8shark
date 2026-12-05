@@ -1,14 +1,17 @@
 package worker
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
+	"github.com/gorilla/websocket"
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
@@ -57,7 +60,7 @@ func TestTargetedPacketGate(t *testing.T) {
 				if tc.selected != "" {
 					ips[netip.MustParseAddr(tc.selected)] = true
 				}
-				s.scope.install(&scopeLease{generation: "a", expires: time.Now().Add(time.Second), ips: ips})
+				s.installScope(&scopeLease{generation: "a", expires: time.Now().Add(time.Second), ips: ips})
 				p.scopeEpoch = s.scope.lease.Load().epoch
 			}
 			p.route(nil, scopePacket(t, tc.src, tc.dst))
@@ -72,17 +75,18 @@ func TestTargetedPacketGate(t *testing.T) {
 func TestTargetedScopeInvalidatesQueuedEntries(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	s.scope = &workerScope{}
-	s.scope.install(&scopeLease{generation: "first", expires: time.Now().Add(time.Second)})
+	s.installScope(&scopeLease{generation: "first", expires: time.Now().Add(time.Second)})
 	p := newPipeline(s, "n", "", discardLogger())
 	p.scopeEpoch = s.scope.lease.Load().epoch
 	p.emit(&api.Entry{})
 	first := <-s.ch
+	s.dequeued(first)
 	p.emit(&api.Entry{})
 	// The same endpoint IP may be captured again under a new pod UID.
-	s.scope.install(&scopeLease{generation: "reused", expires: time.Now().Add(time.Second)})
+	s.installScope(&scopeLease{generation: "reused", expires: time.Now().Add(time.Second)})
 	p.emit(&api.Entry{})
-	if len(s.ch) != 1 {
-		t.Fatal("retired pipeline emitted an entry")
+	if len(s.ch) != 0 || s.queuedBytes.Load() != 0 {
+		t.Fatal("rotation left stale entries or a stale byte charge")
 	}
 	if _, entries := s.assembleBatch(first); len(entries) != 0 {
 		t.Fatal("retired first entry was batched")
@@ -90,29 +94,185 @@ func TestTargetedScopeInvalidatesQueuedEntries(t *testing.T) {
 	p.scopeEpoch = s.scope.lease.Load().epoch
 	p.emit(&api.Entry{})
 	next := <-s.ch
-	if _, entries := s.assembleBatch(next); len(entries) != 0 {
-		t.Fatal("retired queued entry was batched")
-	}
-	next = <-s.ch
 	if !s.entryInScope(next) {
 		t.Fatal("fresh entry was rejected")
 	}
-	s.scope.install(nil)
+	s.installScope(nil)
 	if s.entryInScope(next) {
 		t.Fatal("entry remained eligible after inventory failure")
 	}
 }
 
 func TestTargetedScopeLeaseExpiry(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
 	c := &workerScope{}
+	s.scope = c
 	now := time.Now()
 	c.lease.Store(&scopeLease{generation: "a", epoch: 1, expires: now.Add(-time.Millisecond)})
 	if c.lease.Load().allows(1, now) {
 		t.Fatal("expired scope admitted entries")
 	}
-	c.install(&scopeLease{generation: "a", expires: now.Add(time.Second)})
+	s.installScope(&scopeLease{generation: "a", expires: now.Add(time.Second)})
 	if c.lease.Load().allows(1, now) {
 		t.Fatal("revision renewal after expiry reused stale flow state")
+	}
+}
+
+func TestTargetedScopeRefreshAndRouteDuringStalledWrite(t *testing.T) {
+	writing, release := make(chan struct{}), make(chan struct{})
+	s := sinkTestHub(t, func(conn *websocket.Conn) {
+		if readSinkEntryStart(t, conn) {
+			close(writing)
+			<-release
+		}
+	})
+	defer close(release)
+	s.scope = &workerScope{}
+	ip := netip.MustParseAddr("10.0.0.1")
+	install := func(gen string) bool {
+		return s.installScope(&scopeLease{generation: gen, expires: time.Now().Add(time.Minute), ips: map[netip.Addr]bool{ip: true}})
+	}
+	install("old")
+	p := configuredPipeline(s, discardLogger(), Options{Node: "n"})
+	p.scopeEpoch = s.scope.lease.Load().epoch
+	conn := connectSinkForLargeWrite(t, s)
+	defer conn.Close()
+	e := batchEntry("in-flight", 8<<20)
+	e.CaptureEpoch = p.scopeEpoch
+	writeDone := make(chan error, 1)
+	go func() { writeDone <- s.writeEntries(conn, e, time.Now().Add(sinkWriteTimeout)) }()
+	select {
+	case <-writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("hub did not receive the start of the write")
+	}
+	pkt := scopePacket(t, "10.0.0.1", "10.0.0.2")
+	refreshed := make(chan int, 1)
+	go func() {
+		if install("old") {
+			refreshed <- -1
+			return
+		}
+		p.route(nil, pkt)
+		p.flushFlows(0)
+		refreshed <- len(s.ch)
+	}()
+	select {
+	case n := <-refreshed:
+		if n != 1 {
+			t.Fatalf("same-generation refresh and route left %d queued entries", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled write blocked scope refresh or packet routing")
+	}
+	select {
+	case err := <-writeDone:
+		t.Fatalf("same-generation refresh interrupted the write: %v", err)
+	default:
+	}
+	install("new")
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("revoked frame completed its stalled write")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("scope rotation did not interrupt the stalled write")
+	}
+	if len(s.ch) != 0 || s.queuedBytes.Load() != 0 {
+		t.Fatal("stale entries survived or were requeued after the failed write")
+	}
+}
+
+func TestTargetedScopeRetiresReadersBeforeReusingBudget(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	s.scope = &workerScope{}
+	s.installScope(&scopeLease{generation: "a", expires: time.Now().Add(time.Minute)})
+	p := configuredPipeline(s, discardLogger(), Options{Node: "n", PendingBudgetBytes: 2 * pendingOverhead})
+	p.scopeEpoch = s.scope.lease.Load().epoch
+	a := newWorkerAssembler(p, &atomic.Int64{}, &atomic.Uint64{})
+	entered, release := make(chan struct{}), make(chan struct{})
+	p.scopeReaders.Go(func() {
+		p.enqueueRequest(connTuple{}, api.ProtocolHTTP, api.Payload{Path: "/retired"}, api.Endpoint{}, api.Endpoint{})
+		close(entered)
+		<-release
+	})
+	<-entered
+	if pendingBytesNow(p) == 0 {
+		t.Fatal("test reader did not charge pending bytes")
+	}
+	s.installScope(&scopeLease{generation: "b", expires: time.Now().Add(time.Minute)})
+	epoch := s.scope.lease.Load().epoch
+	rotated := make(chan *pipeline, 1)
+	go func() { rotated <- rotateScopePipeline(p, a, epoch) }()
+	select {
+	case <-rotated:
+		close(release)
+		t.Fatal("new pipeline started before the old reader finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case next := <-rotated:
+		if pendingBytesNow(p) != 0 || next.pendingBudget != 2*pendingOverhead {
+			t.Fatal("cutover retained old charges or changed the configured budget")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("retirement did not finish")
+	}
+}
+
+func TestTargetedScopeKeepsEntryIDsAcrossGenerations(t *testing.T) {
+	received := make(chan api.Envelope, 2)
+	s := sinkTestHub(t, func(conn *websocket.Conn) {
+		for i := 0; i < 3; i++ {
+			var env api.Envelope
+			if err := conn.ReadJSON(&env); err != nil {
+				t.Errorf("read worker frame: %v", err)
+				return
+			}
+			if env.Type != api.MsgHello {
+				received <- env
+			}
+		}
+	})
+	s.scope = &workerScope{}
+	c, err := s.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	p := configuredPipeline(s, discardLogger(), Options{Node: "n"})
+	ip := netip.MustParseAddr("10.0.0.1")
+	retained := make(map[string]*api.Entry)
+	for _, gen := range []string{"a", "b"} {
+		s.installScope(&scopeLease{generation: gen, expires: time.Now().Add(time.Minute), ips: map[netip.Addr]bool{ip: true}})
+		a := newWorkerAssembler(p, &atomic.Int64{}, &atomic.Uint64{})
+		p = rotateScopePipeline(p, a, s.scope.lease.Load().epoch)
+		p.route(nil, scopePacket(t, "10.0.0.1", "10.0.0.2"))
+		p.flushFlows(0)
+		select {
+		case e := <-s.ch:
+			s.dequeued(e)
+			if err := s.writeEntries(c, e, time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("no entry from current pipeline")
+		}
+		select {
+		case env := <-received:
+			if env.CaptureGeneration != gen || env.Entry == nil || env.Entry.ID == "" {
+				raw, _ := json.Marshal(env)
+				t.Fatalf("unexpected worker frame: %s", raw)
+			}
+			retained[env.Entry.ID] = env.Entry
+		case <-time.After(2 * time.Second):
+			t.Fatal("hub did not receive frame")
+		}
+	}
+	if len(retained) != 2 {
+		t.Fatal("new generation reused a retained entry ID")
 	}
 }
 

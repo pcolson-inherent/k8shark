@@ -15,8 +15,8 @@ import (
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
+	"github.com/gorilla/websocket"
 	"github.com/pablocolson/k8shark/internal/capturescope"
-	"github.com/pablocolson/k8shark/pkg/api"
 )
 
 type scopeLease struct {
@@ -27,7 +27,8 @@ type scopeLease struct {
 }
 
 type workerScope struct {
-	mu      sync.RWMutex // serializes lease replacement with packet routing and entry writes
+	mu      sync.Mutex // serializes lease replacement with queue changes and write registration
+	writing *websocket.Conn
 	lease   atomic.Pointer[scopeLease]
 	changed chan struct{}
 	url     string
@@ -95,9 +96,9 @@ func (c *workerScope) poll(ctx context.Context, token string) (*scopeLease, erro
 	return next, nil
 }
 
-func (c *workerScope) install(next *scopeLease) bool {
+func (s *sink) installScope(next *scopeLease) bool {
+	c := s.scope
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	now := time.Now()
 	old := c.lease.Load()
 	epoch := uint64(0)
@@ -106,6 +107,7 @@ func (c *workerScope) install(next *scopeLease) bool {
 	}
 	if next == nil || !now.Before(next.expires) {
 		if old == nil || old.generation == "" {
+			c.mu.Unlock()
 			return false
 		}
 		next = &scopeLease{}
@@ -119,13 +121,30 @@ func (c *workerScope) install(next *scopeLease) bool {
 	}
 	next.epoch = epoch
 	c.lease.Store(next)
-	if changed {
+	if !changed {
+		c.mu.Unlock()
+		return false
+	}
+	conn := c.writing
+	c.writing = nil
+	// No entries from the new epoch can reach the queue until it is purged.
+	for len(s.ch) != 0 {
 		select {
-		case c.changed <- struct{}{}:
-		default:
+		case e := <-s.ch:
+			s.dequeued(e)
+		default: // the sender drained it concurrently
 		}
 	}
-	return changed
+	c.mu.Unlock()
+	select {
+	case c.changed <- struct{}{}:
+	default:
+	}
+	if conn != nil {
+		// Close, unlike WriteMessage, is safe from a concurrent goroutine.
+		_ = conn.Close()
+	}
+	return true
 }
 
 func (c *workerScope) run(ctx context.Context, s *sink) {
@@ -135,7 +154,7 @@ func (c *workerScope) run(ctx context.Context, s *sink) {
 	var unavailable bool
 	for {
 		next, err := c.poll(ctx, s.hubToken)
-		changed := c.install(next)
+		changed := s.installScope(next)
 		if err != nil {
 			if !unavailable {
 				s.log.Warn("targeted capture blocked", "err", err)
@@ -149,7 +168,7 @@ func (c *workerScope) run(ctx context.Context, s *sink) {
 		}
 		select {
 		case <-ctx.Done():
-			c.install(nil)
+			s.installScope(nil)
 			return
 		case <-t.C:
 		}
@@ -179,14 +198,4 @@ func (l *scopeLease) matches(pkt gopacket.Packet) bool {
 		}
 	}
 	return false
-}
-
-func (p *pipeline) emit(e *api.Entry) {
-	if p.sink.scope != nil {
-		if !p.sink.scope.lease.Load().allows(p.scopeEpoch, time.Now()) {
-			return
-		}
-		e.CaptureEpoch = p.scopeEpoch
-	}
-	p.sink.emit(e)
 }

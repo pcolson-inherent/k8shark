@@ -51,6 +51,11 @@ A single Go binary provides three roles, selected by sub-command:
   ```
   Operators: `== != contains > < >= <=`, plus `matches` (regex), `startswith`, `in (…)`, boolean `and / or / not`, parentheses. Depth- and length-bounded against pathological input. **Full field + operator reference: [docs/ifl.md](docs/ifl.md).**
 - **Entry detail** — method/path/host/status, headers, body snippet, raw hex view, source→destination endpoints with k8s names.
+- **Compact live stream** — the dashboard requests `/ws?view=compact` for table rows without headers, bodies or raw
+  samples. Filters still run on full entries and other WebSocket clients keep receiving full entries. The dashboard
+  fetches `/api/entry/{id}` when you open or pin a row; if it has expired from the hub, the dashboard shows the summary
+  and says what is unavailable. CSV exports summary columns. JSON fetches full entries; unavailable ones stay marked
+  `"compact": true` in a `-partial` file. Cached rows count toward `--buffer-bytes`.
 - **Cilium policies in action** — with `cilium.hubble.enabled`, the hub streams Cilium's policy verdicts and policy drops from hubble-relay: each one becomes a `protocol == cilium` entry naming the CNP/CCNP that allowed or denied it, and the **Policies** tab lists every CNP / CCNP / NetworkPolicy with live allowed/denied counts (unused policies included).
 - **Live service map** — service-to-service graph built from live flows.
 - **Live stats** — total entries, entries/sec, worker count, per-protocol breakdown; click a protocol pill to filter by it.
@@ -62,6 +67,8 @@ A single Go binary provides three roles, selected by sub-command:
 - **Worker shutdown** — If the hub connection is open, the worker has up to two
   seconds to send queued entries and a normal WebSocket close frame.
 - **Demo mode** — synthetic traffic generator (`--demo`, opt-in only) so the dashboard is populated for a first look, without privileged capture. A broken real capture never silently falls back to demo traffic — it logs an error and stays idle instead.
+
+For observed HTTP 5xx responses, the dashboard offers [Explain this error](docs/error-explanation.md).
 
 ## Quick start
 
@@ -174,15 +181,74 @@ fails, `clean` returns the error and never attempts namespace deletion.
 
 Worker flags of note: `--demo` / `--demo-rps` (synthetic traffic, opt-in
 only), `--redis-ports` / `--valkey-ports` / `--amqp-ports` (extra ports for
-those protocols), `--capture-bodies` / `--body-bytes` / `--raw-bytes`
-(capture-depth bounds), `--redact-headers` (scrub credential-bearing HTTP
+those protocols), `--capture-profile` (see below), `--capture-bodies` /
+`--body-bytes` / `--raw-bytes` / `--capture-headers` (capture depth),
+`--redact-headers` (scrub credential-bearing HTTP
 headers, on by default), `--enable-tls` / `--proc-root` (eBPF TLS capture),
 `--pcap-file` (replay a pcap file through the dissectors instead of live
 capture — offline analysis, works on any OS), `--hub-token` (hub auth).
 
+### Capture profiles
+
+`--capture-profile` (`worker.capture.profile`) picks how much each entry
+carries.
+
+| | `full` (default) | `metadata` |
+|---|---|---|
+| Use it for | A targeted investigation where you need to read payloads. | Broad, long-running capture: smaller entries, more history in the hub's ring buffer. |
+| Bodies, raw samples, L2-L4 header dump | captured | none |
+| HTTP headers | all | `content-type`, `content-length`, `content-encoding`, `user-agent`, `server`, `retry-after`, `upgrade`, `traceparent`, `x-request-id`, `x-correlation-id`, `x-forwarded-for` and the AppSec check headers |
+| Redis values, WebSocket and AMQP payloads, Postgres bind params and result columns, parsed query map | captured | none |
+
+`metadata` keeps methods, paths with their query string, hosts, SQL text, Redis
+command lines with their arguments, status and error messages, sizes, timing,
+pairing, trace ids and namespaces. It is therefore not a privacy mode: paths,
+query text and commands can still hold sensitive values.
+
+What loses fidelity under `metadata`:
+
+- `request.body` / `response.body` filters, full-text matches on payload
+  content and the body comparison find nothing.
+- `request.header.*` / `response.header.*` filters only see the headers listed
+  above; `redis.reply` only sees errors and status replies.
+- PCAP export carries one-line summaries instead of payloads.
+- Copy as cURL has no body and few headers.
+- The CrowdSec AppSec mirror receives no body and few headers, so its detection
+  is much weaker.
+
+Explicit options override the profile: `--capture-bodies=true` (which also
+brings back the payload values in the table's last row), `--raw-bytes=N` (also
+restores the header dump) and `--capture-headers=all`. `--body-bytes` only sets
+the size of bodies that are captured. The broader idea of a metadata-only mode
+with a maximum retention age is tracked in
+[#70](https://github.com/pcolson-inherent/k8shark/issues/70).
+
+### Memory bounds
+
 Each worker caps its connection, DNS, MongoDB and Kafka request-pairing maps
 at 100,000 keys each. When a map fills, adding a new key evicts an arbitrary
 pending entry, so some requests may go unpaired during a burst.
+
+Two buffers also have estimated byte budgets, 32 MiB each by default:
+
+- `--pending-budget-bytes` (`worker.budgets.pendingBytes`) caps the request
+  data held while awaiting replies. A request that does not fit is reported as
+  `unpaired-request` with the reason `pending memory budget exhausted`. For
+  order-paired protocols (including HTTP, Redis, Postgres, MySQL and Memcached)
+  the whole connection stops pairing, so that a reply is never matched to the
+  wrong request.
+- `--queue-budget-bytes` (`worker.budgets.queueBytes`) caps entries waiting for
+  the hub. Like a full queue, it drops the newest entry.
+
+These are not worker RSS limits: capture/reassembly buffers, the messages
+currently being parsed, and the in-flight WebSocket batch are separate.
+
+The hub's `/metrics` reports each worker's high-water marks and refusals:
+`k8shark_worker_pending_bytes_high_water`,
+`k8shark_worker_pending_budget_drops_total`,
+`k8shark_worker_queue_bytes_high_water` and
+`k8shark_worker_queue_budget_drops_total` (the byte-budget share of
+`k8shark_worker_dropped_total`). `/api/workers` carries the same values.
 
 Hub flags of note: `--buffer` (in-memory entry ring size), `--buffer-bytes` (serialized JSON history budget; not RSS), `--api-token`
 (require a bearer token on `/api` and the WebSocket endpoints; also read from
@@ -192,6 +258,10 @@ each falls back to the API token when unset), `--allow-origin` (extra browser
 Origins allowed on the API/WebSockets; default is same-origin only),
 `--tls-cert` / `--tls-key` (serve HTTPS/wss; the worker takes `--hub-ca` to
 verify a private-CA cert on its `wss://` hub connection).
+
+With an API token configured, [`GET /api/coverage`](docs/observation-coverage.md)
+shows recent worker and Hubble observation evidence, independently of captured
+entry retention.
 
 ## Configuration (Helm values)
 
@@ -221,7 +291,9 @@ verify a private-CA cert on its `wss://` hub connection).
 | `worker.privileged` | `true` | AF_PACKET needs elevated privileges + host network. |
 | `worker.valkeyPorts` / `worker.amqpPorts` | `[]` | Extra RESP/AMQP ports beyond the 6379/5672 defaults. |
 | `worker.memcachedPorts` | `[]` | Extra Memcached text ports beyond the 11211 default (`--memcached-ports`). |
-| `worker.capture.*` | see values.yaml | Per-direction body/raw capture-depth bounds + header redaction (`redactHeaders`, default on). |
+| `worker.budgets.pendingBytes` / `worker.budgets.queueBytes` | `0` (32 MiB each) | Byte caps on requests awaiting a reply and on entries queued for the hub. |
+| `worker.capture.profile` | `full` | `full` or `metadata`, see [Capture profiles](#capture-profiles). |
+| `worker.capture.*` | see values.yaml | Overrides of the profile (`captureBodies`, `rawBytes`, `headers`), body cap and header redaction (`redactHeaders`, default on). |
 | `worker.tls.enabled` | `false` | Attach eBPF uprobes to OpenSSL/boringssl to decrypt TLS traffic. Needs `hostPID` + `BPF`/`PERFMON`/`SYS_ADMIN`/`SYS_RESOURCE`/`SYS_PTRACE` and a node with BTF. |
 | `worker.tls.goTLS` | `false` | Go `crypto/tls` uprobes — not implemented yet. |
 | `capture.onDemand.enabled` | `true` | Keep workers stopped until a UI capture session starts; the hub stops them automatically at expiry. Set `false` for legacy always-on capture. |

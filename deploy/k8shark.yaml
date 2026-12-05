@@ -56,7 +56,8 @@ metadata:
 # Read-only IP->workload enrichment permissions for the hub. These rules must
 # stay identical to the chart's ClusterRole (helm/k8shark/templates/hub.yaml)
 # and to exactly what internal/hub/k8s.go reads: listPods (pods), listServices
-# (services) and listReplicaSetOwners (apps/replicasets), get/list only — no
+# (services), listReplicaSetOwners (apps/replicasets) and connection inventory
+# (discovery.k8s.io/endpointslices, list only) — no
 # watch. `make deploy-manifest-check` (and CI) fails if this drifts wider.
 # Optional namespace isolation and its additional read-only RBAC are configured
 # through Helm; this default manifest leaves them disabled.
@@ -69,6 +70,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods", "services"]
     verbs: ["get", "list"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list"]
   - apiGroups: ["apps"]
     resources: ["replicasets"]
     verbs: ["get", "list"]

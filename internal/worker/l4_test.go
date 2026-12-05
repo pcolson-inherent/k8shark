@@ -395,8 +395,8 @@ func TestHeaderHexDisabledByCap(t *testing.T) {
 func TestCompleteResponsePairWaitSwitch(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
-	const key = "10.0.0.1:1234|10.0.0.2:80"
 	flow := connID{srcIP: "10.0.0.2", dstIP: "10.0.0.1", srcPort: 80, dstPort: 1234}.responseFlow(api.ProtocolHTTP)
+	key := flow.key
 	budget := time.Duration(completeResponsePairRetries) * completeResponsePairDelay
 
 	// Not registered as AF_PACKET-fed => the conservative default is kept.
@@ -619,21 +619,23 @@ func TestGCSweepsStaleAndKeepsFresh(t *testing.T) {
 	const n = 3 * gcDeleteBatch
 	p.mu.Lock()
 	for i := 0; i < n; i++ {
-		k := "stale-" + strconv.Itoa(i)
-		p.dns[dnsPairKey{clientIP: k}] = &dnsPending{ts: old}
+		name := "stale-" + strconv.Itoa(i)
+		k := connTuple{synthetic: name}
+		p.dns[dnsPairKey{clientIP: name}] = &dnsPending{ts: old}
 		p.conns[k] = &connState{reqs: []*pendingReq{{ts: old}}}
 		p.pairingStreams[k] = &pairingStream{refs: 1, afPacket: 1}
-		p.mongo[k] = &mongoPending{ts: old}
-		p.kafka[k] = &kafkaPending{ts: old}
+		p.mongo[reqKey{conn: k}] = &mongoPending{ts: old}
+		p.kafka[reqKey{conn: k}] = &kafkaPending{ts: old}
 	}
 	dnsFresh := dnsPairKey{clientIP: "fresh"}
 	p.dns[dnsFresh] = &dnsPending{ts: fresh}
-	p.conns["fresh"] = &connState{reqs: []*pendingReq{{ts: fresh}}}
-	p.mongo["fresh"] = &mongoPending{ts: fresh}
-	p.kafka["fresh"] = &kafkaPending{ts: fresh}
+	freshKey, mixedKey := connTuple{synthetic: "fresh"}, connTuple{synthetic: "mixed"}
+	p.conns[freshKey] = &connState{reqs: []*pendingReq{{ts: fresh}}}
+	p.mongo[reqKey{conn: freshKey}] = &mongoPending{ts: fresh}
+	p.kafka[reqKey{conn: freshKey}] = &kafkaPending{ts: fresh}
 	// A live mixed connection must retire its whole queue but stay unsynced.
-	p.conns["mixed"] = &connState{reqs: []*pendingReq{{ts: old}, {ts: fresh}}}
-	p.pairingStreams["mixed"] = &pairingStream{refs: 1, afPacket: 1}
+	p.conns[mixedKey] = &connState{reqs: []*pendingReq{{ts: old}, {ts: fresh}}}
+	p.pairingStreams[mixedKey] = &pairingStream{refs: 1, afPacket: 1}
 	p.mu.Unlock()
 
 	p.gc()
@@ -643,16 +645,16 @@ func TestGCSweepsStaleAndKeepsFresh(t *testing.T) {
 	if len(p.dns) != 1 || p.dns[dnsFresh] == nil {
 		t.Errorf("p.dns = %d entries, want just the fresh one", len(p.dns))
 	}
-	if len(p.mongo) != 1 || p.mongo["fresh"] == nil {
+	if len(p.mongo) != 1 || p.mongo[reqKey{conn: freshKey}] == nil {
 		t.Errorf("p.mongo = %d entries, want just the fresh one", len(p.mongo))
 	}
-	if len(p.kafka) != 1 || p.kafka["fresh"] == nil {
+	if len(p.kafka) != 1 || p.kafka[reqKey{conn: freshKey}] == nil {
 		t.Errorf("p.kafka = %d entries, want just the fresh one", len(p.kafka))
 	}
-	if len(p.conns) != 1 || p.conns["fresh"] == nil {
+	if len(p.conns) != 1 || p.conns[freshKey] == nil {
 		t.Errorf("p.conns = %d entries, want only the fresh connection", len(p.conns))
 	}
-	if reason := p.unsyncedLocked("mixed"); reason != pairingExpired {
+	if reason := p.unsyncedLocked(mixedKey); reason != pairingExpired {
 		t.Errorf("mixed conn pairing reason = %q, want %q", reason, pairingExpired)
 	}
 }
@@ -702,5 +704,47 @@ func TestExtractL4MetaIsAllocationFree(t *testing.T) {
 	}
 	if m.eth == nil || m.ip4 == nil || m.tcp == nil || m.ipVersion != 4 || m.ttl != 64 {
 		t.Errorf("extractL4Meta returned %+v, want the decoded eth/ip4/tcp layers plus v4/ttl 64", m)
+	}
+}
+
+// The hub's "Explain this error" backend-reset correlation can only use reset
+// evidence the worker actually emits. Once a connection produced an L7 request
+// it is markL7'd, so a server RST never yields a separate generic TCP entry;
+// the reset reaches the hub only as the L4 snapshot carried by the HTTP leg —
+// typically the unpaired request gc emits after the reply never came.
+func TestServerResetReachesHubOnlyOnHTTPLeg(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	reqNet, reqTr, respNet, respTr := flows(40000, 8080)
+	key := connKey(reqNet, reqTr)
+	now := time.Now()
+	empty := l4meta{}
+
+	p.trackTCP(reqNet, reqTr, mkTCP(1000, true, false, false, 64240, 0), 60, now, empty)
+	p.trackTCP(respNet, respTr, mkTCP(5000, true, true, false, 64240, 0), 60, now.Add(time.Millisecond), empty)
+	p.enqueueRequest(key, api.ProtocolHTTP, api.Payload{Method: "GET", Path: "/"},
+		api.Endpoint{IP: "10.0.0.1", Port: 40000}, api.Endpoint{IP: "10.0.0.2", Port: 8080})
+	p.trackTCP(reqNet, reqTr, mkTCP(1001, false, true, false, 64240, 100), 154, now.Add(2*time.Millisecond), empty)
+	rst := &layers.TCP{Seq: 5001, ACK: true, RST: true}
+	p.trackTCP(respNet, respTr, rst, 54, now.Add(3*time.Millisecond), empty)
+
+	if got := drain(s); len(got) != 0 {
+		t.Fatalf("reset L7 connection emitted %d entries before expiry (want no generic TCP flow): %+v", len(got), got[0])
+	}
+
+	// Age the pending request past unansweredTimeout and let gc retire it.
+	p.mu.Lock()
+	p.conns[key].reqs[0].ts = now.Add(-unansweredTimeout - time.Second)
+	p.mu.Unlock()
+	p.gc()
+
+	got := drain(s)
+	if len(got) != 1 {
+		t.Fatalf("got %d entries after gc, want exactly the unpaired HTTP leg", len(got))
+	}
+	leg := got[0]
+	if leg.Protocol != api.ProtocolHTTP || leg.Pairing != api.PairingUnpairedRequest || leg.L4 == nil ||
+		!strings.Contains(leg.L4.ServerTCPFlags, "RST") {
+		t.Fatalf("unpaired HTTP leg must carry the server RST in its L4 snapshot, got %+v (L4 %+v)", leg, leg.L4)
 	}
 }

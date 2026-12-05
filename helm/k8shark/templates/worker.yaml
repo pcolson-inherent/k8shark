@@ -97,20 +97,46 @@ spec:
             {{- if .Values.worker.httpPorts }}
             - --http-ports={{ join "," .Values.worker.httpPorts }}
             {{- end }}
-            {{- if not .Values.worker.capture.captureBodies }}
-            - --capture-bodies=false
-            {{- end }}
             {{- if not .Values.worker.capture.redactHeaders }}
             - --redact-headers=false
             {{- end }}
             {{- if .Values.worker.capture.redactPGParams }}
             - --redact-pg-params=true
             {{- end }}
+            {{- $profile := .Values.worker.capture.profile | default "full" }}
+            {{- if not (has $profile (list "full" "metadata")) }}
+            {{- fail "worker.capture.profile must be full or metadata" }}
+            {{- end }}
+            {{- if eq $profile "metadata" }}
+            - --capture-profile=metadata
+            {{- end }}
+            {{- /* Unset options are left to the profile: a flag the worker
+                 receives always overrides it. */}}
+            {{- $bodies := .Values.worker.capture.captureBodies }}
+            {{- if kindIs "bool" $bodies }}
+            {{- if or (not $bodies) (eq $profile "metadata") }}
+            - --capture-bodies={{ $bodies }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.worker.capture.headers }}
+            - --capture-headers={{ . }}
+            {{- end }}
             {{- if .Values.worker.capture.bodyBytes }}
             - --body-bytes={{ .Values.worker.capture.bodyBytes }}
             {{- end }}
-            {{- if .Values.worker.capture.rawBytes }}
-            - --raw-bytes={{ .Values.worker.capture.rawBytes }}
+            {{- $raw := .Values.worker.capture.rawBytes }}
+            {{- if kindIs "invalid" $raw }}
+            {{- if eq $profile "full" }}
+            - --raw-bytes=512
+            {{- end }}
+            {{- else if or $raw (eq $profile "metadata") }}
+            - --raw-bytes={{ int64 $raw }}
+            {{- end }}
+            {{- with dig "budgets" "pendingBytes" 0 .Values.worker | int64 }}
+            - --pending-budget-bytes={{ . }}
+            {{- end }}
+            {{- with dig "budgets" "queueBytes" 0 .Values.worker | int64 }}
+            - --queue-budget-bytes={{ . }}
             {{- end }}
             {{- if .Values.worker.tls.enabled }}
             - --enable-tls

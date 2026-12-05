@@ -136,7 +136,7 @@ func discardN(br *bufio.Reader, n int) error {
 	return err
 }
 
-func (p *pipeline) mysqlRequests(br *bufio.Reader, cr *capReader, key string, src, dst api.Endpoint) {
+func (p *pipeline) mysqlRequests(br *bufio.Reader, cr *capReader, key connTuple, src, dst api.Endpoint) {
 	for {
 		length, seq, err := readMySQLHeader(br)
 		if err != nil {
@@ -256,7 +256,7 @@ func (p *pipeline) mysqlResponses(br *bufio.Reader, cr *capReader, flow response
 	}
 }
 
-func (p *pipeline) mysqlPending(key string) (*pendingReq, string) {
+func (p *pipeline) mysqlPending(key connTuple) (*pendingReq, string) {
 	for attempt := 0; ; attempt++ {
 		p.mu.Lock()
 		if cs := p.conns[key]; cs != nil && len(cs.reqs) > 0 {
@@ -289,6 +289,7 @@ func (p *pipeline) mysqlFinish(flow responseFlow, pr *pendingReq, reply *mysqlRe
 	if cs := p.conns[key]; reason == "" && pr != nil && cs != nil && len(cs.reqs) > 0 && cs.reqs[0] == pr {
 		cs.reqs[0] = nil
 		cs.reqs = cs.reqs[1:]
+		p.releasePendingLocked(&pr.charge)
 		p.mu.Unlock()
 		p.emitPair(key, pr, pendingResp{payload: pl, status: status})
 		return

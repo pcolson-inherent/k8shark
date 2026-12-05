@@ -136,6 +136,8 @@ type Server struct {
 	workers     map[string]*workerEntry
 	workerConns map[string]chan []byte
 
+	coverage observationHistory
+
 	broadcastDropped int64 // entries dropped to slow front clients (atomic)
 
 	// bmu guards pending, the entries accumulated between fan-out flushes.
@@ -312,6 +314,7 @@ func New(log *slog.Logger, opts Options) *Server {
 	s.policies = newPolicyStats(s.resolver)
 	s.isolation = newIsolation(s.resolver, opts.Isolation)
 	if opts.Hubble.Relay != "" {
+		s.coverage.hubbleConfigured = true
 		h, err := newHubbleClient(log, opts.Hubble)
 		if err != nil {
 			log.Error("hubble integration disabled", "err", err)
@@ -326,6 +329,7 @@ func New(log *slog.Logger, opts Options) *Server {
 			s.hubble = h
 		}
 	}
+	s.coverage.sampleHubble(time.Now(), s.hubble.status())
 	// Same-origin by default (plus the --allow-origin list): during a
 	// port-forward without a token — the default — an allow-any policy would
 	// let any web page open in the operator's browser open the WS and exfiltrate
@@ -352,6 +356,7 @@ func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 	mux.HandleFunc("/api/entries", s.handleEntries)
 	mux.HandleFunc("/api/entry/", s.handleEntry)
 	mux.HandleFunc("GET /api/entry/{id}/comparison", s.handleEntryComparison)
+	mux.HandleFunc("GET /api/entry/{id}/explanation", s.handleEntryExplanation)
 	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/api/stats/history", s.handleStatsHistory)
 	mux.HandleFunc("/api/summary", s.handleSummary)
@@ -361,6 +366,7 @@ func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 	mux.HandleFunc("/api/graph", s.handleGraph)
 	mux.HandleFunc("/api/pcap", s.handlePcap)
 	mux.HandleFunc("/api/workers", s.handleWorkers)
+	mux.HandleFunc("GET "+coveragePath, s.handleCoverage)
 	mux.HandleFunc("/api/workers/capture", s.handleWorkerCapture)
 	mux.HandleFunc("/api/capture/session", s.handleCaptureSession)
 	mux.HandleFunc("/api/capture/session/start", s.handleCaptureStart)
@@ -369,6 +375,7 @@ func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 		s.handlePolicies(ctx, w, r)
 	})
 	mux.HandleFunc("GET /api/policy-verdicts", s.handlePolicyVerdicts)
+	mux.HandleFunc("GET /api/explain-connection", s.handleExplainConnection)
 	mux.HandleFunc("/api/appsec", s.handleAppSec)
 	mux.HandleFunc("GET /api/namespaces/flows", s.handleNamespaceFlows)
 	mux.HandleFunc("/api/fields", s.handleFields)
@@ -398,10 +405,10 @@ func (s *Server) viewerActive() bool {
 // trackViewers records viewer activity for the idle auto-stop: the dashboard
 // (which polls /api/capture/session every few seconds while open), REST and MCP
 // clients all go through /api or the front /ws. Workers (/ws/worker),
-// probes and metrics scrapes don't count as someone watching.
+// probes, metrics scrapes and coverage reads don't count as someone watching.
 func (s *Server) trackViewers(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if p := r.URL.Path; strings.HasPrefix(p, "/api/") || p == "/ws" {
+		if p := r.URL.Path; p != coveragePath && (strings.HasPrefix(p, "/api/") || p == "/ws") {
 			s.lastViewer.Store(time.Now().UnixNano())
 		}
 		h.ServeHTTP(w, r)
@@ -432,6 +439,7 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 		return fmt.Errorf("--isolation-demo is only supported outside Kubernetes")
 	}
 	go s.statsLoop(ctx)
+	go s.coverageLoop(ctx)
 	go s.resolver.run(ctx)
 	if s.isolation != nil {
 		go s.isolation.run(ctx)
@@ -518,6 +526,12 @@ type workerInfo struct {
 	TLSLagDrops    uint64    `json:"tlsLagDrops"`   // eBPF TLS streams truncated after a backpressure drop
 	TCPLossEvents  uint64    `json:"tcpLossEvents"` // AF_PACKET TCP directions truncated after a lost segment (FIFO desync guard)
 	TLSBudgetDrops uint64    `json:"tlsBudgetDrops,omitempty"`
+
+	// Byte budgets, see api.WorkerStats.
+	PendingBytesHighWater uint64 `json:"pendingBytesHighWater,omitempty"`
+	PendingBudgetDrops    uint64 `json:"pendingBudgetDrops,omitempty"`
+	QueueBytesHighWater   uint64 `json:"queueBytesHighWater,omitempty"`
+	QueueBudgetDrops      uint64 `json:"queueBudgetDrops,omitempty"`
 }
 
 // workerEntry is the registry's internal row. The cold fields live in info,
@@ -564,6 +578,7 @@ func (we *workerEntry) lastSeenTime() time.Time {
 // never take a different path from an unbatched one.
 func (s *Server) ingest(e *api.Entry) {
 	e.AppSec, e.Rev, e.HTTPStreamRevision = nil, 0, false // only the hub sets verdicts and revisions
+	e.Compact = false
 	s.resolver.enrichEndpoints(e)
 	s.isolation.annotate(e)
 	raw := s.store.add(e)
@@ -691,6 +706,7 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 		if row != nil && s.workerConns[node] == send {
 			delete(s.workerConns, node)
 			row.info.Connected = false
+			s.coverage.workerConnection(node, time.Now(), coverageDisconnected)
 		}
 		s.wmu.Unlock()
 		close(done)
@@ -717,8 +733,8 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			node = env.Hello.Node
 			version := env.Hello.Version
 			s.log.Info("worker connected", "node", node, "version", version)
-			now := time.Now()
 			s.wmu.Lock()
+			now := time.Now()
 			row = s.workerRowLocked(node)
 			row.info.Version = version
 			row.info.Connected = true
@@ -726,13 +742,17 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			row.info.ConnectedAt = now
 			row.info.LastSeen = now
 			s.workerConns[node] = send
+			s.coverage.workerConnection(node, now, coverageNoTelemetry)
 			s.wmu.Unlock()
 		case api.MsgEntry:
-			if env.Entry != nil {
+			if env.Entry != nil && s.scope.accepts(env.CaptureGeneration) {
 				s.ingest(env.Entry)
 				recordWorkerEntries(row, 1)
 			}
 		case api.MsgEntryBatch:
+			if !s.scope.accepts(env.CaptureGeneration) {
+				continue
+			}
 			// A batch is semantically identical to its entries arriving as
 			// individual MsgEntry frames, oldest first — the worker only
 			// coalesces what was already queued (see sink.assembleBatch). The
@@ -765,7 +785,12 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 					wi.TLSLagDrops = ws.TLSLagDrops
 					wi.TLSBudgetDrops = ws.TLSBudgetDrops
 					wi.TCPLossEvents = ws.TCPLossEvents
+					wi.PendingBytesHighWater = ws.PendingBytesHighWater
+					wi.PendingBudgetDrops = ws.PendingBudgetDrops
+					wi.QueueBytesHighWater = ws.QueueBytesHighWater
+					wi.QueueBudgetDrops = ws.QueueBudgetDrops
 					wi.LastSeen = time.Now()
+					s.coverage.workerHeartbeat(node, wi.LastSeen, ws)
 				}
 				s.wmu.Unlock()
 			}
@@ -1049,6 +1074,9 @@ type frontClient struct {
 	// can't silently pool clients whose predicates differ. Guarded by mu
 	// alongside pred.
 	filterKey string
+	// compact selects rows instead of full entries (?view=compact); fixed for
+	// the life of the connection.
+	compact bool
 	// queuedBytes is the total size of the frames sitting in send, kept so the
 	// queue can be bounded by bytes and not just by slot count (see trySend).
 	queuedBytes atomic.Int64
@@ -1094,6 +1122,7 @@ func (s *Server) handleFront(w http.ResponseWriter, r *http.Request) {
 		send:      make(chan []byte, 256),
 		pred:      pred,
 		filterKey: filterKeySource(r.URL.Query().Get("filter")),
+		compact:   r.URL.Query().Get("view") == viewCompact,
 	}
 	if filterErr != nil {
 		c.filterKey = filterKeyReject
@@ -1175,39 +1204,58 @@ const replayBatchSize = 100
 
 // replayHistory resends up to 500 recent entries matching pred, oldest first
 // so the UI appends chronologically, as chunked MsgEntryBatch frames
-// assembled from the store's cached JSON — no re-marshaling per connection or
-// filter swap. Used on initial connect and after a live filter swap. pred is
-// taken as a parameter rather than read from c.pred so callers can snapshot
-// under it before c.pred (and therefore live broadcast matching) switches
-// over — see the callers' comments.
+// assembled from the store's cached JSON (rows for a compact client) — no
+// re-marshaling per connection or filter swap. Used on initial connect and
+// after a live filter swap. pred is taken as a parameter rather than read from
+// c.pred so callers can snapshot under it before c.pred (and therefore live
+// broadcast matching) switches over — see the callers' comments.
 func (s *Server) replayHistory(c *frontClient, pred Predicate) {
-	history := s.store.recentRaw(500, pred) // newest first
+	var history [][]byte
+	var rows []cachedRow
+	if c.compact {
+		rows = s.store.recentRows(500, pred)
+	} else {
+		history = s.store.recentRaw(500, pred)
+	}
 	// Walk chunks from the slice's tail (the oldest entries) toward its head,
 	// reversing within each chunk, so the client sees strict chronological
 	// order across all frames.
-	for end := len(history); end > 0; end -= replayBatchSize {
-		start := end - replayBatchSize
-		if start < 0 {
-			start = 0
+	for end := len(history) + len(rows); end > 0; end -= replayBatchSize {
+		start := max(0, end-replayBatchSize)
+		raws := make([][]byte, 0, end-start)
+		captures := 0
+		for i := end - 1; i >= start; i-- {
+			if c.compact {
+				raws = append(raws, rows[i].b)
+				if rows[i].e.Rev == 0 {
+					captures++
+				}
+			} else {
+				raws = append(raws, history[i])
+			}
 		}
-		chunk := history[start:end]
-		raws := make([][]byte, 0, len(chunk))
-		for i := len(chunk) - 1; i >= 0; i-- {
-			raws = append(raws, chunk[i])
+		if c.compact {
+			c.trySend(assembleRowBatch(raws, captures))
+		} else {
+			c.trySend(assembleBatch(raws))
 		}
-		c.trySend(assembleBatch(raws))
 	}
 }
 
 // assembleBatch builds a MsgEntryBatch frame by splicing cached per-entry
 // JSON into the envelope — the entries are never re-marshaled.
 func assembleBatch(raws [][]byte) []byte {
-	size := len(`{"type":"entryBatch","entries":[]}`) + len(raws)
+	return spliceBatch(`{"type":"entryBatch","entries":[`, raws)
+}
+
+// spliceBatch joins raws into prefix's open array and closes the envelope.
+func spliceBatch(prefix string, raws [][]byte) []byte {
+	size := len(prefix) + len(`]}`) + len(raws)
 	for _, r := range raws {
 		size += len(r)
 	}
 	b := make([]byte, 0, size)
-	b = append(b, `{"type":"entryBatch","entries":[`...)
+	b = append(b, prefix...)
 	for i, r := range raws {
 		if i > 0 {
 			b = append(b, ',')
@@ -1351,6 +1399,9 @@ func (s *Server) queueBroadcast(p pendingEntry) {
 // entries' cached JSON. A client whose send buffer is full drops the whole
 // batch (counted per entry in broadcastDropped, keeping the metric's unit).
 //
+// Compact clients get the same matches as rows, marshaled once per entry and
+// grouped apart from full clients with the same filter.
+//
 // Clients that share a filter share the work: the predicate is snapshotted
 // once per client per flush (rather than re-locked per entry), clients with
 // the same filter key are grouped, and each group runs the per-entry match
@@ -1385,6 +1436,7 @@ func (s *Server) flushBroadcast() {
 	// frames for this flush.
 	type filterGroup struct {
 		pred    Predicate
+		compact bool
 		clients []*frontClient
 	}
 
@@ -1392,41 +1444,73 @@ func (s *Server) flushBroadcast() {
 	defer s.mu.RUnlock()
 
 	groups := make([]*filterGroup, 0, len(s.frontClients))
-	byKey := make(map[string]*filterGroup, len(s.frontClients))
+	type groupKey struct {
+		filter  string
+		compact bool
+	}
+	byKey := make(map[groupKey]*filterGroup, len(s.frontClients))
 	for c := range s.frontClients {
 		pred, key := c.snapshotFilter()
+		group := groupKey{key, c.compact}
 		if key != "" {
-			if g := byKey[key]; g != nil {
+			if g := byKey[group]; g != nil {
 				g.clients = append(g.clients, c)
 				continue
 			}
 		}
-		g := &filterGroup{pred: pred, clients: []*frontClient{c}}
+		g := &filterGroup{pred: pred, compact: c.compact, clients: []*frontClient{c}}
 		if key != "" {
-			byKey[key] = g
+			byKey[group] = g
 		}
 		groups = append(groups, g)
 	}
 
 	raws := make([][]byte, 0, len(batch))
+	var rows [][]byte // per pending entry, shared across compact filters
 	for _, g := range groups {
 		raws = raws[:0]
 		var removed map[int64]api.EntryRef
-		for _, p := range batch {
-			if g.pred == nil || g.pred(p.entry) {
-				raws = append(raws, p.raw)
-				delete(removed, p.entry.Seq)
-			} else if p.prev != nil && g.pred(p.prev) {
-				if removed == nil {
-					removed = make(map[int64]api.EntryRef)
+		captures := 0
+		if g.compact && rows == nil {
+			rows = make([][]byte, len(batch))
+		}
+		for i, p := range batch {
+			if g.pred != nil && !g.pred(p.entry) {
+				if p.prev != nil && g.pred(p.prev) {
+					if removed == nil {
+						removed = make(map[int64]api.EntryRef)
+					}
+					removed[p.entry.Seq] = api.EntryRef{ID: p.entry.ID, Seq: p.entry.Seq, Rev: p.entry.Rev}
 				}
-				removed[p.entry.Seq] = api.EntryRef{ID: p.entry.ID, Seq: p.entry.Seq, Rev: p.entry.Rev}
+				continue
+			}
+			delete(removed, p.entry.Seq)
+			b := p.raw
+			if g.compact {
+				if rows[i] == nil {
+					rows[i] = s.store.rowJSON(p.entry)
+					if rows[i] == nil {
+						s.log.Error("marshal compact row", "id", p.entry.ID)
+					}
+				}
+				b = rows[i]
+			}
+			if b != nil {
+				raws = append(raws, b)
+				if g.compact && p.entry.Rev == 0 {
+					captures++
+				}
 			}
 		}
 		if len(raws) == 0 && len(removed) == 0 {
 			continue
 		}
-		frame := assembleBatch(raws)
+		var frame []byte
+		if g.compact {
+			frame = assembleRowBatch(raws, captures)
+		} else {
+			frame = assembleBatch(raws)
+		}
 		if len(removed) > 0 {
 			retracted := make([]api.EntryRef, 0, len(removed))
 			ids := make([]string, 0, len(removed))
@@ -2036,6 +2120,24 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, "# TYPE k8shark_worker_tcp_loss_events_total counter\n")
 		for _, wi := range workers {
 			fmt.Fprintf(&b, "k8shark_worker_tcp_loss_events_total{node=%q} %d\n", wi.Node, wi.TCPLossEvents)
+		}
+		for _, m := range []struct {
+			name, kind, help string
+			value            func(workerInfo) uint64
+		}{
+			{"k8shark_worker_pending_bytes_high_water", "gauge", "Most bytes of requests awaiting a reply held since the worker started.",
+				func(wi workerInfo) uint64 { return wi.PendingBytesHighWater }},
+			{"k8shark_worker_pending_budget_drops_total", "counter", "Requests refused by the pairing byte budget and reported unpaired.",
+				func(wi workerInfo) uint64 { return wi.PendingBudgetDrops }},
+			{"k8shark_worker_queue_bytes_high_water", "gauge", "Most bytes of entries queued for the hub since the worker started.",
+				func(wi workerInfo) uint64 { return wi.QueueBytesHighWater }},
+			{"k8shark_worker_queue_budget_drops_total", "counter", "Entries dropped by the sink queue byte budget (included in k8shark_worker_dropped_total).",
+				func(wi workerInfo) uint64 { return wi.QueueBudgetDrops }},
+		} {
+			fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n", m.name, m.help, m.name, m.kind)
+			for _, wi := range workers {
+				fmt.Fprintf(&b, "%s{node=%q} %d\n", m.name, wi.Node, m.value(wi))
+			}
 		}
 	}
 

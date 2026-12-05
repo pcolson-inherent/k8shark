@@ -126,6 +126,15 @@ func (c *captureScope) publish(owners map[netip.Addr]string, since time.Time) bo
 	return changed
 }
 
+func (c *captureScope) accepts(generation string) bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return generation != "" && generation == c.generation && time.Now().Before(c.expires)
+}
+
 func (s *Server) refreshCaptureScope(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()

@@ -5,7 +5,8 @@ import { useFields } from "../useFields";
 import { MAX_ENTRIES } from "../useHub";
 import { downloadFile, entriesToCSV, entriesToJSON } from "../export";
 import { entriesToPcap } from "../pcap";
-import { chipClause, type FilterChip, type HistoricalRange } from "../query";
+import { hydrateEntries } from "../entryDetail";
+import { chipClause, trafficParams, type FilterChip, type HistoricalRange } from "../query";
 import type { Entry } from "../types";
 import { ClipboardButton } from "./ClipboardButton";
 import { SavedViews } from "./SavedViews";
@@ -403,6 +404,7 @@ function ExportMenu({
   historicalRange: HistoricalRange | null;
 }) {
   const [open, setOpen] = useState(false);
+  const [note, setNote] = useState("");
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -413,6 +415,9 @@ function ExportMenu({
     document.addEventListener("mousedown", onDocMouseDown);
     return () => document.removeEventListener("mousedown", onDocMouseDown);
   }, [open]);
+
+  // Live rows carry no bodies; exports that need them fetch the full entries.
+  const hydrate = () => hydrateEntries(entries, trafficParams(filter, historicalRange));
 
   // The hub synthesizes the same pcap server-side (internal/hub/pcap.go) from
   // its whole ring buffer, so exporting through GET /api/pcap isn't bounded by
@@ -436,7 +441,13 @@ function ExportMenu({
       return await res.blob();
     } catch (err) {
       console.warn("hub pcap export unavailable, falling back to the local buffer", err);
-      return entriesToPcap(entries);
+      // A summary row has no payload bytes to synthesize a packet from.
+      const full = await hydrate().then((r) => r.entries, () => entries);
+      const kept = full.filter((e) => !e.compact);
+      if (kept.length < full.length) {
+        setNote(`Hub PCAP unavailable: ${full.length - kept.length} of ${full.length} entries could not be fetched and are not in the file.`);
+      }
+      return entriesToPcap(kept);
     }
   };
 
@@ -446,8 +457,19 @@ function ExportMenu({
   const doExport = async (format: "json" | "csv" | "pcap") => {
     setOpen(false);
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    setNote("");
     if (format === "json") {
-      downloadFile(entriesToJSON(entries), `k8shark-entries-${stamp}.json`, "application/json");
+      setNote("Fetching full entries…");
+      // With the hub unreachable, the rows on screen are still worth saving.
+      const { entries: full, missing } = await hydrate().catch(() => ({
+        entries,
+        missing: entries.filter((e) => e.compact).length,
+      }));
+      const suffix = missing ? "-partial" : "";
+      downloadFile(entriesToJSON(full), `k8shark-entries-${stamp}${suffix}.json`, "application/json");
+      setNote(missing
+        ? `${missing} of ${full.length} could not be fetched (usually no longer retained): exported as summary rows ("compact": true).`
+        : "");
     } else if (format === "csv") {
       downloadFile(entriesToCSV(entries), `k8shark-entries-${stamp}.csv`, "text/csv");
     } else {
@@ -460,7 +482,10 @@ function ExportMenu({
       <button
         type="button"
         className="toggle"
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          setNote("");
+          setOpen((o) => !o);
+        }}
         disabled={entries.length === 0}
         aria-expanded={open}
         aria-haspopup="true"
@@ -471,10 +496,10 @@ function ExportMenu({
       {open && (
         <div className="col-picker-menu" role="menu">
           <button type="button" className="col-picker-item" onClick={() => void doExport("json")}>
-            as JSON
+            as JSON (full entries)
           </button>
           <button type="button" className="col-picker-item" onClick={() => void doExport("csv")}>
-            as CSV
+            as CSV (summary columns)
           </button>
           <button
             type="button"
@@ -486,6 +511,7 @@ function ExportMenu({
           </button>
         </div>
       )}
+      {!open && note && <div className="col-picker-menu export-note" role="status">{note}</div>}
     </div>
   );
 }

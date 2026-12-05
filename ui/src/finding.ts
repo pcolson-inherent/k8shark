@@ -23,7 +23,8 @@ function operation(entry: Entry): string | undefined {
 export function findingText(entry: Entry, permalink: string): string {
   const action = operation(entry);
   const status = [entry.status, entry.statusCode || ""].filter(Boolean).join(" ") || "unknown";
-  const latency = entry.pairing || entry.protocol === "amqp" ? "unavailable" : `${entry.elapsedMs} ms`;
+  const latency = entry.pairing || entry.protocol === "amqp" || entry.response.http?.bodyState === "open"
+    ? "unavailable" : `${entry.elapsedMs} ms`;
   return [
     `${entry.timestamp} · ${entry.protocol} · ${endpoint(entry.src)} → ${endpoint(entry.dst)}`,
     action,
@@ -31,6 +32,7 @@ export function findingText(entry: Entry, permalink: string): string {
     entry.pairing && `Pairing ${entry.pairing}`,
     entry.appsec && `AppSec ${entry.appsec.action}`,
     entry.policy && ["Cilium", entry.policy.verdict, entry.policy.direction, entry.policy.dropReason].filter(Boolean).join(" "),
+    entry.compact && "Summary only: full entry unavailable.",
     permalink,
   ].filter(Boolean).join("\n");
 }

@@ -1,3 +1,4 @@
+import { ExplainError } from "./ExplainError";
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { findingText } from "../finding";
@@ -7,6 +8,7 @@ import { Modal } from "./Modal";
 import { curlCommand } from "../curl";
 import { conversationClause, endpointSideClause, iflString } from "../iflClause";
 import { rawBytes, renderHexDump } from "../rawView";
+import { useEntryDetail } from "../useEntryDetail";
 import type { Entry, KafkaDetail, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
 import { policyKey } from "../policy";
 
@@ -78,7 +80,7 @@ function usePanelWidth(): {
 }
 
 export function EntryDetail({
-  entry,
+  entry: listed,
   onClose,
   onApply,
   onOpenTrace,
@@ -90,6 +92,10 @@ export function EntryDetail({
   onOpenTrace?: (clause: string) => void;
   focusOnOpen?: boolean;
 }) {
+  // A live row is shown at once; headers, bodies and raw bytes follow.
+  const { entry, state, retry } = useEntryDetail(listed);
+  const code = entry.response.statusCode || entry.statusCode;
+  const explainable = entry.protocol === "http" && entry.pairing !== "unpaired-request" && code >= 500 && code < 600;
   const tabs = useMemo(() => visibleTabs(entry), [entry]);
   const [tab, setTab] = useState<TabId>("overview");
   const [findingId, setFindingId] = useState<string>();
@@ -141,12 +147,33 @@ export function EntryDetail({
         <span className="detail-title mono">
           {entry.pairing === "unpaired-response" ? entry.response.summary : entry.request.summary}
         </span>
-        {entry.protocol === "http" && entry.pairing !== "unpaired-response" && <CurlButton entry={entry} />}
-        <button type="button" className="toggle" onClick={() => setFindingId(entry.id)}>Copy finding</button>
+        {entry.protocol === "http" && entry.pairing !== "unpaired-response" && (
+          <CurlButton entry={entry} disabled={!!entry.compact} />
+        )}
+        <button type="button" className="toggle" disabled={state === "loading"} onClick={() => setFindingId(entry.id)}>
+          Copy finding
+        </button>
         <button ref={closeRef} type="button" className="icon-btn" onClick={onClose} title="close" aria-label="close">
           ✕
         </button>
       </div>
+
+      {state !== "full" && (
+        <div className="entry-link-status">
+          <span role="status">
+            {state === "loading" && "Loading headers and bodies…"}
+            {state === "missing" && (entry.compact
+              ? "Entry no longer retained by the hub. Showing its summary row; headers, bodies and raw bytes are gone."
+              : "Entry no longer retained by the hub. Showing the last loaded detail.")}
+            {state === "failed" && (entry.compact
+              ? "Could not load the full entry. Showing its summary row."
+              : "Could not refresh the entry. Showing the last loaded detail.")}
+          </span>
+          {state === "failed" && <button type="button" className="toggle" onClick={retry}>Retry</button>}
+        </div>
+      )}
+
+      {explainable && state !== "missing" && <ExplainError key={entry.id} id={entry.id} />}
 
       {finding && (
         <Modal titleId="finding-title" className="finding-dialog" onClose={() => setFindingId(undefined)}>
@@ -920,7 +947,8 @@ function Meta({ k, v, sub }: { k: string; v: string; sub?: string }) {
   );
 }
 
-function CurlButton({ entry }: { entry: Entry }) {
+// curl needs the headers and body, so it stays disabled on a summary row.
+function CurlButton({ entry, disabled }: { entry: Entry; disabled: boolean }) {
   const [copied, setCopied] = useState(false);
   const onClick = async () => {
     try {
@@ -936,7 +964,8 @@ function CurlButton({ entry }: { entry: Entry }) {
       type="button"
       className="toggle"
       onClick={onClick}
-      title="copy this request as a curl command"
+      disabled={disabled}
+      title={disabled ? "copy as curl needs the full entry" : "copy this request as a curl command"}
       aria-label="copy this request as a curl command"
     >
       {copied ? "✓ copied" : "curl"}

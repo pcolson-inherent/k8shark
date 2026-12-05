@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pablocolson/k8shark/internal/capturescope"
+	"github.com/pablocolson/k8shark/pkg/api"
 )
 
 func TestCaptureScopeInventory(t *testing.T) {
@@ -92,5 +93,51 @@ func TestCaptureScopeDisabledByDefault(t *testing.T) {
 	s.handler().ServeHTTP(got, httptest.NewRequest(http.MethodGet, capturescope.Path, nil))
 	if got.Code != 404 {
 		t.Fatalf("default scope endpoint returned %d", got.Code)
+	}
+}
+
+func TestTargetedWorkerFramesKeepCompactRevisionsAndRejectOldGeneration(t *testing.T) {
+	s := New(discardLogger(), Options{CaptureNamespaces: []string{"app"}})
+	ip := netip.MustParseAddr("10.1.0.1")
+	s.scope.publish(map[netip.Addr]string{ip: "uid1"}, time.Now())
+	old := s.scope.generation
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	worker := dialWS(t, wsURL(ts.URL, "/ws/worker"), http.Header{capturescope.WorkerHeader: {"true"}})
+	defer worker.Close()
+	front := dialWS(t, wsURL(ts.URL, "/ws?view=compact"), nil)
+	defer front.Close()
+	waitFronts(t, s, 1)
+
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}})
+	open := httpEntry("stream")
+	open.Node = "node-a"
+	open.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyOpen}
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntry, CaptureGeneration: old, Entry: open})
+	batch, _ := readBatch(t, front)
+	if len(batch.Entries) != 1 || !batch.Entries[0].HTTPResponseOpen() {
+		t.Fatalf("want an open compact row, got %+v", batch)
+	}
+	seq := batch.Entries[0].Seq
+	final := *open
+	final.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyComplete}
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntryBatch, CaptureGeneration: old, HTTPUpdates: []*api.Entry{&final}})
+	batch, _ = readBatch(t, front)
+	if len(batch.Entries) != 1 || batch.Entries[0].Seq != seq || batch.Entries[0].Rev != 1 || !batch.Entries[0].Compact {
+		t.Fatalf("want one same-sequence compact revision, got %+v", batch)
+	}
+
+	s.scope.publish(map[netip.Addr]string{ip: "uid2"}, time.Now())
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntry, Entry: httpEntry("missing-generation")})
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntry, CaptureGeneration: old, Entry: httpEntry("stale-single")})
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntryBatch, CaptureGeneration: old, Entries: []*api.Entry{httpEntry("stale-batch")}})
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntry, CaptureGeneration: s.scope.generation, Entry: httpEntry("current")})
+	batch, _ = readBatch(t, front)
+	if len(batch.Entries) != 1 || batch.Entries[0].ID != "current" {
+		t.Fatalf("want only the current generation, got %+v", batch)
+	}
+	if s.store.get("stream") == nil || s.store.get("current") == nil || s.store.get("missing-generation") != nil ||
+		s.store.get("stale-single") != nil || s.store.get("stale-batch") != nil {
+		t.Fatal("retained entries did not match admitted generations")
 	}
 }
