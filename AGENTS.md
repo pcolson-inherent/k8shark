@@ -133,6 +133,8 @@ user-visible capability.
   `direction=outbound|inbound` around `focus`, `examples=true`, per-edge `protocols`, `focusCandidates`),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
   `/api/namespaces/flows`, capture session endpoints.
+- **Observation coverage history** (`GET /api/coverage`): bounded worker heartbeat/lifecycle and relay-wide
+  Hubble evidence, with separate entry-buffer occupancy. Requires an API token; see `docs/observation-coverage.md`.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
   distinct filter and view mode, slow-client drop accounting. A corrected entry is filtered on its corrected
   fields: sent again if it matches, retracted in the same live batch format if it no longer matches.
@@ -195,6 +197,14 @@ user-visible capability.
 - **Compare windows**: server-ranked volume, error-rate, and p95 changes by workload, namespace, or HTTP
   route, with retained coverage and one-click switching between windows in List drill-downs.
 - **Failures**: ranked error/warning signatures, baseline status and retained coverage, and scoped examples.
+  **Explain a connection** queries retained metadata for a `namespace/pod` source via read-authenticated
+  `GET /api/explain-connection?source=&destination=&since=&until=`. Both bounds are required, the end is
+  exclusive, and the window is limited to one hour. Bounds accept RFC3339, Unix seconds or relative durations,
+  with `until=now` supported. Destination forms are `ip:<address>[:port]` (bracket IPv6 with a port),
+  `service:<namespace>/<name>` (retained label candidates plus current EndpointSlice readiness), and
+  `dns:<name>` (DNS queries only). Search-suffix attribution is heuristic. The result separates retained
+  observations, timestamped current Service inventory, and unknowns. Worker and Hubble signals cannot
+  establish continuous historical coverage.
 - Badges for unpaired entries and non-allow AppSec verdicts; DNS, Kafka (decode state, error partition, group)
   and AMQP (direction, channel, ack scope) details in entry detail.
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).
