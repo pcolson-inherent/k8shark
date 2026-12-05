@@ -33,6 +33,7 @@ package hub
 // observedBeforeWindow/observedAfterWindow say the rollup also has a recorded
 // observation outside the window; the out-of-window instant itself is never
 // returned, and count is the rollup's lifetime count, not a per-window count.
+// When the event has no observation timestamp, its creation time is the fallback.
 // A rollup whose first observation precedes the window and whose last
 // follows it has no recorded instant inside it, so no marker is invented for
 // it; it is counted in unplacedAggregates instead. Kubelet's own event TTL
@@ -167,8 +168,8 @@ type kubeEvent struct {
 
 // normalize folds one API event into the allow-listed marker. It records the
 // event's observation bounds: first is the earliest of firstTimestamp and
-// eventTime (creationTimestamp when neither is set), last the latest of every
-// recorded timestamp including series.lastObservedTime. Time defaults to
+// eventTime, last the latest observation including series.lastObservedTime.
+// CreationTimestamp is a fallback only if no observation time exists. Time defaults to
 // last; a response re-places it inside the window (placeIn). Count prefers
 // the rollup series. Events with no parseable timestamp are dropped (they
 // can't be placed on a timeline).
@@ -191,16 +192,12 @@ func (e kubeEvent) normalize() (changeEvent, bool) {
 	if e.Series != nil && e.Series.Count > 0 {
 		c.Count = e.Series.Count
 	}
-	created := parseChangeTime(e.Metadata.CreationTimestamp)
 	for _, ts := range []string{e.FirstTimestamp, e.EventTime} {
 		if t := parseChangeTime(ts); !t.IsZero() && (c.first.IsZero() || t.Before(c.first)) {
 			c.first = t
 		}
 	}
-	if c.first.IsZero() {
-		c.first = created
-	}
-	stamps := []string{e.FirstTimestamp, e.LastTimestamp, e.EventTime, e.Metadata.CreationTimestamp}
+	stamps := []string{e.FirstTimestamp, e.LastTimestamp, e.EventTime}
 	if e.Series != nil {
 		stamps = append(stamps, e.Series.LastObservedTime)
 	}
@@ -209,11 +206,14 @@ func (e kubeEvent) normalize() (changeEvent, bool) {
 			c.last = t
 		}
 	}
-	if c.first.IsZero() || c.first.After(c.last) {
-		c.first = c.last
+	if c.last.IsZero() {
+		c.last = parseChangeTime(e.Metadata.CreationTimestamp)
 	}
 	if c.last.IsZero() {
 		return changeEvent{}, false
+	}
+	if c.first.IsZero() {
+		c.first = c.last
 	}
 	c.Time = c.last
 	return c, true

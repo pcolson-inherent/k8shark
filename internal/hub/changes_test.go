@@ -416,8 +416,14 @@ func TestChangeEventNormalize(t *testing.T) {
 		t.Fatalf("creationTimestamp fallback = %+v ok=%v", c, ok)
 	}
 	ev.LastTimestamp = changeTS(newer)
-	if c, ok := ev.normalize(); !ok || !c.Time.Equal(newer) {
+	if c, ok := ev.normalize(); !ok || !c.Time.Equal(newer) || !c.first.Equal(newer) {
 		t.Fatalf("latest observation must win: %+v ok=%v", c, ok)
+	}
+	ev.Metadata.CreationTimestamp = changeTS(newer.Add(time.Minute))
+	c, ok := ev.normalize()
+	window := queryWindow{Since: newer.Add(time.Second), Until: newer.Add(2 * time.Minute)}
+	if _, placed, spans := c.placeIn(window); !ok || placed || spans {
+		t.Fatalf("delayed creation is not an observation: %+v ok=%v placed=%v spans=%v", c, ok, placed, spans)
 	}
 	// No parseable timestamp anywhere: dropped, not zero-time on the timeline.
 	ev2 := kubeEvent{Reason: "Unknown"}

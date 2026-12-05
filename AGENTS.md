@@ -138,8 +138,9 @@ user-visible capability.
 - **Kubernetes change timeline** (`GET /api/changes`, opt-in `changes.enabled`/`--change-timeline`):
   namespace-scoped rollout/pod lifecycle markers for a bounded `[since, until)` window, without event
   messages or annotations. Streaming item/page/byte limits report `partial`; markers use only recorded
-  first/last observations inside the window, and spanning rollups with neither observation inside are
-  counted as `unplacedAggregates`. Requires `list` on core v1 events.
+  first/last observations inside the window (creation time only when no observation time is available).
+  Spanning rollups with neither observation inside are counted as `unplacedAggregates`. Requires `list`
+  on core v1 events.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
   distinct filter and view mode, slow-client drop accounting. A corrected entry is filtered on its corrected
   fields: sent again if it matches, retracted in the same live batch format if it no longer matches.
