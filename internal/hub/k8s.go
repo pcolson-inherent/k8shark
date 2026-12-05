@@ -66,10 +66,11 @@ type ref struct {
 // as internal/mcp). When not running in a cluster (no token) it is a no-op, so
 // the hub still runs in local dev — endpoints simply keep their ip:port.
 type resolver struct {
-	log    *slog.Logger
-	api    string
-	token  string
-	client *http.Client
+	tokenFile string
+	log       *slog.Logger
+	api       string
+	token     string
+	client    *http.Client
 
 	// byIP is the IP -> identity snapshot. It is only ever *replaced* wholesale
 	// by refresh (never mutated in place, so a reader can safely keep reading
@@ -140,6 +141,7 @@ func newResolver(log *slog.Logger) *resolver {
 	}
 	r.api = "https://" + net.JoinHostPort(host, port)
 	r.token = string(token)
+	r.tokenFile = saTokenPath
 	r.client = &http.Client{
 		Timeout:   10 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}},
@@ -228,14 +230,36 @@ func (r *resolver) get(ctx context.Context, path, accept string, out any) bool {
 }
 
 func (r *resolver) getJSON(ctx context.Context, path, accept string, out any) (int, error) {
-	return r.getBody(ctx, path, accept, func(body io.Reader) error {
+	return r.getBody(ctx, path, accept, r.token, func(body io.Reader) error {
 		return json.NewDecoder(body).Decode(out)
 	})
 }
 
-// getBody is getJSON for callers that must bound or stream the response
-// themselves: read consumes the 200 OK body; non-200 is an error as above.
-func (r *resolver) getBody(ctx context.Context, path, accept string, read func(io.Reader) error) (int, error) {
+func (r *resolver) getScopeJSON(ctx context.Context, path string, out any) (int, error) {
+	token := r.token
+	if r.tokenFile != "" {
+		data, err := os.ReadFile(r.tokenFile)
+		if err != nil {
+			return 0, err
+		}
+		token = string(data)
+	}
+	return r.getBody(ctx, path, "", token, func(body io.Reader) error {
+		const limit = 32 << 20
+		bounded := &io.LimitedReader{R: body, N: limit + 1}
+		dec := json.NewDecoder(bounded)
+		if err := dec.Decode(out); err != nil {
+			return err
+		}
+		if dec.Decode(new(any)) != io.EOF || bounded.N == 0 {
+			return fmt.Errorf("invalid or oversized pod inventory page")
+		}
+		return nil
+	})
+}
+
+// getBody calls read only for a successful response and closes the body afterward.
+func (r *resolver) getBody(ctx context.Context, path, accept, token string, read func(io.Reader) error) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.api+path, nil)
 	if err != nil {
 		return 0, err
@@ -243,7 +267,7 @@ func (r *resolver) getBody(ctx context.Context, path, accept string, read func(i
 	if accept == "" {
 		accept = "application/json"
 	}
-	req.Header.Set("Authorization", "Bearer "+r.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", accept)
 	resp, err := r.client.Do(req)
 	if err != nil {

@@ -22,6 +22,7 @@ import (
 
 // Options configures a worker run.
 type Options struct {
+	Targeted bool
 	HubURL   string // ws:// (or wss://, when the hub serves TLS) URL of the hub worker endpoint
 	HubToken string // bearer token for the hub connection ("" = no auth)
 	HubCA    string // PEM file with the CA verifying a wss:// hub cert ("" = system roots)
@@ -90,6 +91,9 @@ type Options struct {
 
 // Run starts the worker and blocks until ctx is cancelled or live capture fails.
 func Run(ctx context.Context, log *slog.Logger, opts Options) error {
+	if opts.Targeted && (opts.Demo || opts.PcapFile != "" || opts.EnableTLS || opts.EnableGoTLS) {
+		return errors.New("targeted capture requires AF_PACKET alone")
+	}
 	if opts.PendingBudgetBytes < 0 {
 		return fmt.Errorf("--pending-budget-bytes must be non-negative")
 	}
@@ -112,7 +116,17 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 			return fmt.Errorf("loading --hub-ca: %w", err)
 		}
 	}
+	if opts.Targeted {
+		scope, err := newWorkerScope(s)
+		if err != nil {
+			return err
+		}
+		s.scope = scope
+	}
 	ctx, stopCapture := context.WithCancel(ctx)
+	if s.scope != nil {
+		go s.scope.run(ctx, s)
+	}
 	sinkCtx, stopSink := context.WithCancel(context.WithoutCancel(ctx))
 	sinkDone := make(chan struct{})
 	go func() {
@@ -135,24 +149,17 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 
 	// AF_PACKET and eBPF TLS both feed one pipeline and are independent: either
 	// can be unavailable without disabling the other. Build the pipeline first.
-	p := newPipeline(s, opts.Node, opts.NodeIP, log)
-	if len(opts.RedisPorts) > 0 || len(opts.ValkeyPorts) > 0 {
-		p.respPorts = buildRespPorts(opts.RedisPorts, opts.ValkeyPorts)
-	}
-	if len(opts.AMQPPorts) > 0 {
-		p.amqpPorts = buildAMQPPorts(opts.AMQPPorts)
-	}
-	if len(opts.MemcachedPorts) > 0 {
-		p.memcachedPorts = make(map[int]bool, len(opts.MemcachedPorts))
-		for _, port := range opts.MemcachedPorts {
-			p.memcachedPorts[port] = true
-		}
-	}
-	p.applyCaptureOpts(opts)
-
+	p := configuredPipeline(s, log, opts)
 	// AF_PACKET ring geometry (see afpacketComputeSize) — reused verbatim by
 	// reopenLive below so a post-pause reopen matches the startup config.
 	const snaplen = 65536
+	var admit func(gopacket.Packet) bool
+	if s.scope != nil {
+		admit = s.scope.admitPacket
+	}
+	openLive := func() (capture.PacketSource, error) {
+		return capture.NewLive(opts.Iface, snaplen, capturePorts(opts), log, admit)
+	}
 
 	// Offline pcap ingest (EXT-2) takes precedence over live capture and needs
 	// no privileges — replay a file through the same dissectors.
@@ -172,7 +179,7 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		defer src.Close()
 		s.captureLive.Store(true)
 		log.Info("pcap file ingest started", "node", opts.Node, "path", opts.PcapFile)
-	} else if live, err := capture.NewLive(opts.Iface, snaplen, capturePorts(opts), log); err != nil {
+	} else if live, err := openLive(); err != nil {
 		// AF_PACKET (plaintext L3/L4/L7) — best effort. A failure here does NOT
 		// fall back to synthetic traffic: demo is opt-in (--demo) only, so a
 		// broken capture surfaces loudly instead of masquerading as realistic
@@ -188,9 +195,7 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		// the time Run() returns — no defer src.Close() here.
 		s.captureLive.Store(true)
 		log.Info("AF_PACKET capture started", "node", opts.Node, "iface", opts.Iface)
-		reopenLive = func() (capture.PacketSource, error) {
-			return capture.NewLive(opts.Iface, snaplen, capturePorts(opts), log)
-		}
+		reopenLive = openLive
 	}
 
 	// eBPF TLS (decrypted plaintext) — independent of AF_PACKET, so it still
@@ -207,6 +212,26 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 	}
 
 	return captureLoop(ctx, log, p, src, reopenLive)
+}
+
+func configuredPipeline(s *sink, log *slog.Logger, opts Options) *pipeline {
+	p := newPipeline(s, opts.Node, opts.NodeIP, log)
+	p.captureOpts = opts
+	if len(opts.RedisPorts) > 0 || len(opts.ValkeyPorts) > 0 {
+		p.respPorts = buildRespPorts(opts.RedisPorts, opts.ValkeyPorts)
+	}
+	if len(opts.AMQPPorts) > 0 {
+		p.amqpPorts = buildAMQPPorts(opts.AMQPPorts)
+	}
+	if len(opts.MemcachedPorts) > 0 {
+		p.memcachedPorts = make(map[int]bool, len(opts.MemcachedPorts))
+		for _, port := range opts.MemcachedPorts {
+			p.memcachedPorts[port] = true
+		}
+	}
+	p.applyCaptureOpts(opts)
+
+	return p
 }
 
 // Bounds on tcpassembly's out-of-order reassembly buffer (gopacket pages are
@@ -242,6 +267,24 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 	var streamCreates atomic.Uint64
 	assembler := newWorkerAssembler(p, &liveStreams, &streamCreates)
 	assemblerCreated := streamCreates.Load()
+	var scopeChanged <-chan struct{}
+	if p.sink.scope != nil {
+		scopeChanged = p.sink.scope.changed
+	}
+	syncScope := func() {
+		if p.sink.scope == nil {
+			return
+		}
+		lease := p.sink.scope.lease.Load()
+		if lease != nil && lease.epoch != p.scopeEpoch {
+			p = rotateScopePipeline(p, assembler, lease.epoch)
+			assembler = newWorkerAssembler(p, &liveStreams, &streamCreates)
+			assemblerCreated = streamCreates.Load()
+		}
+	}
+	if scopeChanged != nil {
+		defer func() { retireScopePipeline(p, assembler) }()
+	}
 
 	var packets <-chan gopacket.Packet
 	if src != nil {
@@ -264,6 +307,8 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-scopeChanged:
+			syncScope()
 		case <-p.sink.pauseChanged:
 			if reopen == nil {
 				continue // nothing to close/reopen for this source kind
@@ -294,6 +339,7 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 				p.sink.captureLive.Store(true)
 			}
 		case <-flush.C:
+			syncScope()
 			assembler.FlushOlderThan(time.Now().Add(-2 * time.Minute))
 			// tcpassembly's page cache retains its peak allocation for the
 			// lifetime of an Assembler. Retire it only after the normal stale
@@ -311,6 +357,7 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 				}
 			}
 		case <-gc.C:
+			syncScope()
 			p.gc()
 			p.flushFlows(20 * time.Second)
 		case pkt, ok := <-packets:
@@ -326,9 +373,27 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 				packets = nil // normal pcap EOF: keep the connection and periodic flow flushes alive
 				continue
 			}
+			syncScope()
 			p.route(assembler, pkt)
 		}
 	}
+}
+
+func retireScopePipeline(p *pipeline, assembler *tcpassembly.Assembler) {
+	assembler.FlushAll()
+	p.scopeReaders.Wait()
+	p.conns, p.dns, p.mongo, p.kafka = nil, nil, nil, nil
+	p.flows, p.pairingStreams = nil, nil
+	p.pendingBytes = 0
+}
+
+func rotateScopePipeline(p *pipeline, assembler *tcpassembly.Assembler, epoch uint64) *pipeline {
+	// FlushAll signals EOF; it does not join the parsers. Don't start a second
+	// budget-bearing pipeline until the old readers have finished.
+	retireScopePipeline(p, assembler)
+	next := configuredPipeline(p.sink, p.log, p.captureOpts)
+	next.scopeEpoch = epoch
+	return next
 }
 
 func newWorkerAssembler(p *pipeline, liveStreams *atomic.Int64, streamCreates *atomic.Uint64) *tcpassembly.Assembler {
@@ -421,6 +486,12 @@ func capturePorts(opts Options) capture.Ports {
 func (p *pipeline) route(assembler *tcpassembly.Assembler, pkt gopacket.Packet) {
 	if p.sink.paused() {
 		return // hub told this worker to stop turning capture into entries
+	}
+	if scope := p.sink.scope; scope != nil {
+		lease := scope.lease.Load()
+		if !lease.allows(p.scopeEpoch, time.Now()) || !lease.matches(pkt) {
+			return
+		}
 	}
 	net := pkt.NetworkLayer()
 	if net == nil {

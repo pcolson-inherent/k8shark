@@ -706,3 +706,45 @@ func TestExtractL4MetaIsAllocationFree(t *testing.T) {
 		t.Errorf("extractL4Meta returned %+v, want the decoded eth/ip4/tcp layers plus v4/ttl 64", m)
 	}
 }
+
+// The hub's "Explain this error" backend-reset correlation can only use reset
+// evidence the worker actually emits. Once a connection produced an L7 request
+// it is markL7'd, so a server RST never yields a separate generic TCP entry;
+// the reset reaches the hub only as the L4 snapshot carried by the HTTP leg —
+// typically the unpaired request gc emits after the reply never came.
+func TestServerResetReachesHubOnlyOnHTTPLeg(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	reqNet, reqTr, respNet, respTr := flows(40000, 8080)
+	key := connKey(reqNet, reqTr)
+	now := time.Now()
+	empty := l4meta{}
+
+	p.trackTCP(reqNet, reqTr, mkTCP(1000, true, false, false, 64240, 0), 60, now, empty)
+	p.trackTCP(respNet, respTr, mkTCP(5000, true, true, false, 64240, 0), 60, now.Add(time.Millisecond), empty)
+	p.enqueueRequest(key, api.ProtocolHTTP, api.Payload{Method: "GET", Path: "/"},
+		api.Endpoint{IP: "10.0.0.1", Port: 40000}, api.Endpoint{IP: "10.0.0.2", Port: 8080})
+	p.trackTCP(reqNet, reqTr, mkTCP(1001, false, true, false, 64240, 100), 154, now.Add(2*time.Millisecond), empty)
+	rst := &layers.TCP{Seq: 5001, ACK: true, RST: true}
+	p.trackTCP(respNet, respTr, rst, 54, now.Add(3*time.Millisecond), empty)
+
+	if got := drain(s); len(got) != 0 {
+		t.Fatalf("reset L7 connection emitted %d entries before expiry (want no generic TCP flow): %+v", len(got), got[0])
+	}
+
+	// Age the pending request past unansweredTimeout and let gc retire it.
+	p.mu.Lock()
+	p.conns[key].reqs[0].ts = now.Add(-unansweredTimeout - time.Second)
+	p.mu.Unlock()
+	p.gc()
+
+	got := drain(s)
+	if len(got) != 1 {
+		t.Fatalf("got %d entries after gc, want exactly the unpaired HTTP leg", len(got))
+	}
+	leg := got[0]
+	if leg.Protocol != api.ProtocolHTTP || leg.Pairing != api.PairingUnpairedRequest || leg.L4 == nil ||
+		!strings.Contains(leg.L4.ServerTCPFlags, "RST") {
+		t.Fatalf("unpaired HTTP leg must carry the server RST in its L4 snapshot, got %+v (L4 %+v)", leg, leg.L4)
+	}
+}

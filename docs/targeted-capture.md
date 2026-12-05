@@ -1,0 +1,20 @@
+# Targeted packet capture
+
+Set either field under `capture.target` in the Helm values to enable targeting.
+
+```yaml
+capture:
+  target:
+    namespaces: [payments, checkout]
+    podName: ""
+```
+
+Namespace names are exact and combined with OR. A nonempty `podName` is an exact Kubernetes pod name, with no glob or label matching. When both fields are set, a pod must match its name and one listed namespace. A name alone matches pods with that name across namespaces. Leave both fields empty for the default capture behavior. For a manual installation, start the hub with `--capture-namespaces=payments,checkout` and/or `--capture-pod=example-0`, and pass `--targeted-capture` to **every** worker. Upgrade the hub and workers together. A targeted hub refuses worker connections lacking the targeted worker marker.
+
+The worker processes a packet only when at least one of its visible IPv4 or IPv6 endpoints is eligible under a current lease. The AF_PACKET reader checks before handing a packet off, without a userspace packet queue in targeted mode. The routing loop checks again before TCP reassembly, DNS and L4 tracking, and protocol dissection. The hub uses its existing read-only pod-list permission. Workers require no Kubernetes API permissions. The hub inventories running, non-terminating pods, records their UIDs, and excludes host-network pods, known node addresses, and addresses claimed by multiple pods. NAT and the capture interface determine which endpoint IPs the worker can see.
+
+The hub refreshes the complete paginated pod list every five seconds, with a four-second refresh timeout. A complete empty result admits no packets. A failed or partial list invalidates the inventory, as does exceeding the 50,000-pod or 100,000-address bound. Each successful inventory expires 15 seconds after its refresh started. Workers check for updates every two seconds, immediately invalidate their local scope on a failed check, and independently enforce the expiry. Pod deletion and IP reuse take effect after discovery and delivery of a new inventory. During the polling window, the prior identity can still be attributed to an IP. A change in eligible IPs or their owning UIDs discards the previous assembly and protocol state, including pending flows and unsent entries, and aborts any in-flight worker write. The hub rejects frames from superseded or expired inventory generations. Packets buffered before a new scope arrives are skipped. Entries already accepted by the hub remain in its retention window.
+
+Hub logs report inventory refresh failures and changes in eligible IP count. Worker logs report installed scope sizes and when capture is blocked. `captureLive` on the worker status still reports the AF_PACKET source, including while its scope admits zero packets.
+
+Targeted mode requires AF_PACKET alone. Helm rejects worker demo, eBPF TLS and Hubble together with targeting. Worker CLI rejects demo, pcap replay and eBPF TLS. Hub CLI rejects Hubble and isolation demo. Hub pcap export remains available for retained entries. Worker scope is observability configuration and grants no namespace access control. Traffic involving a selected pod may still include peers outside the target namespaces, and the kernel ring can still see traffic that the worker discards.

@@ -43,12 +43,15 @@ const (
 // agnostic: each dissector enqueues a request and later completes it with a
 // response, and the pipeline pairs them FIFO per connection.
 type pipeline struct {
-	sink   *sink
-	node   string
-	nodeIP string
-	log    *slog.Logger
+	scopeEpoch  uint64
+	captureOpts Options
+	sink        *sink
+	node        string
+	nodeIP      string
+	log         *slog.Logger
 
-	seq atomic.Uint64
+	seq          *atomic.Uint64
+	scopeReaders sync.WaitGroup
 
 	mu         sync.Mutex
 	conns      map[connTuple]*connState // request/response pairing, keyed by canonical conn
@@ -112,6 +115,7 @@ func newPipeline(s *sink, node, nodeIP string, log *slog.Logger) *pipeline {
 		node:           node,
 		nodeIP:         nodeIP,
 		log:            log,
+		seq:            &s.seq,
 		conns:          map[connTuple]*connState{},
 		dns:            map[dnsPairKey]*dnsPending{},
 		mongo:          map[reqKey]*mongoPending{},
@@ -127,6 +131,16 @@ func newPipeline(s *sink, node, nodeIP string, log *slog.Logger) *pipeline {
 		rawCap:         config.DefaultRawCaptureBytes,
 		headerHexCap:   config.DefaultHeaderHexBytes,
 	}
+}
+
+func (p *pipeline) emit(e *api.Entry) {
+	if scope := p.sink.scope; scope != nil {
+		if !scope.lease.Load().allows(p.scopeEpoch, time.Now()) {
+			return
+		}
+		e.CaptureEpoch = p.scopeEpoch
+	}
+	p.sink.emit(e)
 }
 
 // applyCaptureOpts overrides the capture-depth bounds from the worker Options.
@@ -545,7 +559,7 @@ func (p *pipeline) emitUnpairedRequests(key connTuple, reqs []*pendingReq, reaso
 }
 
 func (p *pipeline) emitUnpairedRequest(pr *pendingReq, reason string, l4 *api.L4Info) {
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: pr.protocol,
 		Timestamp: requestTimestamp(pr), Node: p.node, NodeIP: p.nodeIP,
 		Source: pr.src, Destination: pr.dst, Request: pr.req, Status: "warning",
@@ -590,7 +604,7 @@ func requestTimestamp(pr *pendingReq) time.Time {
 
 func (p *pipeline) emitPair(key connTuple, pr *pendingReq, resp pendingResp) {
 	if resp.stream == nil {
-		p.sink.emit(p.pairedEntry(key, pr, resp))
+		p.emit(p.pairedEntry(key, pr, resp))
 		return
 	}
 	p.publishHTTPResponse(resp, func(resp pendingResp) *api.Entry {
@@ -648,7 +662,12 @@ func (f *tcpStreamFactory) New(netFlow, transport gopacket.Flow) tcpassembly.Str
 		batches: make(chan []tcpassembly.Reassembly),
 		done:    make(chan struct{}), liveStreams: f.liveStreams,
 	}
-	go f.p.consumeStream(netFlow, transport, stream)
+	p := f.p
+	if p.sink.scope == nil {
+		go p.consumeStream(netFlow, transport, stream)
+	} else {
+		p.scopeReaders.Go(func() { p.consumeStream(netFlow, transport, stream) })
+	}
 	return stream
 }
 
@@ -1162,7 +1181,7 @@ func (p *pipeline) emitWSFrame(src, dst api.Endpoint, opcode byte, payload []byt
 			summary = name
 		}
 	}
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID:          p.node + "-ws-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolWS,
 		Timestamp:   time.Now(),
@@ -1419,7 +1438,7 @@ func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dn
 		entry.ElapsedMs = entry.Timestamp.Sub(pend.ts).Milliseconds()
 		entry.Timestamp, entry.Request = pend.ts, pend.req
 	}
-	p.sink.emit(entry)
+	p.emit(entry)
 }
 
 func (p *pipeline) emitDNSNoReply(pend *dnsPending, reason string) {
@@ -1430,7 +1449,7 @@ func (p *pipeline) emitDNSNoReply(pend *dnsPending, reason string) {
 }
 
 func (p *pipeline) emitDNSQueryOnly(pend *dnsPending, reason string) {
-	p.sink.emit(&api.Entry{
+	p.emit(&api.Entry{
 		ID: p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: api.ProtocolDNS,
 		Timestamp: pend.ts, Node: p.node, NodeIP: p.nodeIP,
 		Source: pend.src, Destination: pend.dst, Request: pend.req, Status: "warning",

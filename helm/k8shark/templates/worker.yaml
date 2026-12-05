@@ -1,3 +1,13 @@
+{{- $target := .Values.capture.target }}
+{{- $targeted := or $target.namespaces $target.podName }}
+{{- if and $targeted (or .Values.worker.demo .Values.worker.tls.enabled .Values.worker.tls.goTLS .Values.cilium.hubble.enabled .Values.isolation.demo) }}
+{{- fail "capture.target requires AF_PACKET alone: disable worker demo, TLS, Hubble and isolation demo" }}
+{{- end }}
+{{- range $target.namespaces }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .) }}
+{{- fail "capture.target.namespaces must contain exact Kubernetes namespace names" }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -58,6 +68,9 @@ spec:
           imagePullPolicy: {{ include "k8shark.imagePullPolicy" . }}
           args:
             - worker
+            {{- if $targeted }}
+            - --targeted-capture
+            {{- end }}
             - --hub={{ ternary "wss" "ws" .Values.hub.tls.enabled }}://k8shark-hub.{{ .Release.Namespace }}.svc:{{ .Values.hub.port }}/ws/worker
             {{- if $hubCA }}
             - --hub-ca=/etc/k8shark/hub-ca/ca.crt

@@ -253,7 +253,7 @@ func listChangeEvents(ctx context.Context, r *resolver, namespace string) ([]cha
 			q.Set("continue", cont)
 		}
 		var page changeEventPage
-		status, err := r.getBody(ctx, base+"?"+q.Encode(), "", func(body io.Reader) error {
+		status, err := r.getBody(ctx, base+"?"+q.Encode(), "", r.token, func(body io.Reader) error {
 			return page.decode(body, budget)
 		})
 		if err != nil {

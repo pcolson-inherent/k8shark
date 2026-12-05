@@ -228,7 +228,7 @@ func (p *pipeline) mongoStore(key connTuple, id int32, pend *mongoPending) {
 	}
 	if !p.reservePendingLocked(charge) {
 		p.mu.Unlock()
-		p.sink.emit(p.mongoEntry(pend, api.PairingUnpairedRequest, pairingBudget))
+		p.emit(p.mongoEntry(pend, api.PairingUnpairedRequest, pairingBudget))
 		return
 	}
 	pend.charge = charge
@@ -293,7 +293,7 @@ func (p *pipeline) mongoComplete(key connTuple, respTo int32, ok bool, errmsg st
 		Mongo:   &api.MongoDetail{OK: ok, ErrMsg: errmsg},
 	}
 	e.Status = status
-	p.sink.emit(e)
+	p.emit(e)
 }
 
 // opMsgBodyDoc returns the section-0 (body) BSON document of an OP_MSG body

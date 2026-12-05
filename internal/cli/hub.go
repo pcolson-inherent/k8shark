@@ -29,6 +29,8 @@ func hubCmd() *cobra.Command {
 	var captureNamespace, captureDaemonSet string
 	var captureDefaultDuration, captureMaxDuration, captureIdleTimeout time.Duration
 	var hubble hub.HubbleOptions
+	var captureNamespaces []string
+	var capturePod string
 	var appSec hub.AppSecOptions
 	var isolation hub.IsolationOptions
 	var changeTimeline bool
@@ -83,6 +85,8 @@ func hubCmd() *cobra.Command {
 				CaptureMaxDuration:     captureMaxDuration,
 				CaptureIdleTimeout:     captureIdleTimeout,
 				Hubble:                 hubble,
+				CaptureNamespaces:      captureNamespaces,
+				CapturePod:             capturePod,
 				AppSec:                 appSec,
 				Isolation:              isolation,
 				ChangeTimeline:         changeTimeline,
@@ -92,6 +96,8 @@ func hubCmd() *cobra.Command {
 			return s.Run(ctx, fmt.Sprintf(":%d", port))
 		},
 	}
+	cmd.Flags().StringSliceVar(&captureNamespaces, "capture-namespaces", nil, "target pod namespaces (comma-separated exact names)")
+	cmd.Flags().StringVar(&capturePod, "capture-pod", "", "target exact pod name, intersected with capture-namespaces when set")
 	cmd.Flags().IntVar(&port, "port", config.DefaultHubPort, "listen port")
 	cmd.Flags().StringVar(&uiDir, "serve-ui", "", "serve a built front from this directory (local dev)")
 	cmd.Flags().StringVar(&apiToken, "api-token", "", "require this bearer token on /api and WebSocket endpoints (default $K8SHARK_API_TOKEN; empty disables auth)")

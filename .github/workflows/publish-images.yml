@@ -1,0 +1,143 @@
+name: Publish images
+
+on:
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_BASE: ghcr.io/${{ github.repository_owner }}/k8shark
+
+jobs:
+  docker:
+    name: Build & push images
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-images
+      queue: max
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ inputs.release && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Plan and reserve release
+        id: release
+        if: inputs.release
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [ "$main" = "$GITHUB_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          python3 .github/scripts/release.py --releases "$RUNNER_TEMP/releases.json" --main "$main" > "$RUNNER_TEMP/plan.json"
+
+          if [ "$(jq -r '.complete // false' "$RUNNER_TEMP/plan.json")" = true ]; then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+          fi
+          tag=$(jq -r '.tag // empty' "$RUNNER_TEMP/plan.json")
+          if [ -z "$tag" ]; then
+            exit 0
+          fi
+
+          jq -rj .notes "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/release-notes.md"
+          reservation=$(jq -r '.reservation // empty' "$RUNNER_TEMP/plan.json")
+          if [ -n "$reservation" ]; then
+            object=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/tags" \
+              -f tag="$tag" -f message="$reservation" \
+              -f object="$GITHUB_SHA" -f type=commit --jq .sha)
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$tag" -f sha="$object" --silent
+          fi
+          printf 'tag=%s\nversion=%s\n' "$tag" "${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+        if: steps.release.outputs.complete != 'true'
+
+      - uses: docker/login-action@v4
+        if: steps.release.outputs.complete != 'true'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Metadata (binary image)
+        if: steps.release.outputs.complete != 'true'
+        id: meta-bin
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE_BASE }}
+          tags: |
+            type=raw,value=${{ steps.release.outputs.version }},enable=${{ steps.release.outcome == 'success' && steps.release.outputs.version != '' }},priority=1000
+            type=raw,value=latest,enable=${{ steps.release.outputs.current == 'true' }}
+            type=sha,format=short
+            type=semver,pattern={{version}}
+
+      - name: Build & push k8shark (hub + worker)
+        if: steps.release.outputs.complete != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: build/k8shark.Dockerfile
+          push: true
+          tags: ${{ steps.meta-bin.outputs.tags }}
+          labels: ${{ steps.meta-bin.outputs.labels }}
+          platforms: linux/amd64
+          build-args: VERSION=${{ steps.meta-bin.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # OPS-10: attach build provenance (SLSA-style attestation of how/
+          # where the image was built) and an SBOM (package inventory) to the
+          # pushed manifest, so consumers can verify origin and audit contents
+          # without re-scanning the image themselves.
+          provenance: true
+          sbom: true
+
+      - name: Metadata (front image)
+        if: steps.release.outputs.complete != 'true'
+        id: meta-front
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE_BASE }}-front
+          tags: |
+            type=raw,value=${{ steps.release.outputs.version }},enable=${{ steps.release.outcome == 'success' && steps.release.outputs.version != '' }},priority=1000
+            type=raw,value=latest,enable=${{ steps.release.outputs.current == 'true' }}
+            type=sha,format=short
+            type=semver,pattern={{version}}
+
+      - name: Build & push front
+        if: steps.release.outputs.complete != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: build/front.Dockerfile
+          push: true
+          tags: ${{ steps.meta-front.outputs.tags }}
+          labels: ${{ steps.meta-front.outputs.labels }}
+          platforms: linux/amd64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+      - name: Publish GitHub Release
+        if: steps.release.outcome == 'success' && steps.release.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
+
+      - name: Report release planning or reservation failure
+        if: ${{ !cancelled() && steps.release.outcome == 'failure' }}
+        run: |
+          echo "::error::Release planning or reservation failed. See the Plan and reserve release step."
+          exit 1

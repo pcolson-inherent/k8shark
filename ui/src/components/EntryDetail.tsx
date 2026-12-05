@@ -1,3 +1,4 @@
+import { ExplainError } from "./ExplainError";
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { findingText } from "../finding";
@@ -93,6 +94,8 @@ export function EntryDetail({
 }) {
   // A live row is shown at once; headers, bodies and raw bytes follow.
   const { entry, state, retry } = useEntryDetail(listed);
+  const code = entry.response.statusCode || entry.statusCode;
+  const explainable = entry.protocol === "http" && entry.pairing !== "unpaired-request" && code >= 500 && code < 600;
   const tabs = useMemo(() => visibleTabs(entry), [entry]);
   const [tab, setTab] = useState<TabId>("overview");
   const [findingId, setFindingId] = useState<string>();
@@ -169,6 +172,8 @@ export function EntryDetail({
           {state === "failed" && <button type="button" className="toggle" onClick={retry}>Retry</button>}
         </div>
       )}
+
+      {explainable && state !== "missing" && <ExplainError key={entry.id} id={entry.id} />}
 
       {finding && (
         <Modal titleId="finding-title" className="finding-dialog" onClose={() => setFindingId(undefined)}>

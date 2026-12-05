@@ -28,7 +28,7 @@ node ─▶ worker (DaemonSet) ──entries (WS)──▶ hub (Deployment) ─�
 
 - **worker** (`k8shark worker`): gopacket AF_PACKET capture → `tcpassembly` TCP reassembly → L7 dissectors →
   paired `api.Entry` → hub over WebSocket. Optional `--enable-tls` attaches eBPF uprobes to OpenSSL/boringssl
-  (`internal/worker/ebpf/`) to also capture decrypted TLS traffic, fed through the same dissectors. Falls back
+  (`internal/worker/ebpf/`) to also capture decrypted TLS traffic, fed through the TLS dispatch described below. Falls back
   to a synthetic **demo** feed only when `--demo` is passed explicitly (never silently, even if live capture
   fails — a broken capture should be loud, not disguised as traffic).
 - **hub** (`k8shark hub`): bounded in-memory ring buffer, REST API, WebSocket fan-out to front clients,
@@ -58,7 +58,10 @@ user-visible capability.
 - **TCP reassembly** (gopacket `tcpassembly`) with bounded memory, loss detection (`tcpLossEvents`) that purges
   pending pairing state instead of mispairing.
 - **eBPF TLS capture** (`--enable-tls`): uprobes on OpenSSL/BoringSSL `SSL_read`/`SSL_write`, CO-RE, needs BTF;
-  degrades to AF_PACKET-only on failure. Go `crypto/tls` not hooked yet (`--enable-go-tls` reserved).
+  degrades to AF_PACKET-only on failure. Go `crypto/tls` and Java JSSE hooks are unavailable (`--enable-go-tls` is reserved).
+- **Targeted capture** (opt-in): AF_PACKET workers admit packets with a selected Kubernetes pod IP before
+  protocol processing. Selection by namespace and exact pod name uses expiring inventory from the hub.
+  See [targeted capture](docs/targeted-capture.md).
 - **Pcap replay** (`--pcap-file`): run a capture file through the dissectors, any OS.
 - **Demo feed** (`--demo`, opt-in only — never a silent fallback).
 - **Pause/resume** from the hub (closes/reopens the AF_PACKET socket); **self-restart** if a running AF_PACKET
@@ -92,8 +95,8 @@ user-visible capability.
   to the wrong request.
 - **Redis / Valkey** (RESP2/RESP3, pipelined subscription confirmations and standalone pub/sub messages,
   DB tracking from successful `SELECT`, filterable errors and `MOVED`/`ASK` targets; Valkey by port).
-- **Memcached** (text commands, FIFO replies, one-way `noreply`; metadata only: no keys, values,
-  error text or raw payloads; binary and meta skipped).
+- **Memcached** (text commands, FIFO replies, one-way `noreply`; command, outcome, key/hit counts and value sizes only. Keys, values, error text and raw
+  payloads are omitted in every profile. Binary and meta protocols are skipped).
 - **PostgreSQL** (simple + extended query, named portals and bind params, Sync error recovery, returned vs
   affected rows, SQLSTATE errors, current-cycle tx status, bounded per-statement simple-query results,
   PortalSuspended).
@@ -102,14 +105,15 @@ user-visible capability.
   status).
 - **MongoDB** (OP_MSG / OP_QUERY / OP_REPLY, command, collection, database, ok/errmsg).
 - **Kafka** (correlation-id pairing, API key/version, topic, client id; Produce errors per partition,
-  consumer-group RPC outcomes and group ids; `decodeState` decoded/partial/unknown — undecoded outcomes get a
-  neutral status, never "success").
+  consumer-group RPC outcomes and group ids; `kafka.decodeState` is `decoded` for a definite error or verified success, `partial`
+  for some readable codes with an incomplete scan, or `unknown` when no outcome was decoded. Partial and
+  unknown outcomes carry an empty status. `kafka.errorCode` is zero only for decoded success).
 - **AMQP 0-9-1** (standalone sender→receiver method events with channel, delivery tag, ack/nack/reject scope,
   requeue, redelivered; publish/deliver bodies).
 - **Generic L4**: TCP/UDP flows and ICMP, with L2/L3/L4 metadata (TTL, MSS, window, flags, retransmits, RTT,
   bytes/packets per side, TLS SNI).
 - **Cilium verdicts** (`protocol == cilium`): see Hubble below.
-- Content-sniff dispatch for decrypted TLS streams and non-standard ports.
+- See [dispatch](#protocols--dispatch) for port selection and the smaller TLS protocol set.
 
 ### Hub
 - **Ring buffer** bounded by entry count and serialized-byte budget; immutable entries, late corrections by
@@ -131,7 +135,7 @@ user-visible capability.
   `/api/error-clusters` (namespace-qualified signatures, baseline seen/absent/unknown), `/api/traffic/diff`
   (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded;
   `direction=outbound|inbound` around `focus`, `examples=true`, per-edge `protocols`, `focusCandidates`),
-  `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
+  `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/policy-verdicts`, `/api/appsec`,
   `/api/namespaces/flows`, capture session endpoints.
 - **Observation coverage history** (`GET /api/coverage`): bounded worker heartbeat/lifecycle and relay-wide
   Hubble evidence, with separate entry-buffer occupancy. Requires an API token; see `docs/observation-coverage.md`.
@@ -155,11 +159,13 @@ user-visible capability.
   `Sec-WebSocket-Protocol`; same-origin CORS + `--allow-origin`; **cross-site mutation guard** (Origin /
   Sec-Fetch-Site); loud WARN + Helm NOTES when running unauthenticated; optional TLS (`--tls-cert/--tls-key`).
 - **On-demand capture sessions**: the hub schedules/unschedules the worker DaemonSet (reserved nodeSelector,
-  GitOps/Argo CD compatible), expiring sessions, **idle auto-stop** when nobody uses the dashboard/API/MCP.
+  GitOps/Argo CD compatible). Helm enables sessions by default with a 15m duration, 1h maximum and 10m
+  idle timeout. Check eligibility, worker state, drops and the retained span before interpreting absent traffic.
+  The capture-live signal is specific to AF_PACKET.
   `/api/capture/session` is served from the 5 s reconcile pass's snapshot (`observedAt`; refreshed on
   start/stop/expiry, live read only past 10 s), so Kubernetes API calls don't grow with open dashboards.
 - **Continuous export**: JSONL file (rotating, writable volume in Helm, `k8shark_hub_export_file_disabled`) and
-  batched webhook.
+  batched webhook (`hub.export.file` / `hub.export.webhook`, both unset by default).
 - **Hubble integration** (`--hubble-relay`, h2c or TLS/mTLS, hand-rolled gRPC): streams Cilium PolicyVerdict +
   Drop events while someone is watching; `/api/policies` joins CNP/CCNP/NetworkPolicy inventory with live
   allowed/denied/audit counters (incl. implicit default-deny); `/api/policy-verdicts` (`policy_verdicts.go`)
@@ -203,7 +209,9 @@ user-visible capability.
 - **Compare windows**: server-ranked volume, error-rate, and p95 changes by workload, namespace, or HTTP
   route, with retained coverage and one-click switching between windows in List drill-downs.
 - **Failures**: ranked error/warning signatures, baseline status and retained coverage, and scoped examples.
-  **Explain a connection** queries retained metadata for a `namespace/pod` source via read-authenticated
+  Automatic failure-to-success comparison is available through the REST route and MCP. The dashboard compares
+  two manually pinned entries or two traffic windows.
+- **Explain a connection** in Failures queries retained metadata for a `namespace/pod` source via read-authenticated
   `GET /api/explain-connection?source=&destination=&since=&until=`. Both bounds are required, the end is
   exclusive, and the window is limited to one hour. Bounds accept RFC3339, Unix seconds or relative durations,
   with `until=now` supported. Destination forms are `ip:<address>[:port]` (bracket IPv6 with a port),
@@ -213,10 +221,12 @@ user-visible capability.
   establish continuous historical coverage.
 - Badges for unpaired entries and non-allow AppSec verdicts; DNS, Kafka (decode state, error partition, group)
   and AMQP (direction, channel, ack scope) details in entry detail.
+- **DNS troubleshooting**: scoped observations and reply states, with a source-pod selector and inferred
+  UDP-to-TCP fallback and search-suffix retries (anchored to an observed unsuffixed query).
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).
 - **Capture controls**: start/stop on-demand sessions with duration, "capture off" state, auto-off notice.
 - **Exports**: JSON (fetches full entries; unavailable details remain marked `compact` in a `-partial` file),
-  CSV (summary columns), pcap (hub-synthesized; only full entries in the local fallback).
+  CSV (summary columns), PCAP (synthetic packets reconstructed from entries, with only full entries in the local fallback).
 - Light/dark theme, keyboard sorting and row navigation, a focus-trapped comparison dialog with focus
   restoration, and a resizable detail panel.
 
@@ -230,7 +240,8 @@ user-visible capability.
   (mirror counters by action/error kind; `/api/appsec` gained additive `filter`/`mirrored`/`dropped`/`verdicts`/`errors`), `get_timeline`
   (auto-coarsened buckets), `get_workers`, `get_capture_status` (continuous vs on-demand session state + worker
   capturing/paused rollup, so "no traffic" is distinguishable from "capture off"), `list_filter_fields` (`prefix`, `include_values`), `list_namespaces`,
-  `list_workloads`, gated `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).
+  `list_workloads`, gated `start_pcap` (callable via the `export_pcap` alias, `--allow-capture`, single rolling
+  `latest.pcap`). This tool exports synthetic PCAP from retained entries.
 - Prompt `investigate_incident(service, since?, symptom?)` (cheap-first triage order, validated args); resources
   `k8shark://ifl/quick-reference` (generated from `/api/fields`) and template `k8shark://entry/{id}` (compact
   record, explicit `expired`). `initialize` advertises tools, prompts and resources.
@@ -244,7 +255,7 @@ user-visible capability.
 
 ### Deployment & operations
 - **Helm chart** (`helm/k8shark`, embedded in the binary): distinct read, worker and admin tokens for authenticated installs,
-  scoped dashboard capture credential, TLS, default-on ingress NetworkPolicies, PDB, ServiceMonitor,
+  scoped dashboard capture credential, TLS, default-on ingress NetworkPolicies and PDB, opt-in ServiceMonitor,
   priority classes, worker grace period, GOMEMLIMIT derived from limits, on-demand capture
   (`capture.onDemand.*` incl. `idleTimeout`), Hubble (`cilium.hubble.*` incl. `alwaysOn`), CrowdSec AppSec
   (`crowdsec.appsec.*`), namespace isolation + alerts (`isolation.*`), change timeline (`changes.*`, grants
@@ -316,8 +327,8 @@ MySQL, MongoDB, Kafka, AMQP 0-9-1, generic L4 (tcp/udp flows + icmp)** — see "
 sniff / HTTP); UDP → DNS handler or generic UDP flow; ICMP →
 per-packet entry. Any TCP conn that produced an L7 entry is flagged (`markL7`) so it isn't also emitted as a
 generic L4 flow. Redis/Valkey groups subscription confirmations and applies `SELECT` in reply order.
-eBPF-decrypted TLS streams dispatch by content-sniff instead of port (see
-`internal/worker/tls_pipeline.go`), since there's no port to key on once the traffic is already decrypted.
+The TLS path in `internal/worker/tls_pipeline.go` sniffs content for PostgreSQL, RESP (labeled Redis) and
+AMQP 0-9-1, with HTTP/1.x as the fallback (including its WebSocket upgrade handling).
 
 Adding a protocol: write `internal/worker/dissect_<proto>.go` with a `consume<Proto>` that calls
 `enqueueRequest`/`completeResponse` (or emits standalone for async protocols); wire it in `consumeStream`; add

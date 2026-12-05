@@ -24,12 +24,15 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pablocolson/k8shark/internal/capturescope"
 	"github.com/pablocolson/k8shark/internal/config"
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
 // Options configures a hub. The zero value is a working local-dev hub.
 type Options struct {
+	CaptureNamespaces []string
+	CapturePod        string
 	// UIDir, when non-empty, is a directory whose static files are served at
 	// "/" (used for local runs; in-cluster the front is a separate nginx pod).
 	UIDir string
@@ -96,6 +99,8 @@ type Options struct {
 
 // Server is the hub. Construct with New and start with Run.
 type Server struct {
+	scope         *captureScope
+	scopeErr      error
 	aggMu         sync.Mutex
 	aggCache      map[string]aggCacheEntry
 	aggCacheBytes int
@@ -340,6 +345,7 @@ func New(log *slog.Logger, opts Options) *Server {
 	// are unaffected; in-cluster the nginx front and the vite dev proxy both
 	// preserve a matching Host, so same-origin holds there too.
 	s.upgrader.CheckOrigin = s.originAllowed
+	s.initCaptureScope(opts)
 	return s
 }
 
@@ -353,10 +359,12 @@ func (s *Server) handler() http.Handler {
 func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws/worker", s.handleWorker)
+	mux.HandleFunc("GET "+capturescope.Path, s.handleCaptureScope)
 	mux.HandleFunc("/ws", s.handleFront)
 	mux.HandleFunc("/api/entries", s.handleEntries)
 	mux.HandleFunc("/api/entry/", s.handleEntry)
 	mux.HandleFunc("GET /api/entry/{id}/comparison", s.handleEntryComparison)
+	mux.HandleFunc("GET /api/entry/{id}/explanation", s.handleEntryExplanation)
 	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/api/stats/history", s.handleStatsHistory)
 	mux.HandleFunc("/api/summary", s.handleSummary)
@@ -419,6 +427,15 @@ func (s *Server) trackViewers(h http.Handler) http.Handler {
 // Run serves until ctx is cancelled (e.g. SIGINT/SIGTERM), then drains
 // in-flight requests via a bounded graceful shutdown.
 func (s *Server) Run(ctx context.Context, addr string) error {
+	if s.scopeErr != nil {
+		return s.scopeErr
+	}
+	if s.scope != nil {
+		if !s.resolver.enabled() {
+			return fmt.Errorf("targeted capture requires in-cluster Kubernetes pod inventory")
+		}
+		go s.refreshCaptureScope(ctx)
+	}
 	if s.appSecErr != nil {
 		return s.appSecErr
 	}
@@ -664,6 +681,10 @@ func recordWorkerEntries(row *workerEntry, n int) {
 }
 
 func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
+	if s.scope != nil && r.Header.Get(capturescope.WorkerHeader) != "true" {
+		http.Error(w, "targeted worker required", http.StatusForbidden)
+		return
+	}
 	conn, err := s.upgrader.Upgrade(w, r, wsUpgradeHeader(r))
 	if err != nil {
 		s.log.Warn("worker upgrade failed", "err", err)
@@ -733,11 +754,14 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			s.coverage.workerConnection(node, now, coverageNoTelemetry)
 			s.wmu.Unlock()
 		case api.MsgEntry:
-			if env.Entry != nil {
+			if env.Entry != nil && s.scope.accepts(env.CaptureGeneration) {
 				s.ingest(env.Entry)
 				recordWorkerEntries(row, 1)
 			}
 		case api.MsgEntryBatch:
+			if !s.scope.accepts(env.CaptureGeneration) {
+				continue
+			}
 			// A batch is semantically identical to its entries arriving as
 			// individual MsgEntry frames, oldest first — the worker only
 			// coalesces what was already queued (see sink.assembleBatch). The

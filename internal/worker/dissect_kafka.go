@@ -184,7 +184,7 @@ func (p *pipeline) kafkaStore(key connTuple, corrID int32, pend *kafkaPending) {
 	}
 	if !p.reservePendingLocked(charge) {
 		p.mu.Unlock()
-		p.sink.emit(p.kafkaEntry(pend, api.PairingUnpairedRequest, pairingBudget))
+		p.emit(p.kafkaEntry(pend, api.PairingUnpairedRequest, pairingBudget))
 		return
 	}
 	pend.charge = charge
@@ -258,7 +258,7 @@ func (p *pipeline) kafkaComplete(key connTuple, corrID int32, body []byte, raw *
 		Kafka:   &respDetail,
 	}
 	e.Status = status
-	p.sink.emit(e)
+	p.emit(e)
 }
 
 // kafkaSummary renders the human one-line description, e.g.
