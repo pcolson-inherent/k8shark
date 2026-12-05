@@ -4,9 +4,36 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestDefaultHTTPGetClosesBodylessConnection(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	closed := make(chan struct{})
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			close(closed)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	status, err := defaultHTTPGet(t.Context(), server.Listener.Addr().String(), "")
+	if err != nil || status != http.StatusNoContent {
+		t.Fatalf("HTTP probe = %d, %v; want 204, nil", status, err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("bodyless probe left the connection open")
+	}
+}
 
 func TestRunDNSUsesAbsoluteServiceName(t *testing.T) {
 	target := Target{Namespace: "default", Service: "web", Port: 80}

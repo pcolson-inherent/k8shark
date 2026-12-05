@@ -401,12 +401,12 @@ func serviceAddress(rt ResolvedTarget) string {
 }
 
 // defaultHTTPGet performs the fixed HTTP check: one GET httpPath, no
-// redirects (the first response is returned as-is), no proxy (zero-value
-// Transport), no request body, and the response body is closed unread — no
+// redirects (the first response is returned as-is), no proxy, no retained
+// connections, no request body, and the response body is closed unread — no
 // payload, body or header is ever retained.
 func defaultHTTPGet(ctx context.Context, address, host string) (int, error) {
 	client := &http.Client{
-		Transport: &http.Transport{},
+		Transport: &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
