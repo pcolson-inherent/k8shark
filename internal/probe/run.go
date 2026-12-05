@@ -70,7 +70,9 @@ type DNSLookupFunc func(ctx context.Context, name string) ([]string, error)
 
 // HTTPGetFunc performs the fixed HTTP check against "http://<address>" and
 // returns the response status. Injected for tests; the default sends one GET
-// httpPath with no redirects, no proxy and no body retention.
+// httpPath with no redirects, no proxy and no body retention. The http stage
+// is plaintext only: it never runs over the tls stage's connection, which is
+// why the two cannot be selected together (see normalizeStages).
 type HTTPGetFunc func(ctx context.Context, address, host string) (int, error)
 
 // Runner executes allowlisted connectivity checks. One Runner enforces one
@@ -420,7 +422,7 @@ func defaultHTTPGet(ctx context.Context, address, host string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close() // unread: the status is the whole observation
+	defer func() { _ = resp.Body.Close() }() // unread: the status is the whole observation
 	return resp.StatusCode, nil
 }
 
@@ -500,10 +502,18 @@ func validateServicePort(t Target, info ServiceInfo) (int, string) {
 	}
 }
 
+// errTLSWithHTTP rejects a selection the ladder cannot honor: the http stage
+// sends plaintext HTTP, so on an HTTPS Service tls would be observed and http
+// fail, and on an HTTP Service tls would fail and http never run. Neither
+// outcome describes the path, so the combination is refused up front.
+var errTLSWithHTTP = errors.New("stages tls and http cannot be selected together: the http stage is plaintext only and does not run over the verified TLS connection; run them separately")
+
 // normalizeStages turns the requested stage names into the selection set.
 // An empty selection means TCP only — the minimal safe step; a stage can
 // never be inferred (a plain-TCP Service is never claimed to have failed
 // TLS). Duplicates collapse; order is canonicalized by the ladder itself.
+// tls together with http is rejected (errTLSWithHTTP) before any lookup or
+// dial.
 func normalizeStages(stages []Stage) (map[Stage]bool, error) {
 	if len(stages) == 0 {
 		return map[Stage]bool{StageTCP: true}, nil
@@ -516,6 +526,9 @@ func normalizeStages(stages []Stage) (map[Stage]bool, error) {
 			return nil, fmt.Errorf("unknown stage %q", string(s))
 		}
 		sel[s] = true
+	}
+	if sel[StageTLS] && sel[StageHTTP] {
+		return nil, errTLSWithHTTP
 	}
 	return sel, nil
 }

@@ -1,6 +1,8 @@
 // Package probe implements the runner for a manual connectivity check: a bounded,
 // operator-authorized ladder (DNS → TCP → TLS → HTTP) run against exactly one
 // allowlisted Kubernetes Service port, measured from the hub's own vantage.
+// The HTTP stage is plaintext only (it is not sent over the TLS stage's
+// connection), so a run may select tls or http but not both.
 // The hub does not expose the runner yet. Integration must enforce admin
 // authentication and audit every run.
 //

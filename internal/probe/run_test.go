@@ -3,6 +3,8 @@ package probe
 import (
 	"context"
 	"log/slog"
+	"net"
+	"strings"
 	"testing"
 )
 
@@ -52,5 +54,42 @@ func TestRunRejectsUnlistedPortBeforeLookup(t *testing.T) {
 	result := runner.Run(t.Context(), Target{Namespace: "default", Service: "web", Port: 90}, nil)
 	if result.State != StateDenied {
 		t.Fatalf("expected an unlisted-port denial, got %+v", result)
+	}
+}
+
+// The http stage is plaintext only, so selecting it with tls could never
+// describe the path; the run must refuse before any cooldown, lookup or dial.
+func TestRunRejectsTLSWithHTTPBeforeLookup(t *testing.T) {
+	target := Target{Namespace: "default", Service: "web", Port: 443}
+	runner, err := NewRunner(slog.Default(), Options{
+		Enabled:       true,
+		Allowlist:     []string{"default/web:443"},
+		ClusterDomain: "cluster.local",
+	}, func(context.Context, Target) (ServiceInfo, error) {
+		t.Fatal("looked up a Service for an unsupported tls+http selection")
+		return ServiceInfo{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.dial = func(context.Context, string, string) (net.Conn, error) {
+		t.Fatal("dialed for an unsupported tls+http selection")
+		return nil, nil
+	}
+	runner.httpGet = func(context.Context, string, string) (int, error) {
+		t.Fatal("sent HTTP for an unsupported tls+http selection")
+		return 0, nil
+	}
+	for _, stages := range [][]Stage{{StageTLS, StageHTTP}, {StageHTTP, StageDNS, StageTLS}} {
+		result := runner.Run(t.Context(), target, stages)
+		if result.State != StateInvalid || result.Complete || result.Resolved != nil ||
+			!strings.Contains(result.Error, "plaintext only") {
+			t.Fatalf("stages %v: expected an invalid tls+http rejection, got %+v", stages, result)
+		}
+	}
+	// The rejection must not consume the run slot or start the cooldown.
+	runner.lookup = func(context.Context, Target) (ServiceInfo, error) { return ServiceInfo{}, ErrServiceNotFound }
+	if got := runner.Run(t.Context(), target, []Stage{StageTCP}); got.State == StateBusy {
+		t.Fatalf("rejected selection consumed the cooldown: %+v", got)
 	}
 }
