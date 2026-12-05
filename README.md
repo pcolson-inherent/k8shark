@@ -11,7 +11,7 @@ decrypts OpenSSL/boringssl TLS traffic for clusters that are mostly HTTPS.
 ## Top features
 
 1. **Inspect live traffic across workloads.** Filter on Kubernetes endpoints, protocol fields and trace IDs. Open a row for headers, body previews, timing and pairing details.
-2. **Triage incidents from one scope.** Rank error signatures in **Failures**, inspect dependencies in **Map**, and compare volume, error rate and p95 across time windows. Pin two entries for a side-by-side diff. The API and MCP can also find the nearest retained successful HTTP call for a failed route.
+2. **Triage incidents from one scope.** Rank error signatures in **Failures**, inspect dependencies in **Map**, and compare volume, error rate and p95 across time windows. Use **Explain a connection** to compare retained network evidence with current Kubernetes backend readiness. Pin two entries for a side-by-side diff. The API and MCP can also find the nearest retained successful HTTP call for a failed route.
 3. **Collect policy evidence.** Opt in to Hubble for Cilium verdicts and drops, and to namespace isolation analysis for expected and unexpected crossings, including suspected ingress hairpins.
 4. **Capture when needed.** Helm defaults to expiring dashboard sessions. Choose full detail or a smaller metadata profile, and check worker and retention coverage before interpreting missing traffic.
 5. **Take findings out of the dashboard.** Share a scoped link, export JSON or CSV, or query the hub from an MCP client using the incident prompt and read tools.
@@ -199,6 +199,10 @@ with a maximum retention age is tracked in
 [#70](https://github.com/pcolson-inherent/k8shark/issues/70).
 
 See the [hub and worker inventory](AGENTS.md#features-inventory) for byte budgets, API routes and worker metrics.
+
+With an API token configured, [`GET /api/coverage`](docs/observation-coverage.md)
+shows recent worker and Hubble observation evidence, independently of captured
+entry retention.
 
 ## Configuration (Helm values)
 

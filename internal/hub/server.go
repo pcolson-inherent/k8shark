@@ -131,6 +131,8 @@ type Server struct {
 	workers     map[string]*workerEntry
 	workerConns map[string]chan []byte
 
+	coverage observationHistory
+
 	broadcastDropped int64 // entries dropped to slow front clients (atomic)
 
 	// bmu guards pending, the entries accumulated between fan-out flushes.
@@ -307,6 +309,7 @@ func New(log *slog.Logger, opts Options) *Server {
 	s.policies = newPolicyStats(s.resolver)
 	s.isolation = newIsolation(s.resolver, opts.Isolation)
 	if opts.Hubble.Relay != "" {
+		s.coverage.hubbleConfigured = true
 		h, err := newHubbleClient(log, opts.Hubble)
 		if err != nil {
 			log.Error("hubble integration disabled", "err", err)
@@ -321,6 +324,7 @@ func New(log *slog.Logger, opts Options) *Server {
 			s.hubble = h
 		}
 	}
+	s.coverage.sampleHubble(time.Now(), s.hubble.status())
 	// Same-origin by default (plus the --allow-origin list): during a
 	// port-forward without a token — the default — an allow-any policy would
 	// let any web page open in the operator's browser open the WS and exfiltrate
@@ -354,6 +358,7 @@ func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 	mux.HandleFunc("/api/graph", s.handleGraph)
 	mux.HandleFunc("/api/pcap", s.handlePcap)
 	mux.HandleFunc("/api/workers", s.handleWorkers)
+	mux.HandleFunc("GET "+coveragePath, s.handleCoverage)
 	mux.HandleFunc("/api/workers/capture", s.handleWorkerCapture)
 	mux.HandleFunc("/api/capture/session", s.handleCaptureSession)
 	mux.HandleFunc("/api/capture/session/start", s.handleCaptureStart)
@@ -362,6 +367,7 @@ func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 		s.handlePolicies(ctx, w, r)
 	})
 	mux.HandleFunc("GET /api/policy-verdicts", s.handlePolicyVerdicts)
+	mux.HandleFunc("GET /api/explain-connection", s.handleExplainConnection)
 	mux.HandleFunc("/api/appsec", s.handleAppSec)
 	mux.HandleFunc("GET /api/namespaces/flows", s.handleNamespaceFlows)
 	mux.HandleFunc("/api/fields", s.handleFields)
@@ -391,10 +397,10 @@ func (s *Server) viewerActive() bool {
 // trackViewers records viewer activity for the idle auto-stop: the dashboard
 // (which polls /api/capture/session every few seconds while open), REST and MCP
 // clients all go through /api or the front /ws. Workers (/ws/worker),
-// probes and metrics scrapes don't count as someone watching.
+// probes, metrics scrapes and coverage reads don't count as someone watching.
 func (s *Server) trackViewers(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if p := r.URL.Path; strings.HasPrefix(p, "/api/") || p == "/ws" {
+		if p := r.URL.Path; p != coveragePath && (strings.HasPrefix(p, "/api/") || p == "/ws") {
 			s.lastViewer.Store(time.Now().UnixNano())
 		}
 		h.ServeHTTP(w, r)
@@ -416,6 +422,7 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 		return fmt.Errorf("--isolation-demo is only supported outside Kubernetes")
 	}
 	go s.statsLoop(ctx)
+	go s.coverageLoop(ctx)
 	go s.resolver.run(ctx)
 	if s.isolation != nil {
 		go s.isolation.run(ctx)
@@ -678,6 +685,7 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 		if row != nil && s.workerConns[node] == send {
 			delete(s.workerConns, node)
 			row.info.Connected = false
+			s.coverage.workerConnection(node, time.Now(), coverageDisconnected)
 		}
 		s.wmu.Unlock()
 		close(done)
@@ -704,8 +712,8 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			node = env.Hello.Node
 			version := env.Hello.Version
 			s.log.Info("worker connected", "node", node, "version", version)
-			now := time.Now()
 			s.wmu.Lock()
+			now := time.Now()
 			row = s.workerRowLocked(node)
 			row.info.Version = version
 			row.info.Connected = true
@@ -713,6 +721,7 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			row.info.ConnectedAt = now
 			row.info.LastSeen = now
 			s.workerConns[node] = send
+			s.coverage.workerConnection(node, now, coverageNoTelemetry)
 			s.wmu.Unlock()
 		case api.MsgEntry:
 			if env.Entry != nil {
@@ -757,6 +766,7 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 					wi.QueueBytesHighWater = ws.QueueBytesHighWater
 					wi.QueueBudgetDrops = ws.QueueBudgetDrops
 					wi.LastSeen = time.Now()
+					s.coverage.workerHeartbeat(node, wi.LastSeen, ws)
 				}
 				s.wmu.Unlock()
 			}
