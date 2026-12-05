@@ -36,6 +36,7 @@ func compactEntry(e *api.Entry) *api.Entry {
 		Protocol:           e.Protocol,
 		Timestamp:          e.Timestamp,
 		ElapsedMs:          e.ElapsedMs,
+		LatencyUnknown:     e.LatencyUnknown,
 		Node:               e.Node,
 		Source:             e.Source,
 		Destination:        e.Destination,

@@ -244,6 +244,9 @@ func (p *pipeline) consumeSniffed(c connID, r io.Reader, isRequest, incomingTLS 
 		r = wire
 	}
 	br := bufio.NewReaderSize(r, httpReadBuffer)
+	if wire != nil && p.sniffH2C(br, wire) {
+		return
+	}
 	proto, req := sniffTLS(br, isRequest)
 	switch proto {
 	case api.ProtocolPostgres:

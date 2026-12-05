@@ -9,19 +9,29 @@ package hub
 // components. This locks that contract before Phase 3 refactors it.
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+	"github.com/google/gopacket/pcapgo"
 	"github.com/gorilla/websocket"
+	"github.com/pablocolson/k8shark/internal/worker"
 	"github.com/pablocolson/k8shark/pkg/api"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 // wsURL rewrites an httptest http:// base into a ws:// URL for a given path.
@@ -75,6 +85,145 @@ func httpEntry(id string) *api.Entry {
 		Request:   api.Payload{Method: "GET", Path: "/" + id, Summary: "GET /" + id},
 		Response:  api.Payload{StatusCode: 200, Summary: "200 OK"},
 	}
+}
+
+func TestE2EH2CReplayToHub(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "h2c.pcap")
+	writeH2CTestPCAP(t, path)
+	log := discardLogger()
+	s := New(log, Options{})
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	compact := dialWS(t, wsURL(ts.URL, "/ws?view=compact"), nil)
+	defer compact.Close()
+	waitFronts(t, s, 1)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- worker.Run(ctx, log, worker.Options{
+			HubURL: wsURL(ts.URL, "/ws/worker"), PcapFile: path, Node: "pcap-test",
+		})
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("replay worker: %v", err)
+		}
+	}()
+
+	read := func(filter string) []api.Entry {
+		t.Helper()
+		u := ts.URL + "/api/entries?filter=" + url.QueryEscape(filter)
+		res, err := ts.Client().Get(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var entries []api.Entry
+		if err := json.NewDecoder(res.Body).Decode(&entries); err != nil {
+			t.Fatalf("read %s: %v", u, err)
+		}
+		return entries
+	}
+	waitFor(t, func() bool {
+		return len(read(`http.version == "HTTP/2.0"`)) == 2
+	}, "the completed stream and the pcap-EOF stream from the replay worker")
+	ok := read(`grpc.service == "test.Store" and grpc.status == 0`)
+	missing := read(`http2.outcome == incomplete`)
+	if len(ok) != 1 || ok[0].Request.Path != "/test.Store/Get" || ok[0].Status != "success" ||
+		ok[0].ElapsedMs != 15 || ok[0].HTTP2.StreamID != 1 {
+		t.Fatalf("gRPC success not preserved by ingest and IFL: %+v", ok)
+	}
+	if len(missing) != 1 || missing[0].Request.Path != "/test.Store/Next" || missing[0].Status != "" ||
+		missing[0].HTTP2.GRPC.Status != nil || missing[0].HTTP2.StreamID != 3 {
+		t.Fatalf("pcap EOF must not invent a response or status: %+v", missing)
+	}
+	rows := make(map[string]*api.Entry)
+	for len(rows) < 2 {
+		batch, _ := readBatch(t, compact)
+		for _, row := range batch.Entries {
+			rows[row.ID] = row
+		}
+	}
+	if row := rows[missing[0].ID]; row == nil || !row.Compact || !row.LatencyUnknown || row.HTTP2 != nil {
+		t.Fatalf("compact cursor lost unknown latency or kept full HTTP/2 detail: %+v", row)
+	}
+	if row := rows[ok[0].ID]; row == nil || row.LatencyUnknown || row.ElapsedMs != 15 {
+		t.Fatalf("compact cursor lost measured latency: %+v", row)
+	}
+}
+
+func writeH2CTestPCAP(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	pcap := pcapgo.NewWriter(f)
+	if err := pcap.WriteFileHeader(65536, layers.LinkTypeEthernet); err != nil {
+		t.Fatal(err)
+	}
+	var seq = [2]uint32{100, 200}
+	start := time.Now().Truncate(time.Millisecond)
+	send := func(side, ms int, syn bool, payload []byte) {
+		t.Helper()
+		var macs = [2][]byte{{2, 0, 0, 0, 0, 1}, {2, 0, 0, 0, 0, 2}}
+		var ips = [2][]byte{{192, 0, 2, 1}, {192, 0, 2, 2}}
+		var ports = [2]layers.TCPPort{41000, 8080}
+		eth := &layers.Ethernet{SrcMAC: macs[side], DstMAC: macs[1-side], EthernetType: layers.EthernetTypeIPv4}
+		ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: ips[side], DstIP: ips[1-side]}
+		tcp := &layers.TCP{SrcPort: ports[side], DstPort: ports[1-side], Seq: seq[side], SYN: syn, ACK: !syn || side == 1}
+		seq[side] += uint32(len(payload))
+		if syn {
+			seq[side]++
+		}
+		if err := tcp.SetNetworkLayerForChecksum(ip); err != nil {
+			t.Fatal(err)
+		}
+		buf := gopacket.NewSerializeBuffer()
+		opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
+		if err := gopacket.SerializeLayers(buf, opts, eth, ip, tcp, gopacket.Payload(payload)); err != nil {
+			t.Fatal(err)
+		}
+		data := buf.Bytes()
+		if err := pcap.WritePacket(gopacket.CaptureInfo{
+			Timestamp: start.Add(time.Duration(ms) * time.Millisecond), CaptureLength: len(data), Length: len(data),
+		}, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wire, block bytes.Buffer
+	fr := http2.NewFramer(&wire, nil)
+	write := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	head := func(id uint32, pairs ...string) {
+		t.Helper()
+		block.Reset()
+		enc := hpack.NewEncoder(&block)
+		for i := 0; i < len(pairs); i += 2 {
+			write(enc.WriteField(hpack.HeaderField{Name: pairs[i], Value: pairs[i+1]}))
+		}
+		write(fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, EndHeaders: true, EndStream: true, BlockFragment: block.Bytes()}))
+	}
+	send(0, 0, true, nil)
+	send(1, 1, true, nil)
+	wire.WriteString(http2.ClientPreface)
+	write(fr.WriteSettings())
+	head(1, ":method", "POST", ":scheme", "http", ":path", "/test.Store/Get?ignored=private", "content-type", "application/grpc")
+	send(0, 5, false, wire.Bytes())
+	wire.Reset()
+	head(3, ":method", "POST", ":scheme", "http", ":path", "/test.Store/Next", "content-type", "application/grpc")
+	send(0, 6, false, wire.Bytes())
+	wire.Reset()
+	write(fr.WriteSettings())
+	head(1, ":status", "200", "content-type", "application/grpc", "grpc-status", "0")
+	send(1, 20, false, wire.Bytes())
 }
 
 func TestE2EHTTPStreamCompletionReplacesRowAndUpdatesLiveFilters(t *testing.T) {

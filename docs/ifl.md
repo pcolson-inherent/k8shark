@@ -120,6 +120,27 @@ an evicted or missing row is ignored; export and AppSec process only the final
 snapshot. A best-effort capture or transport loss may leave only the open
 snapshot available.
 
+#### HTTP/2 and gRPC
+
+| Field | Type |
+|-------|------|
+| `http2.outcome` | enum (`complete`, `incomplete`, `reset`, `unknown`) |
+| `grpc.service` | string (fully qualified service) |
+| `grpc.method` | string |
+| `grpc.status` | number (observed terminal status; `0` is OK, missing does not equal `0`) |
+
+Plaintext HTTP/2 uses `protocol == http` and `http.version == "HTTP/2.0"`. HTTP status is still
+`response.status`: a gRPC call can fail with HTTP 200. Try `grpc.status > 0` for observed gRPC failures
+or `http2.outcome == unknown` for a completed exchange with missing or invalid gRPC status.
+`complete` means the response's `END_STREAM` was observed and, for gRPC, a terminal status was decoded;
+`incomplete` means the capture ended, lost framing, hit a limit, or the server excluded the stream in
+GOAWAY. `reset` means a stream reset was observed before response completion. Only streams with an
+observed request are emitted. Packet phases use the stream's initial HEADERS and END_STREAM boundaries
+(including CONTINUATION if present); an upload that hasn't finished when the row is emitted has no
+upload duration. `elapsedMs` matches only when both the request start and response end were timed;
+an entry with `latencyUnknown: true` does not match zero. No query strings, ordinary headers, message
+bodies, or raw HTTP/2 bytes are retained in entries.
+
 ### DNS
 
 | Field | Type |

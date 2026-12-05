@@ -86,6 +86,8 @@ user-visible capability.
   capture-time upload/final response wait/download and overlap (parser-time estimate for decrypted TLS),
   body framing state and observed bytes, open SSE/slow chunked response snapshots completed on the same row,
   W3C `traceparent` / `x-request-id` correlation → `trace.id`, WebSocket upgrade → `ws` frames).
+- **HTTP/2 + gRPC** (plaintext h2c prior knowledge, metadata only, directional bounded HPACK, stream ID
+  correlation, packet timing, terminal `grpc-status`, explicit incomplete/reset/unknown outcomes).
 - **DNS** over UDP and TCP (question/answers, rcode, flags), keyed by both endpoints + transport + ID with the
   echoed question checked; `dns.outcome` (answer/nxdomain/servfail/refused/nodata/no-reply/other),
   `dns.transport`, `dns.truncated`; unanswered queries reported as "no reply observed" (not "timeout").
@@ -312,7 +314,7 @@ make ui         # React build → ui/dist
 
 ## Protocols & dispatch
 
-Dissected today: **HTTP/1.x (+ WebSocket), DNS (UDP/TCP), Redis/Valkey (RESP2/RESP3, incl. pub/sub), Memcached (text), Postgres,
+Dissected today: **HTTP/1.x (+ WebSocket), HTTP/2 + gRPC (h2c), DNS (UDP/TCP), Redis/Valkey (RESP2/RESP3, incl. pub/sub), Memcached (text), Postgres,
 MySQL, MongoDB, Kafka, AMQP 0-9-1, generic L4 (tcp/udp flows + icmp)** — see "Features" above. `route()` in
 `worker.go`: TCP → `tcpassembly` → `consumeStream()` dispatches by **server port** (6379 Redis, 5432 Postgres,
 3306 MySQL, 27017 MongoDB, 9092 Kafka, 5672 AMQP, 53 DNS-over-TCP, 11211 Memcached, configurable extra ports, else content

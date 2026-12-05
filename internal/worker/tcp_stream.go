@@ -16,6 +16,7 @@ type trackedTCPStream struct {
 	batches     chan []tcpassembly.Reassembly
 	done        chan struct{}
 	liveStreams *atomic.Int64
+	h2          *h2Direction
 
 	current  []tcpassembly.Reassembly // reader goroutine only
 	received bool
@@ -29,6 +30,7 @@ func (s *trackedTCPStream) Reassembled(batch []tcpassembly.Reassembly) {
 }
 
 func (s *trackedTCPStream) ReassemblyComplete() {
+	s.h2.detach()
 	close(s.batches)
 	if s.liveStreams != nil {
 		s.liveStreams.Add(-1)

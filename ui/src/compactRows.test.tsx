@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -85,6 +85,23 @@ describe("compact rows in the table", () => {
     expect(screen.getByText("GET /a")).toBeInTheDocument();
     expect(screen.getByText("42ms")).toBeInTheDocument();
     expect(screen.getByText("web")).toBeInTheDocument();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes an unknown HTTP/2 latency from measured zero without hydration", () => {
+    const request = stubDetails({});
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(500);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(500);
+    const entries = [{ ...row("unknown"), elapsedMs: 0, latencyUnknown: true }, { ...row("measured", 2), elapsedMs: 0 }];
+    render(
+      <TrafficTable entries={entries} selectedId={null} onSelect={() => {}} onLoadOlder={() => {}}
+        loadingOlder={false} noMoreHistory={false} pinnedIds={new Set()} onTogglePin={() => {}} onCompare={() => {}} />
+    );
+    const unknown = screen.getByRole("button", { name: /GET \/unknown/ });
+    const measured = screen.getByRole("button", { name: /GET \/measured/ });
+    expect(within(unknown).getByRole("cell", { name: "—" })).toBeInTheDocument();
+    expect(within(unknown).queryByRole("cell", { name: "0ms" })).not.toBeInTheDocument();
+    expect(within(measured).getByRole("cell", { name: "0ms" })).toBeInTheDocument();
     expect(request).not.toHaveBeenCalled();
   });
 });

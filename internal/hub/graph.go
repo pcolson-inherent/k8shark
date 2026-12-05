@@ -179,7 +179,7 @@ func buildGraph(entries []*api.Entry, o graphOptions) ([]GraphEdge, []FocusCandi
 			isErr == a.exampleErr && (e.Seq > a.exampleSeq || e.Seq == a.exampleSeq && e.Timestamp.UnixNano() > a.exampleTime)) {
 			a.ExampleID, a.exampleErr, a.exampleSeq, a.exampleTime = e.ID, isErr, e.Seq, e.Timestamp.UnixNano()
 		}
-		if e.Pairing == "" && !e.HTTPResponseOpen() {
+		if e.HasLatency() {
 			a.elapsed = append(a.elapsed, e.ElapsedMs)
 		}
 	}
