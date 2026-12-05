@@ -258,16 +258,79 @@ describe("groupDns: search-suffix retry chains", () => {
     const base = 2_000_000;
     const entries: Entry[] = [];
     for (let i = 0; i < 10; i++) {
-      entries.push(paired({ pod: POD_A, qname: `n${i}.local`, qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: base + i * 200 }));
+      entries.push(paired({ pod: POD_A, qname: `svc.s${i}.local`, qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: base + i * 200 }));
     }
-    entries.push(paired({ pod: POD_A, qname: "nfinal", qtype: "A", transport: "udp", outcome: "answer", rcode: "0", at: base + 11 * 200 }));
+    entries.push(paired({ pod: POD_A, qname: "svc", qtype: "A", transport: "udp", outcome: "answer", rcode: "0", at: base + 11 * 200 }));
     const g = groupDns(entries);
+    expect(g.sequences).toHaveLength(1);
     const s = g.sequences[0];
-    expect(s).toBeDefined();
     expect(s.observations.length).toBeLessThanOrEqual(DNS_SEQ_MAX);
-    expect(s.observations[s.observations.length - 1].qname).toBe("nfinal");
+    expect(s.observations[s.observations.length - 1].qname).toBe("svc");
     // The oldest names drop off the front; the chain stays contiguous to the answer.
-    expect(s.observations[0].qname).toBe("n3.local");
+    expect(s.observations[0].qname).toBe("svc.s3.local");
+  });
+});
+
+describe("groupDns: search-suffix name relationship", () => {
+  it("does not label unrelated NXDOMAIN lookups inside the retry window as a walk", () => {
+    const entries: Entry[] = [
+      paired({ pod: POD_A, qname: "cache.shop.svc.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000 }),
+      paired({ pod: POD_A, qname: "queue.shop.svc.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_300 }),
+      paired({ pod: POD_A, qname: "metrics.example.com", qtype: "A", transport: "udp", outcome: "answer", rcode: "0", at: 1_600 }),
+    ];
+    expect(groupDns(entries).sequences).toHaveLength(0);
+  });
+
+  it("keeps a walk when unrelated queries of the same pod and qtype interleave with it", () => {
+    const entries: Entry[] = [
+      paired({ pod: POD_A, qname: "google.com.shop.svc.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000 }),
+      paired({ pod: POD_A, qname: "db.shop.svc.cluster.local", qtype: "A", transport: "udp", outcome: "answer", rcode: "0", at: 1_100 }),
+      paired({ pod: POD_A, qname: "google.com.svc.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_200 }),
+      paired({ pod: POD_A, qname: "unrelated.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_250 }),
+      paired({ pod: POD_A, qname: "google.com.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_400 }),
+      paired({ pod: POD_A, qname: "google.com", qtype: "A", transport: "udp", outcome: "answer", rcode: "0", at: 1_600 }),
+    ];
+    const g = groupDns(entries);
+    expect(g.sequences).toHaveLength(1);
+    const s = g.sequences[0];
+    expect(s.observations.map((o) => o.qname)).toEqual([
+      "google.com.shop.svc.cluster.local",
+      "google.com.svc.cluster.local",
+      "google.com.cluster.local",
+      "google.com",
+    ]);
+    expect(s.answerObserved).toBe(true);
+    expect(s.summary).toContain('answer observed for "google.com"');
+  });
+
+  it("never merges walks for the same name from different pods, even interleaved", () => {
+    const entries: Entry[] = [
+      paired({ pod: POD_A, qname: "svc.shop.svc.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000 }),
+      paired({ pod: POD_B, qname: "svc.web.svc.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_050 }),
+      paired({ pod: POD_A, qname: "svc.svc.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_100 }),
+      paired({ pod: POD_B, qname: "svc", qtype: "A", transport: "udp", outcome: "answer", rcode: "0", at: 1_150 }),
+      queryOnly({ pod: POD_A, qname: "svc", qtype: "A", transport: "udp", outcome: "no-reply", pairingReason: "no reply observed", at: 1_200 }),
+    ];
+    const g = groupDns(entries);
+    expect(g.sequences).toHaveLength(2);
+    for (const s of g.sequences) {
+      expect(new Set(s.observations.map((o) => o.pod)).size).toBe(1);
+    }
+    const a = g.sequences.find((s) => s.observations[0].pod === POD_A)!;
+    expect(a.observations).toHaveLength(3);
+    expect(a.answerObserved).toBe(false);
+    expect(a.summary).toContain('no reply observed for "svc"');
+    const b = g.sequences.find((s) => s.observations[0].pod === POD_B)!;
+    expect(b.observations.map((o) => o.qname)).toEqual(["svc.web.svc.cluster.local", "svc"]);
+    expect(b.answerObserved).toBe(true);
+  });
+
+  it("does not treat a repeat of the same candidate as a walk step", () => {
+    const entries: Entry[] = [
+      paired({ pod: POD_A, qname: "svc.shop.svc.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000 }),
+      paired({ pod: POD_A, qname: "svc.shop.svc.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_300 }),
+    ];
+    expect(groupDns(entries).sequences).toHaveLength(0);
   });
 });
 
@@ -302,11 +365,13 @@ describe("groupDns: conservative non-joining", () => {
     const all = groupDns(entries);
     expect(all.pods).toEqual([POD_A, POD_B]);
     expect(all.sequences).toHaveLength(1);
-    // Observations stay complete (the table shows every source); only
-    // correlation is scoped.
+    // Every observation stays available for the selector; the scoped set
+    // the view counts and tables holds only the selected pod.
     const scoped = groupDns(entries, POD_A);
     expect(scoped.pods).toEqual([POD_A, POD_B]);
     expect(scoped.observations).toHaveLength(3);
+    expect(scoped.scoped.map((o) => o.pod)).toEqual([POD_A, POD_A]);
+    expect(all.scoped).toHaveLength(3);
     expect(scoped.sequences).toHaveLength(1);
     expect(scoped.sequences[0].observations.every((o) => o.pod === POD_A)).toBe(true);
     expect(groupDns(entries, POD_B).sequences).toHaveLength(0);

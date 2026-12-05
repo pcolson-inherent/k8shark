@@ -204,7 +204,7 @@ it("keeps an untracked reply distinct from an observed no-reply outcome", async 
   expect(screen.getByRole("table").textContent?.toLowerCase()).not.toContain("timeout");
 });
 
-it("scopes the sequences to the selected pod while the table keeps every source", async () => {
+it("scopes the count, sequences and table to the selected pod", async () => {
   const entries: Entry[] = [
     paired({ pod: "api", qname: "svc.shop.svc.cluster.local", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000 }),
     paired({ pod: "api", qname: "svc", transport: "udp", outcome: "answer", rcode: "0", at: 1_400 }),
@@ -223,12 +223,15 @@ it("scopes the sequences to the selected pod while the table keeps every source"
   ]);
   fireEvent.change(selector, { target: { value: "shop/web" } });
 
-  expect(screen.getByText("4 DNS entries · 1 inferred sequence scoped to shop/web")).toBeVisible();
-  // Only the selected pod's chain stays; both pods remain in the table.
+  expect(screen.getByText("2 of 4 DNS entries from shop/web · 1 inferred sequence")).toBeVisible();
+  // Only the selected pod's chain and rows stay, so every Open targets it.
   const sequence = screen.getByText("Search-suffix retries (inferred)").closest(".dns-sequence")!;
   expect(sequence).toHaveTextContent('answer observed for "api"');
-  expect(screen.getByRole("table").textContent).not.toContain('answer observed for "svc"');
-  expect(screen.getAllByText("shop/api").length).toBeGreaterThanOrEqual(1);
+  const table = screen.getByRole("table");
+  expect(within(table).getAllByRole("row")).toHaveLength(3); // header + 2 web rows
+  expect(table.textContent).not.toContain("shop/api");
+  expect(table.textContent).not.toContain("svc.shop.svc.cluster.local");
+  expect(within(table).getAllByRole("button", { name: "Open" })).toHaveLength(2);
 });
 
 it("retries an initial failure and keeps results visible after a failed poll", async () => {

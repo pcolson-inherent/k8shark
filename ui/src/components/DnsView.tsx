@@ -49,13 +49,13 @@ export function DnsView({ filter, range, onOpenEntry }: {
   );
   const data = result?.data;
 
-  const grouping = useMemo(() => groupDns(data ?? []), [data]);
+  const all = useMemo(() => groupDns(data ?? []), [data]);
   // A pod that disappears from the fresh page falls back to "All pods".
-  const pod = grouping.pods.includes(selectedPod) ? selectedPod : "";
-  const sequences = useMemo(
-    () => (pod ? groupDns(data ?? [], pod).sequences : grouping.sequences),
-    [data, pod, grouping],
-  );
+  const pod = all.pods.includes(selectedPod) ? selectedPod : "";
+  // The selected pod scopes everything below the selector: the count, the
+  // inferred sequences and the table (and so its Open buttons).
+  const grouping = useMemo(() => (pod ? groupDns(data ?? [], pod) : all), [data, pod, all]);
+  const { sequences, scoped: rows } = grouping;
   const capped = (data?.length ?? 0) >= DNS_VIEW_LIMIT;
 
   return (
@@ -65,12 +65,12 @@ export function DnsView({ filter, range, onOpenEntry }: {
           Source pod{" "}
           <select value={pod} onChange={(event) => setSelectedPod(event.target.value)}>
             <option value="">All pods</option>
-            {grouping.pods.map((name) => <option key={name} value={name}>{name}</option>)}
+            {all.pods.map((name) => <option key={name} value={name}>{name}</option>)}
           </select>
         </label>
         <span className="top-total" role="status">
-          {grouping.observations.length} DNS entries · {sequences.length} inferred sequence{sequences.length === 1 ? "" : "s"}
-          {pod ? ` scoped to ${pod}` : ""}
+          {pod ? `${rows.length} of ${all.observations.length} DNS entries from ${pod}` : `${rows.length} DNS entries`}
+          {` · ${sequences.length} inferred sequence${sequences.length === 1 ? "" : "s"}`}
         </span>
         <InvestigationStatus error={result?.error} updatedAt={result?.updatedAt} retry={retry} />
       </div>
@@ -105,7 +105,7 @@ export function DnsView({ filter, range, onOpenEntry }: {
           ))}
         </div>
       )}
-      {!!grouping.observations.length && (
+      {!!rows.length && (
         <table className="top-table">
           <thead>
             <tr>
@@ -123,7 +123,7 @@ export function DnsView({ filter, range, onOpenEntry }: {
             </tr>
           </thead>
           <tbody>
-            {grouping.observations.map((o) => (
+            {rows.map((o) => (
               <tr key={o.id}>
                 <td>{timeCell(o.ts)}</td>
                 <td>{o.pod}</td>

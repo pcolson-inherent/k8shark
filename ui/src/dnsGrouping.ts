@@ -16,6 +16,7 @@ import type { Entry } from "./types";
 // Bounds: a sequence is a short run of queries, and the view stays bounded.
 export const DNS_SEQ_GAP_MS = 5_000; // max gap between consecutive queries in a sequence
 export const DNS_SEQ_MAX = 8;        // max queries kept per sequence
+export const DNS_SEQ_OPEN_MAX = 32;  // max candidate chains tracked at once per pod and qtype
 
 export type DnsReplyState =
   | "observed"       // paired entry: a reply with a known outcome was observed
@@ -48,9 +49,10 @@ export interface DnsSequence {
 }
 
 export interface DnsGrouping {
-  observations: DnsObservation[]; // ascending by time, then seq
+  observations: DnsObservation[]; // ascending by time, then seq; every source pod
   pods: string[];                 // distinct source identities, sorted (selector options)
-  sequences: DnsSequence[];       // inferred sequences, scoped to `pod` when given
+  scoped: DnsObservation[];       // observations of `pod` when given, else all of them
+  sequences: DnsSequence[];       // inferred sequences over `scoped`
 }
 
 function podLabel(e: Entry): string {
@@ -111,7 +113,7 @@ function plural(count: number, word: string): string {
 function emitSearchSuffixChain(run: DnsObservation[], sequences: DnsSequence[]): void {
   // A walk interpretation needs every candidate but the last to be NXDOMAIN.
   const head = run.slice(0, -1);
-  if (!head.every((o) => o.outcome === "nxdomain")) return;
+  if (!head.every((o) => o.replyState === "observed" && o.outcome === "nxdomain")) return;
   // Keep the most recent queries when a run is longer than the bound.
   const capped = run.length > DNS_SEQ_MAX ? run.slice(run.length - DNS_SEQ_MAX) : run;
   const last = capped[capped.length - 1];
@@ -132,6 +134,80 @@ function emitSearchSuffixChain(run: DnsObservation[], sequences: DnsSequence[]):
     summary = `Likely search-suffix retries (inferred): ${candidates}, then ${outcome} for "${last.qname}" — no successful answer observed.`;
   }
   sequences.push({ kind: "search-suffix", inferred: true, observations: capped, summary, answerObserved });
+}
+
+function labels(name: string): string[] {
+  return name.replace(/\.$/, "").toLowerCase().split(".").filter(Boolean);
+}
+
+// sharedBase is the longest run of leading labels a and b share, as long as it
+// leaves a suffix on a (a is "<base>.<suffix>") and a != b. "" when the names
+// share no leading label: they are not two candidates of one lookup.
+function sharedBase(a: string, b: string): string {
+  const la = labels(a);
+  const lb = labels(b);
+  let n = 0;
+  while (n < la.length && n < lb.length && la[n] === lb[n]) n++;
+  if (n === 0 || n === la.length || (n === lb.length && la.length === lb.length)) return "";
+  return la.slice(0, n).join(".");
+}
+
+function isCandidateOf(name: string, base: string): boolean {
+  return name.toLowerCase().replace(/\.$/, "").startsWith(base + ".");
+}
+
+function isBaseName(name: string, base: string): boolean {
+  return name.toLowerCase().replace(/\.$/, "") === base;
+}
+
+interface SuffixChain {
+  base: string; // "" until a second related query fixes it
+  members: DnsObservation[];
+}
+
+// findSearchSuffixChains walks one pod+qtype list in time order. Only an
+// observed NXDOMAIN opens or extends a chain; any other outcome on a related
+// name, or the bare base name itself, closes it as the final query. Chains
+// expire after DNS_SEQ_GAP_MS without a related query, and at most
+// DNS_SEQ_OPEN_MAX are tracked at once (the oldest is dropped).
+function findSearchSuffixChains(list: DnsObservation[], sequences: DnsSequence[]): void {
+  let open: SuffixChain[] = [];
+  const finish = (c: SuffixChain) => {
+    if (c.base && c.members.length >= 2) emitSearchSuffixChain(c.members, sequences);
+  };
+  for (const o of list) {
+    open = open.filter((c) => {
+      if (o.ts - c.members[c.members.length - 1].ts <= DNS_SEQ_GAP_MS) return true;
+      finish(c);
+      return false;
+    });
+    let joined: SuffixChain | undefined;
+    for (let i = open.length - 1; i >= 0 && !joined; i--) {
+      const c = open[i];
+      if (c.members.some((m) => m.qname.toLowerCase() === o.qname.toLowerCase())) continue;
+      if (c.base) {
+        if (isCandidateOf(o.qname, c.base) || isBaseName(o.qname, c.base)) joined = c;
+      } else {
+        const base = sharedBase(c.members[0].qname, o.qname);
+        if (base) {
+          c.base = base;
+          joined = c;
+        }
+      }
+    }
+    const nxdomain = o.replyState === "observed" && o.outcome === "nxdomain";
+    if (joined) {
+      joined.members.push(o);
+      if (!nxdomain || isBaseName(o.qname, joined.base)) {
+        finish(joined);
+        open = open.filter((c) => c !== joined);
+      }
+    } else if (nxdomain && labels(o.qname).length >= 2) {
+      open.push({ base: "", members: [o] });
+      if (open.length > DNS_SEQ_OPEN_MAX) open.shift();
+    }
+  }
+  open.forEach(finish);
 }
 
 function findSequences(observations: DnsObservation[]): DnsSequence[] {
@@ -167,31 +243,24 @@ function findSequences(observations: DnsObservation[]): DnsSequence[] {
     }
   }
 
-  // Likely search-suffix retries: within one pod and qtype, a short run of
-  // queries where every candidate but the last came back NXDOMAIN. The
-  // resolver's search domains are never reported, so this stays an inference;
-  // the final query decides the verdict and success is only claimed when an
-  // answer to it was observed.
+  // Likely search-suffix retries: within one pod and qtype, queries that
+  // share a base name — every NXDOMAIN candidate is "<base>.<suffix>" with a
+  // distinct suffix, and the final query is "<base>" itself or another such
+  // candidate. The base is the longest run of leading labels the first two
+  // candidates share, so unrelated names never join, and unrelated queries
+  // interleaved in the same pod are skipped instead of breaking the walk.
+  // The resolver's search domains are never reported, so this stays an
+  // inference; the final query decides the verdict and success is only
+  // claimed when an answer to it was observed.
   const byType = new Map<string, DnsObservation[]>();
   for (const o of queries) {
-    if (!o.qtype) continue; // an unknown qtype is never correlated
+    if (!o.qtype || !o.qname) continue; // never correlate without a full question
     const key = `${o.pod}\n${o.qtype}`;
     const list = byType.get(key);
     if (list) list.push(o);
     else byType.set(key, [o]);
   }
-  for (const list of byType.values()) {
-    let run: DnsObservation[] = [];
-    const flush = () => {
-      if (run.length >= 2) emitSearchSuffixChain(run, sequences);
-      run = [];
-    };
-    for (const o of list) {
-      if (run.length && o.ts - run[run.length - 1].ts > DNS_SEQ_GAP_MS) flush();
-      run.push(o);
-    }
-    flush();
-  }
+  for (const list of byType.values()) findSearchSuffixChains(list, sequences);
 
   return sequences.sort((a, b) =>
     a.observations[0].ts - b.observations[0].ts ||
@@ -205,7 +274,7 @@ export function groupDns(entries: Entry[], pod?: string): DnsGrouping {
     .sort(byTime);
   const pods = [...new Set(observations.map((o) => o.pod))].sort();
   const scoped = pod === undefined ? observations : observations.filter((o) => o.pod === pod);
-  return { observations, pods, sequences: findSequences(scoped) };
+  return { observations, pods, scoped, sequences: findSequences(scoped) };
 }
 
 // Outcome vocabulary mirrors EntryDetail: the worker's outcome values, with
