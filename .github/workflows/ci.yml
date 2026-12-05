@@ -18,6 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Test release planner with Git fixtures
+        run: python3 -m unittest discover -s .github/scripts
+
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}

@@ -9,10 +9,33 @@ STABLE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SUBJECT = re.compile(r"([a-z]+)(?:\([^)]+\))?(!)?: (.+)")
 BREAKING = re.compile(r"^BREAKING[ -]CHANGE: (.+)", re.MULTILINE)
 RESERVATION = "k8shark CI release reservation"
+RESERVATION_SCHEMA = 1
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def resume(tag, head, body):
+    try:
+        saved = json.loads(body)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{tag} reservation is missing a valid saved release plan") from error
+    if not (
+        isinstance(saved, dict)
+        and saved.get("schema") == RESERVATION_SCHEMA
+        and saved.get("tag") == tag
+        and saved.get("head") == head
+        and isinstance(saved.get("previous"), str)
+        and (not saved["previous"] or STABLE.fullmatch(saved["previous"]))
+        and isinstance(saved.get("baseline"), str)
+        and (COMMIT_SHA.fullmatch(saved["baseline"]) or not (saved["baseline"] or saved["previous"]))
+        and isinstance(saved.get("notes"), str)
+        and saved["notes"].strip()
+    ):
+        raise ValueError(f"{tag} reservation has an invalid or unsupported saved release plan")
+    return {"tag": tag, "notes": saved["notes"]}
 
 
 def plan(published, main):
@@ -28,40 +51,50 @@ def plan(published, main):
         if tag != base:
             aliases.add(base)
             continue
-        tags[tag] = git("rev-list", "-1", tag)
-        if git("for-each-ref", "--format=%(contents:subject)", f"refs/tags/{tag}") == RESERVATION:
-            reservations[tag] = tags[tag]
+        ref = f"refs/tags/{tag}"
+        tags[tag] = git("rev-parse", "--verify", f"{ref}^{{commit}}")
+        kind, _, message = git("for-each-ref", "--format=%(objecttype)%0a%(contents)", ref).partition("\n")
+        subject, _, body = message.partition("\n")
+        if kind == "tag" and subject == RESERVATION:
+            reservations[tag] = body.strip()
 
     if published - tags.keys():
         raise ValueError("A stable GitHub Release has no corresponding Git tag")
-    if any(sha == head and tag in published for tag, sha in reservations.items()):
+    if any(tags[tag] == head and tag in published for tag in reservations):
         return {"complete": True}
-    pending = {tag: sha for tag, sha in reservations.items() if tag not in published}
+    pending = reservations.keys() - published
     if len(pending) > 1:
         raise ValueError("Multiple unfinished release reservations")
-    reserved = next(iter(pending), "")
-    if reserved and pending[reserved] != head:
-        raise ValueError(f"Finish {reserved} by rerunning CI on {pending[reserved]}")
-    if not reserved and (main != head or head in tags.values()):
+    if pending:
+        reserved = next(iter(pending))
+        if tags[reserved] != head:
+            raise ValueError(f"Finish {reserved} by rerunning CI on {tags[reserved]}")
+        if reserved in aliases:
+            raise ValueError(f"Release version {reserved} conflicts with an existing tag")
+        return resume(reserved, head, reservations[reserved])
+    if main != head or head in tags.values():
         return None
 
     history = set(git("rev-list", "HEAD").splitlines())
     previous = max(
-        (tag for tag, sha in tags.items() if tag != reserved and sha in history),
+        (tag for tag, sha in tags.items() if sha in history),
         default="",
         key=lambda tag: tuple(map(int, tag[1:].split("."))),
     )
     if previous:
-        baseline = previous
+        baseline = tags[previous]
     else:
         # Without a tag, summarize only changes since the automation was installed.
-        baseline = git("log", "--first-parent", "--diff-filter=A", "--format=%P", "--",
-                       ".github/scripts/release.py").split()[0]
+        installation = git("log", "-1", "--first-parent", "--diff-filter=A",
+                           "--format=%H %P", "--", ".github/scripts/release.py")
+        if not installation:
+            raise ValueError("Cannot locate the installation commit for release bootstrap")
+        baseline = installation.partition(" ")[2].partition(" ")[0]
 
     groups = {"Breaking Changes": [], "Features": [], "Fixes": []}
     overrides = []
-    commits = git("log", "--topo-order", "--reverse", "-z", "--format=%s%x00%b",
-                  f"{baseline}..HEAD")
+    commit_range = f"{baseline}..{head}" if baseline else head
+    commits = git("log", "--topo-order", "--reverse", "-z", "--format=%s%x00%b", commit_range)
     if commits:
         fields = commits.rstrip("\0").split("\0")
         # A final commit without a body has an empty final field.
@@ -102,7 +135,7 @@ def plan(published, main):
     else:
         return None
 
-    if tag in aliases or (tag in tags and tag != reserved) or (reserved and tag != reserved):
+    if tag in aliases or tag in tags:
         raise ValueError(f"Release version {tag} conflicts with an existing tag")
 
     notes = []
@@ -111,7 +144,16 @@ def plan(published, main):
             notes.extend([f"## {heading}", "", *(f"- {item}" for item in dict.fromkeys(items)), ""])
     if not notes:
         notes.append(f"Release of commit `{head}`.")
-    return {"tag": tag, "reserve": not reserved, "notes": "\n".join(notes) + "\n"}
+    snapshot = {
+        "schema": RESERVATION_SCHEMA,
+        "tag": tag,
+        "head": head,
+        "baseline": baseline,
+        "previous": previous,
+        "notes": "\n".join(notes) + "\n",
+    }
+    return {"tag": tag, "notes": snapshot["notes"],
+            "reservation": f"{RESERVATION}\n\n{json.dumps(snapshot)}"}
 
 
 def git_trailers(message):

@@ -4,9 +4,10 @@ CI publishes stable GitHub Releases from `main` after the Go, UI, Helm and kind
 checks pass. The existing Trivy scan runs separately. The release tag is
 `vMAJOR.MINOR.PATCH`. Both GHCR images use the same version without the `v`,
 and `k8shark version` reports that version in the published binary image.
-Main continues to publish SHA and latest tags. An older queued run may publish
-its SHA tag but leaves latest to the current main run. The Helm chart version,
-appVersion and default image selection follow the chart's own lifecycle.
+Main continues to publish SHA and latest tags. Older queued runs may publish
+their SHA and any reserved version, but only a verified current main run
+updates latest. The Helm chart version, appVersion and default image selection
+follow the chart's own lifecycle.
 
 ## Commit conventions
 
@@ -38,15 +39,24 @@ classified changes and use a free stable version.
 ## Publishing and recovery
 
 The shared image workflow serializes publishers. A main run reserves the version
-with an annotated Git tag pointing to the tested commit, pushes both images
-with their versioned tags, then publishes the GitHub Release in the same run.
+with an annotated Git tag pointing to the tested commit. The annotation stores
+the release plan format version, baseline commit and version, and rendered
+notes. The run pushes both versioned images before publishing the GitHub Release.
 The GitHub token's tag push does not need to trigger another run.
 
 If a run fails after reserving a tag, rerun the failed jobs on that commit. The
-rerun reuses the reservation and may retry writing image tags for the same
-source commit. A completed release on a rerun skips both pushes. New main
-runs stop at publishing while a reservation on an earlier commit is unfinished.
-After recovery, rerun any blocked main jobs.
+rerun uses the original version and notes for that exact commit, even if a
+manual tag changes the baseline for new releases. A completed release on a
+rerun skips both pushes. New releases are blocked while a reservation on an
+earlier commit is unfinished; rerun that commit first, then retry the later run.
+
+A planning or reservation error is reported as a failed release job, but it
+does not block ordinary SHA/latest image publication. Check the `Plan and
+reserve release` step for the cause. Invalid or duplicate `Release-As`
+trailers remain in the release range on rerun; if there is no pending
+reservation, coordinate a manual stable release whose tag includes the
+offending commits to advance the baseline. A reservation with missing or
+unsupported plan data fails explicitly and requires maintainer intervention.
 
 Manual `v*` tag pushes still build and publish through CI. Coordinate manual
 tags with automatic publishing and avoid reusing released versions, including

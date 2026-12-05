@@ -27,17 +27,18 @@ jobs:
       - name: Plan and reserve release
         id: release
         if: inputs.release
+        continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [ "$main" = "$GITHUB_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
           python3 .github/scripts/release.py --releases "$RUNNER_TEMP/releases.json" --main "$main" > "$RUNNER_TEMP/plan.json"
 
-          if [ "$main" != "$GITHUB_SHA" ]; then
-            echo "stale=true" >> "$GITHUB_OUTPUT"
-          fi
           if [ "$(jq -r '.complete // false' "$RUNNER_TEMP/plan.json")" = true ]; then
             echo "complete=true" >> "$GITHUB_OUTPUT"
           fi
@@ -46,16 +47,16 @@ jobs:
             exit 0
           fi
 
-          if [ "$(jq -r .reserve "$RUNNER_TEMP/plan.json")" = true ]; then
+          jq -rj .notes "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/release-notes.md"
+          reservation=$(jq -r '.reservation // empty' "$RUNNER_TEMP/plan.json")
+          if [ -n "$reservation" ]; then
             object=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/tags" \
-              -f tag="$tag" -f message="k8shark CI release reservation" \
+              -f tag="$tag" -f message="$reservation" \
               -f object="$GITHUB_SHA" -f type=commit --jq .sha)
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
               -f ref="refs/tags/$tag" -f sha="$object" --silent
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
-          jq -r .notes "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/release-notes.md"
+          printf 'tag=%s\nversion=%s\n' "$tag" "${tag#v}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v4
         if: steps.release.outputs.complete != 'true'
@@ -74,8 +75,8 @@ jobs:
         with:
           images: ${{ env.IMAGE_BASE }}
           tags: |
-            type=raw,value=${{ steps.release.outputs.version }},enable=${{ steps.release.outputs.version != '' }},priority=1000
-            type=raw,value=latest,enable=${{ steps.release.outputs.stale != 'true' && '{{is_default_branch}}' || 'false' }}
+            type=raw,value=${{ steps.release.outputs.version }},enable=${{ steps.release.outcome == 'success' && steps.release.outputs.version != '' }},priority=1000
+            type=raw,value=latest,enable=${{ steps.release.outputs.current == 'true' }}
             type=sha,format=short
             type=semver,pattern={{version}}
 
@@ -106,8 +107,8 @@ jobs:
         with:
           images: ${{ env.IMAGE_BASE }}-front
           tags: |
-            type=raw,value=${{ steps.release.outputs.version }},enable=${{ steps.release.outputs.version != '' }},priority=1000
-            type=raw,value=latest,enable=${{ steps.release.outputs.stale != 'true' && '{{is_default_branch}}' || 'false' }}
+            type=raw,value=${{ steps.release.outputs.version }},enable=${{ steps.release.outcome == 'success' && steps.release.outputs.version != '' }},priority=1000
+            type=raw,value=latest,enable=${{ steps.release.outputs.current == 'true' }}
             type=sha,format=short
             type=semver,pattern={{version}}
 
@@ -127,10 +128,16 @@ jobs:
           sbom: true
 
       - name: Publish GitHub Release
-        if: steps.release.outputs.tag != ''
+        if: steps.release.outcome == 'success' && steps.release.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
+
+      - name: Report release planning or reservation failure
+        if: ${{ !cancelled() && steps.release.outcome == 'failure' }}
+        run: |
+          echo "::error::Release planning or reservation failed. See the Plan and reserve release step."
+          exit 1
