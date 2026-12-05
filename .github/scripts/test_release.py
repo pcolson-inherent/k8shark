@@ -57,6 +57,16 @@ class ReleasePlanTest(unittest.TestCase):
         self.assertIn("- new capability", plan["notes"])
         self.assertNotIn("before release automation", plan["notes"])
 
+    def test_commit_types_are_case_insensitive(self):
+        self.git("tag", "v1.0.0", self.base)
+        self.commit("FIX: correct the output")
+        self.assertEqual(self.plan()["tag"], "v1.0.1")
+        self.commit("Feat(API): add a summary")
+        plan = self.plan()
+        self.assertEqual(plan["tag"], "v1.1.0")
+        self.assertIn("## Fixes\n\n- correct the output", plan["notes"])
+        self.assertIn("## Features\n\n- add a summary", plan["notes"])
+
     def test_invalid_duplicate_and_too_low_trailers_fail(self):
         self.git("tag", "v1.0.0", self.base)
         cases = [

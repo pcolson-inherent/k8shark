@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 STABLE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-SUBJECT = re.compile(r"([a-z]+)(?:\([^)]+\))?(!)?: (.+)")
+SUBJECT = re.compile(r"([A-Za-z]+)(?:\([^)]+\))?(!)?: (.+)")
 BREAKING = re.compile(r"^BREAKING[ -]CHANGE: (.+)", re.MULTILINE)
 RESERVATION = "k8shark CI release reservation"
 RESERVATION_SCHEMA = 1
@@ -104,12 +104,13 @@ def plan(published, main):
             trailers = git_trailers(f"{subject}\n\n{body}")
             overrides.extend(value for key, value in trailers if key == "Release-As")
             match = SUBJECT.fullmatch(subject)
+            kind = match[1].lower() if match else ""
             breaking = BREAKING.findall(body)
             if breaking or (match and match[2]):
                 groups["Breaking Changes"].extend(breaking or [match[3]])
-            elif match and match[1] == "feat":
+            elif kind == "feat":
                 groups["Features"].append(match[3])
-            elif match and match[1] == "fix":
+            elif kind == "fix":
                 groups["Fixes"].append(match[3])
 
     if len(overrides) > 1 or any(not STABLE.fullmatch(tag) for tag in overrides):
