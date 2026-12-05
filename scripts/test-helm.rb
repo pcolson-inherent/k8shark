@@ -182,6 +182,21 @@ check(isolation.none? { |doc| doc["kind"] == "PrometheusRule" }, "alerts should 
 check(isolation_rules(chart("--set", "isolation.enabled=true,isolation.ingress.hostsFromIngress=false,isolation.ingress.hostsFromIngressRoute=false")).empty?,
       "disabled inventory sources must not grant RBAC")
 
+def event_rules(documents)
+  documents.find { |doc| doc["kind"] == "ClusterRole" }.fetch("rules").select do |rule|
+    rule.fetch("resources").include?("events")
+  end
+end
+
+check(event_rules(defaults).empty?, "default chart must not grant events RBAC")
+check(pod(defaults, "k8shark-hub").fetch("containers").first.fetch("args").none? { |arg| arg == "--change-timeline" },
+      "change timeline must be opt-in")
+changes = chart("--set", "changes.enabled=true")
+check(event_rules(changes).map { |r| [r.fetch("apiGroups"), r.fetch("resources"), r.fetch("verbs")] } == [[[""], ["events"], ["list"]]],
+      "change timeline must grant list on core events only")
+check(pod(changes, "k8shark-hub").fetch("containers").first.fetch("args").include?("--change-timeline"),
+      "changes.enabled must pass --change-timeline")
+
 _, errors, status = render("--set", "isolation.enabled=true,isolation.alerts.enabled=true")
 check(!status.success? && errors.include?("PrometheusRule CRD"), "alerts require the PrometheusRule CRD")
 alerts = chart("--set", "isolation.enabled=true,isolation.alerts.enabled=true", "--api-versions", "monitoring.coreos.com/v1/PrometheusRule")

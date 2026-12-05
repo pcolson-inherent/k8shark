@@ -31,6 +31,7 @@ func hubCmd() *cobra.Command {
 	var hubble hub.HubbleOptions
 	var appSec hub.AppSecOptions
 	var isolation hub.IsolationOptions
+	var changeTimeline bool
 	cmd := &cobra.Command{
 		Use:   "hub",
 		Short: "Run the hub server (aggregates worker traffic, serves the API)",
@@ -84,6 +85,7 @@ func hubCmd() *cobra.Command {
 				Hubble:                 hubble,
 				AppSec:                 appSec,
 				Isolation:              isolation,
+				ChangeTimeline:         changeTimeline,
 			})
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -135,5 +137,6 @@ func hubCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&isolation.HostsFromIngress, "isolation-hosts-from-ingress", true, "inventory host rules from Kubernetes Ingress")
 	cmd.Flags().BoolVar(&isolation.HostsFromIngressRoute, "isolation-hosts-from-ingressroute", true, "inventory host rules from Traefik IngressRoute and IngressRouteTCP")
 	cmd.Flags().BoolVar(&isolation.Demo, "isolation-demo", false, "use the local demo worker's synthetic ingress inventory (off-cluster only)")
+	cmd.Flags().BoolVar(&changeTimeline, "change-timeline", false, "serve GET /api/changes: namespace-scoped Kubernetes rollout/pod lifecycle events (needs list on core v1 events)")
 	return cmd
 }

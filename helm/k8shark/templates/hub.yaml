@@ -74,6 +74,14 @@ rules:
     resources: ["ingressroutes", "ingressroutetcps"]
     verbs: ["get", "list"]
   {{- end }}
+  {{- if .Values.changes.enabled }}
+  # /api/changes timeline: list namespace events, read-only. Events can
+  # carry operator free-text, so the hub serves normalized allow-listed
+  # markers only (internal/hub/changes.go).
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -250,6 +258,9 @@ spec:
             {{- range .Values.isolation.allowedPairs }}
             - {{ printf "--isolation-allowed-pair=%s" . | quote }}
             {{- end }}
+            {{- end }}
+            {{- if .Values.changes.enabled }}
+            - --change-timeline
             {{- end }}
             {{- if .Values.hub.bufferSize }}
             - --buffer={{ .Values.hub.bufferSize }}

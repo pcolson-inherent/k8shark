@@ -242,6 +242,13 @@ isolation:
     enabled: false # requires the PrometheusRule CRD and a hub scrape
     additionalLabels: {}
 
+changes:
+  # GET /api/changes: a timeline of Kubernetes rollout/pod lifecycle events
+  # for an explicitly selected namespace and bounded time window. Opt-in:
+  # enabling it grants the hub list on core v1 events and serves only
+  # normalized allow-listed markers (never event messages or annotations).
+  enabled: false
+
 capture:
   onDemand:
     enabled: true

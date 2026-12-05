@@ -88,6 +88,10 @@ type Options struct {
 	Hubble    HubbleOptions
 	AppSec    AppSecOptions
 	Isolation IsolationOptions
+	// ChangeTimeline enables GET /api/changes: a namespace-scoped timeline
+	// of Kubernetes rollout/pod lifecycle events. Opt-in; needs list on core
+	// v1 events (see changes.go for the allow-listed response).
+	ChangeTimeline bool
 }
 
 // Server is the hub. Construct with New and start with Run.
@@ -154,6 +158,9 @@ type Server struct {
 	hubble    *hubbleClient
 	policies  *policyStats
 	isolation *isolation
+
+	changeTimeline bool              // opts.ChangeTimeline gate for /api/changes
+	changes        changeEventsCache // per-namespace normalized events cache
 
 	uiDir string // optional: serve a built front from here (local dev)
 
@@ -306,6 +313,7 @@ func New(log *slog.Logger, opts Options) *Server {
 	s.resolver.retained = func(id string, seq int64) bool { return s.store.lookup(id, seq) != nil }
 	s.policies = newPolicyStats(s.resolver)
 	s.isolation = newIsolation(s.resolver, opts.Isolation)
+	s.changeTimeline = opts.ChangeTimeline
 	if opts.Hubble.Relay != "" {
 		h, err := newHubbleClient(log, opts.Hubble)
 		if err != nil {
@@ -363,6 +371,7 @@ func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 	})
 	mux.HandleFunc("GET /api/policy-verdicts", s.handlePolicyVerdicts)
 	mux.HandleFunc("/api/appsec", s.handleAppSec)
+	mux.HandleFunc("GET /api/changes", s.handleChangeTimeline)
 	mux.HandleFunc("GET /api/namespaces/flows", s.handleNamespaceFlows)
 	mux.HandleFunc("/api/fields", s.handleFields)
 	mux.HandleFunc("/api/fields/", s.handleFieldValues)

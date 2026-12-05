@@ -132,7 +132,10 @@ user-visible capability.
   (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded;
   `direction=outbound|inbound` around `focus`, `examples=true`, per-edge `protocols`, `focusCandidates`),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
-  `/api/namespaces/flows`, capture session endpoints.
+  `/api/namespaces/flows`, `/api/changes` (opt-in `changes.enabled`/`--change-timeline`: namespace-scoped
+  Kubernetes rollout/pod lifecycle events for a bounded `[since, until)` window, normalized allow-listed
+  markers only — never event messages/annotations; `status` distinguishes disabled/unavailable/partial/
+  empty/ok; needs `list` on core v1 events), capture session endpoints.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
   distinct filter and view mode, slow-client drop accounting. A corrected entry is filtered on its corrected
   fields: sent again if it matches, retracted in the same live batch format if it no longer matches.
@@ -231,8 +234,8 @@ user-visible capability.
   scoped dashboard capture credential, TLS, default-on ingress NetworkPolicies, PDB, ServiceMonitor,
   priority classes, worker grace period, GOMEMLIMIT derived from limits, on-demand capture
   (`capture.onDemand.*` incl. `idleTimeout`), Hubble (`cilium.hubble.*` incl. `alwaysOn`), CrowdSec AppSec
-  (`crowdsec.appsec.*`), namespace isolation + alerts (`isolation.*`), export, `logFormat`, images from
-  `ghcr.io/pcolson-inherent`.
+  (`crowdsec.appsec.*`), namespace isolation + alerts (`isolation.*`), change timeline (`changes.*`, grants
+  `list` on events when on), export, `logFormat`, images from `ghcr.io/pcolson-inherent`.
 - **Plain manifests** (`deploy/`, kustomize) kept in sync by `make deploy-manifest-check`.
 - **CI**: Go vet/test (-race)/golangci-lint, fuzz smoke on every dissector and IFL, UI build/lint/tests, Helm
   lint + render tests (`scripts/test-helm.rb`), Trivy image scan, kind e2e smoke (demo), informational
