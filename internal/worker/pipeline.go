@@ -38,9 +38,8 @@ const (
 )
 
 // pipeline turns reassembled TCP streams and UDP datagrams into paired L7
-// entries. It owns the request/response correlation state, which is protocol
-// agnostic: each dissector enqueues a request and later completes it with a
-// response, and the pipeline pairs them FIFO per connection.
+// entries. It owns the request/response correlation state, including the
+// shared FIFO used by request-ordered protocols.
 type pipeline struct {
 	sink   *sink
 	node   string
@@ -59,6 +58,10 @@ type pipeline struct {
 	// Live dissectors keep a pairing quarantine even if the bounded pending
 	// map evicts the connection. AF_PACKET directions also suppress TLS retries.
 	pairingStreams map[string]*pairingStream
+
+	h2Mu    sync.Mutex
+	h2Pairs map[string]*h2Pair
+	h2Slots chan struct{}
 
 	flowMu sync.Mutex
 	flows  map[string]*flowState // generic L4 flow accounting, keyed by canonical conn
@@ -109,6 +112,8 @@ func newPipeline(s *sink, node, nodeIP string, log *slog.Logger) *pipeline {
 		maxPending:     defaultMaxPending,
 		flows:          map[string]*flowState{},
 		pairingStreams: map[string]*pairingStream{},
+		h2Pairs:        make(map[string]*h2Pair),
+		h2Slots:        make(chan struct{}, h2MaxConnections),
 		respPorts:      map[int]api.Protocol{redisPort: api.ProtocolRedis},
 		amqpPorts:      map[int]bool{amqpPort: true},
 		captureBodies:  true,
@@ -604,6 +609,7 @@ func (f *tcpStreamFactory) New(netFlow, transport gopacket.Flow) tcpassembly.Str
 	stream := &trackedTCPStream{
 		batches: make(chan []tcpassembly.Reassembly),
 		done:    make(chan struct{}), liveStreams: f.liveStreams,
+		h2: f.p.trackH2Direction(connIDFromFlows(netFlow, transport)),
 	}
 	go f.p.consumeStream(netFlow, transport, stream)
 	return stream
@@ -628,6 +634,11 @@ func (p *pipeline) consumeStream(netFlow, transport gopacket.Flow, r io.Reader) 
 	// answer, not the eBPF TLS scheduling race, so it must not sleep on it.
 	p.addPairingStream(key, true)
 	defer p.removePairingStream(key, true)
+	var h2 *h2Direction
+	if stream, ok := r.(*trackedTCPStream); ok {
+		h2 = stream.h2
+		defer h2.finish()
+	}
 	// A parser can stop before EOF (e.g. malformed HTTP). Keep acknowledging
 	// the underlying reassembler, including after DataLost, so one bad flow
 	// cannot block capture of every other connection.
@@ -635,6 +646,9 @@ func (p *pipeline) consumeStream(netFlow, transport gopacket.Flow, r io.Reader) 
 	lr := &lossReader{r: r, onLoss: func() {
 		p.purgePending(key)
 		p.sink.tcpLossEvents.Add(1)
+		if h2 != nil {
+			h2.pair.stop("TCP reassembly gap")
+		}
 	}}
 	p.consumeStreamID(c, lr)
 }
@@ -877,9 +891,12 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 				body = p.readHTTPBody(resp.Body, resp.Header.Get("Content-Encoding"), resp.ContentLength < 0 && len(resp.TransferEncoding) == 0)
 			}
 			body.apply(&payload, resp.Trailer)
-			payload.Raw = rawOf(cr)
+			h2Upgrade := resp.StatusCode == http.StatusSwitchingProtocols && headerHasToken(resp.Header.Get("Upgrade"), "h2c")
+			if !h2Upgrade {
+				payload.Raw = rawOf(cr)
+			}
 			finish(httpResponseSnapshot(payload, firstByte, wireStart, wire.boundary(br, sniff, true)))
-			if body.state == api.HTTPBodyIncomplete {
+			if body.state == api.HTTPBodyIncomplete || h2Upgrade {
 				return
 			}
 		}
@@ -892,7 +909,7 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 		}
 		wireStart := wire.boundary(br, sniff, false)
 		req, err := http.ReadRequest(br)
-		if err != nil {
+		if err != nil || (req.Method == "PRI" && req.RequestURI == "*" && req.Proto == "HTTP/2.0") {
 			return
 		}
 		// L7-dissected: don't also emit a generic L4 flow for this conn.
@@ -926,8 +943,13 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 		}, src, dst, wireStart)
 		body := p.readHTTPBody(req.Body, req.Header.Get("Content-Encoding"), false)
 		// rawOf is read here rather than at reserve time so the Raw view still
-		// covers the body bytes the tee saw while draining.
-		if resp := p.fillRequest(key, pr, body, req.Trailer, rawOf(cr), wire.boundary(br, sniff, true)); resp != nil {
+		// covers the body bytes the tee saw while draining. On h2c upgrade,
+		// buffered reads could have already crossed into binary frames.
+		var raw *api.RawView
+		if !headerHasToken(req.Header.Get("Upgrade"), "h2c") || !headerHasToken(req.Header.Get("Connection"), "upgrade") {
+			raw = rawOf(cr)
+		}
+		if resp := p.fillRequest(key, pr, body, req.Trailer, raw, wire.boundary(br, sniff, true)); resp != nil {
 			// The response beat us to it and was parked on the pending request;
 			// completeResponse already popped it, so emitting is now our job.
 			p.emitPair(key, pr, *resp)

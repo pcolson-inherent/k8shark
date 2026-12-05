@@ -56,6 +56,22 @@ describe("EntryDetail", () => {
     expect(screen.getByText("Final response started 55 ms before upload ended.")).toBeInTheDocument();
   });
 
+  it.each([[0, "0", "complete"], [undefined, "not known", "unknown"]] as const)(
+    "shows terminal gRPC status %s without suggesting the request can be replayed", (status, label, outcome) => {
+      render(<EntryDetail entry={{
+        ...httpEntry,
+        request: { method: "POST", path: "/demo.Users/Get", http: { version: "HTTP/2.0" } },
+        response: { statusCode: 200, http: { version: "HTTP/2.0" } },
+        http2: { streamId: 3, outcome, grpc: { service: "demo.Users", method: "Get", status } },
+      }} onClose={vi.fn()} />);
+      expect(screen.getByRole("row", { name: "HTTP/2 stream 3" })).toBeInTheDocument();
+      expect(screen.getByRole("row", { name: `gRPC status ${label}` })).toBeInTheDocument();
+      expect(screen.getByRole("row", { name: "gRPC service demo.Users" })).toBeInTheDocument();
+      expect(screen.getByText(/^Metadata only/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /copy this request as a curl command/ })).not.toBeInTheDocument();
+    },
+  );
+
   it("distinguishes an interrupted response even with no captured preview", async () => {
     const user = userEvent.setup();
     render(<EntryDetail entry={{

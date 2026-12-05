@@ -607,7 +607,7 @@ func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 	switch lower {
 	case "elapsedms", "elapsed", "latency":
 		return func(e *api.Entry) (float64, bool) {
-			return float64(e.ElapsedMs), e.Pairing == "" && !e.HTTPResponseOpen()
+			return float64(e.ElapsedMs), e.HasLatency()
 		}
 	case "src.port":
 		return func(e *api.Entry) (float64, bool) { return float64(e.Source.Port), true }
@@ -730,10 +730,17 @@ func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 		return func(e *api.Entry) (float64, bool) { return float64(e.Response.RowCount), true }
 	case "http.ttfbms":
 		return func(e *api.Entry) (float64, bool) {
-			if e.Response.HTTP == nil {
+			if e.Response.HTTP == nil || (e.HTTP2 != nil && e.Response.HTTP.TimingSource == "") {
 				return 0, false
 			}
 			return float64(e.Response.HTTP.TTFBMs), true
+		}
+	case "grpc.status":
+		return func(e *api.Entry) (float64, bool) {
+			if h := e.HTTP2; h != nil && h.GRPC != nil && h.GRPC.Status != nil {
+				return float64(*h.GRPC.Status), true
+			}
+			return 0, false
 		}
 	case "http.uploadms", "http.finalttfbms", "http.downloadms":
 		return func(e *api.Entry) (float64, bool) {
@@ -826,6 +833,9 @@ func fieldGetter(field string) func(*api.Entry) string {
 	case "elapsedms", "elapsed", "latency":
 		return func(e *api.Entry) string {
 			if e.Pairing != "" || e.HTTPResponseOpen() {
+				return ""
+			}
+			if e.LatencyUnknown {
 				return ""
 			}
 			return strconv.FormatInt(e.ElapsedMs, 10)
@@ -959,6 +969,29 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string {
 			if e.Request.HTTP != nil {
 				return e.Request.HTTP.Version
+			}
+			return ""
+		}
+	case "http2.outcome":
+		return func(e *api.Entry) string {
+			if e.HTTP2 != nil {
+				return e.HTTP2.Outcome
+			}
+			return ""
+		}
+	case "grpc.service", "grpc.method", "grpc.status":
+		return func(e *api.Entry) string {
+			if h := e.HTTP2; h != nil && h.GRPC != nil {
+				switch lower {
+				case "grpc.service":
+					return h.GRPC.Service
+				case "grpc.method":
+					return h.GRPC.Method
+				case "grpc.status":
+					if h.GRPC.Status != nil {
+						return strconv.Itoa(*h.GRPC.Status)
+					}
+				}
 			}
 			return ""
 		}
@@ -1295,7 +1328,7 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return strconv.Itoa(e.Response.RowCount) }
 	case "http.ttfbms":
 		return func(e *api.Entry) string {
-			if e.Response.HTTP != nil {
+			if e.Response.HTTP != nil && (e.HTTP2 == nil || e.Response.HTTP.TimingSource != "") {
 				return strconv.FormatInt(e.Response.HTTP.TTFBMs, 10)
 			}
 			return ""

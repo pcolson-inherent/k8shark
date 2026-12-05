@@ -92,6 +92,14 @@ export interface HTTPDetail {
   trailers?: Record<string, string>;
 }
 
+export interface HTTP2Detail {
+  streamId: number;
+  outcome: "complete" | "incomplete" | "reset" | "unknown";
+  reason?: string;
+  resetCode?: number;
+  grpc?: { service?: string; method?: string; status?: number };
+}
+
 export interface DNSQuestion {
   name: string;
   type: string;
@@ -263,6 +271,7 @@ export interface Entry {
   protocol: Protocol;
   timestamp: string;
   elapsedMs: number;
+  latencyUnknown?: boolean;
   httpStreamRevision?: boolean;
   node: string;
   nodeIp?: string;
@@ -282,6 +291,7 @@ export interface Entry {
   // Cilium policy verdict, on protocol "cilium" entries streamed from Hubble.
   policy?: PolicyVerdict;
   appsec?: AppSecVerdict;
+  http2?: HTTP2Detail;
   // How many late corrections (k8s identity, AppSec verdict) the hub applied;
   // of two copies with the same id and seq, the higher rev is the newer one.
   rev?: number;

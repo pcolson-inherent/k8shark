@@ -201,6 +201,21 @@ type HTTPDetail struct {
 	Trailers         map[string]string `json:"trailers,omitempty"`
 }
 
+// HTTP2Detail describes one client-initiated stream on an observed h2c connection.
+type HTTP2Detail struct {
+	StreamID  uint32      `json:"streamId"`
+	Outcome   string      `json:"outcome"` // complete | incomplete | reset | unknown (gRPC status not observed/valid)
+	Reason    string      `json:"reason,omitempty"`
+	ResetCode *uint32     `json:"resetCode,omitempty"`
+	GRPC      *GRPCDetail `json:"grpc,omitempty"`
+}
+
+type GRPCDetail struct {
+	Service string `json:"service,omitempty"`
+	Method  string `json:"method,omitempty"`
+	Status  *int   `json:"status,omitempty"` // observed terminal grpc-status, including zero (OK)
+}
+
 // DNSQuestion is one question section entry.
 type DNSQuestion struct {
 	Name  string `json:"name"`
@@ -370,6 +385,9 @@ type Entry struct {
 	Protocol  Protocol  `json:"protocol"`
 	Timestamp time.Time `json:"timestamp"`
 	ElapsedMs int64     `json:"elapsedMs"` // request->response latency; not measured on open snapshots
+	// LatencyUnknown distinguishes missing timing from a measured zero, even
+	// when both sides of an exchange were observed.
+	LatencyUnknown bool `json:"latencyUnknown,omitempty"`
 	// HTTPStreamFinal is worker queue metadata, sent in Envelope.HTTPUpdates.
 	HTTPStreamFinal bool `json:"-"`
 	// HTTPStreamRevision is assigned by the hub when an open response ends.
@@ -411,6 +429,7 @@ type Entry struct {
 	// streamed from Hubble by the hub (nil on every captured entry).
 	Policy *PolicyVerdict `json:"policy,omitempty"`
 	AppSec *AppSecVerdict `json:"appsec,omitempty"`
+	HTTP2  *HTTP2Detail   `json:"http2,omitempty"`
 	// Crossings are hub-classified observations: the direct leg and, if
 	// inferred, a separate logical ingress path.
 	Crossings        []NamespaceCrossing `json:"crossings,omitempty"`
@@ -420,6 +439,11 @@ type Entry struct {
 // HTTPResponseOpen reports whether this is a provisional response snapshot.
 func (e *Entry) HTTPResponseOpen() bool {
 	return e.Protocol == ProtocolHTTP && e.Response.HTTP != nil && e.Response.HTTP.BodyState == HTTPBodyOpen
+}
+
+// HasLatency reports whether ElapsedMs represents a complete timing observation.
+func (e *Entry) HasLatency() bool {
+	return !e.LatencyUnknown && e.Pairing == "" && !e.HTTPResponseOpen()
 }
 
 // AppSecVerdict is a detection-only annotation, not an applied remediation.

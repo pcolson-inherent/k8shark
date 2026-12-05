@@ -34,6 +34,21 @@ A single Go binary provides three roles, selected by sub-command:
 - **Real-time L7 traffic** — HTTP, DNS, Redis/Valkey (RESP2/RESP3, incl. pub/sub), Memcached (text metadata), Postgres, AMQP 0-9-1, and generic TCP/UDP/ICMP flows, paired request↔response with latency.
   HTTP/1.x over packet capture or pcap replay uses byte-boundary capture timestamps: upload, wait for the final response (excluding informational responses), and download. An early final response shows overlap rather than negative wait. `elapsedMs` runs from the first request byte to the last observed response byte; decrypted TLS timings are parser estimates, without packet phases.
   HTTP bodies distinguish a complete transfer, a shortened preview, an incomplete transfer, and an open stream. SSE is visible at headers and other chunked responses appear if still open after 750 ms. The final body replaces the retained row, with the same ID and sequence; it is not counted twice. Open rows show headers but no body preview or total latency. See [the HTTP filter reference](docs/ifl.md#http) for exact semantics.
+- **Plaintext HTTP/2 + gRPC** — h2c prior knowledge over packet capture or pcap replay. Filter with
+  `http.version == "HTTP/2.0"` and [`grpc.status`, `grpc.service`, `grpc.method`, or `http2.outcome`](docs/ifl.md#http2-and-grpc).
+  Captures method, authority, path (without query), HTTP status, and terminal gRPC status, including
+  trailers-only responses. Each observed client-initiated stream produces one row at response end, reset,
+  or a known interruption; active streams do not produce preview rows. Missing or invalid terminal
+  gRPC status is unknown, not success. No ordinary headers, trailers, query strings, message bodies, or
+  raw payloads are exported, regardless of capture flags. These metadata-only entries are not mirrored to
+  CrowdSec AppSec.
+  Detection requires the connection start and the client preface. HTTP/1.1 `Upgrade: h2c` is not decoded
+  past the HTTP/1.1 handshake; TLS HTTP/2 and server push are not supported. Use `--http-ports` for h2c
+  ports outside the live capture defaults (80 and 8080). TCP gaps, invalid framing/HPACK, and decoder limits
+  stop decoding the connection rather than trying to resynchronize. Limits include 16 KiB per frame
+  (even if a peer advertised more), 32 KiB per compressed or decoded header block, 32 header fragments,
+  4 KiB per field string or directional HPACK table, 1 KiB retained path or authority,
+  64 in-flight streams per connection, 256 active HTTP/2 decoders, and 8,192 candidate TCP bindings.
 - **Redis/Valkey troubleshooting** — multi-channel subscription confirmations stay with their command; `redis.errorKind`, `redis.slot`, and `redis.redirectTarget` filter observed cluster redirects without implying the client retried.
 - **Memcached privacy** — the text dissector retains only commands, outcomes, key/hit counts, and value sizes. It never retains keys, values, error text, or raw payloads, regardless of capture flags. Synthesized pcap contains metadata summaries only. Binary and meta protocols are not dissected.
   AMQP methods are standalone sender→receiver events: the detail shows the channel, delivery tag and applicable acknowledgment/requeue/redelivery flags, without inferring delivery-to-ack latency.

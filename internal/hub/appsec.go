@@ -200,7 +200,8 @@ func newAppSecMirror(log *slog.Logger, opts AppSecOptions, onVerdict func(*api.E
 }
 
 func (m *appSecMirror) enqueue(e *api.Entry) {
-	if m == nil || e.Protocol != api.ProtocolHTTP || e.Request.Method == "" || e.Request.Path == "" {
+	// h2c entries do not contain the original headers, query, or body.
+	if m == nil || e.Protocol != api.ProtocolHTTP || e.HTTP2 != nil || e.Request.Method == "" || e.Request.Path == "" {
 		return
 	}
 	if m.isAppSecCheck(e) {
