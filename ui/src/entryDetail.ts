@@ -153,3 +153,20 @@ export function resetDetails(): void {
   inFlight.clear();
   watchers.clear();
 }
+
+export interface ErrorExplanation {
+  id: string;
+  statusCode: number;
+  timestamp: string;
+  backendReset?: string;
+  currentReadiness?: { observedAt: string; readyBackends: number };
+}
+
+export async function fetchErrorExplanation(id: string, signal: AbortSignal): Promise<ErrorExplanation | null> {
+  const response = await fetch(`/api/entry/${encodeURIComponent(id)}/explanation`, { cache: "no-store", signal });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`Hub returned HTTP ${response.status}.`);
+  const result: ErrorExplanation = await response.json();
+  if (result?.id !== id) throw new Error("Hub returned a different entry.");
+  return result;
+}

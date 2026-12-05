@@ -740,3 +740,10 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 .traffic-diff-table .num {
   white-space: nowrap;
 }
+
+.explain-error {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.explain-error h3 { font-size: 13px; margin: 12px 0 4px; }
+.explain-error p { font-size: 12px; margin: 6px 0; }
