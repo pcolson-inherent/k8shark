@@ -179,6 +179,11 @@ func (l *scopeLease) allows(epoch uint64, now time.Time) bool {
 	return l != nil && l.epoch == epoch && now.Before(l.expires)
 }
 
+func (c *workerScope) admitPacket(pkt gopacket.Packet) bool {
+	lease := c.lease.Load()
+	return lease != nil && time.Now().Before(lease.expires) && lease.matches(pkt)
+}
+
 func (l *scopeLease) matches(pkt gopacket.Packet) bool {
 	if pkt.Metadata().Timestamp.Before(l.start) {
 		return false
