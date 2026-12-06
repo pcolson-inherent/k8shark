@@ -17,8 +17,8 @@ export function Notice({
   children: ReactNode;
 }) {
   return (
-    <div className={`notice notice--${tone}`} role={tone === "err" ? "alert" : "status"}>
-      <div>{children}</div>
+    <div className={`notice notice--${tone}`} role={tone === "err" ? "alert" : undefined}>
+      {children}
     </div>
   );
 }

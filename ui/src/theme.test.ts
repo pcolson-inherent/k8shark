@@ -54,11 +54,9 @@ describe("styles.css token discipline (audit plan L1)", () => {
       }
       const selector = noComments
         .slice(i, brace)
-        .trim()
-        .split("\n")
-        .pop() ?? "";
+        .trim();
       const body = noComments.slice(brace, j);
-      const isTheme = selector.startsWith(":root");
+      const isTheme = /^:root(?:\[data-theme="light"\])?$/.test(selector);
       if (!isTheme && colorRe.test(body)) {
         offenders.push(selector.trim());
       }
@@ -94,6 +92,14 @@ describe("badge/text contrast (WCAG AA, ≥ 4.5:1)", () => {
     return (x + 0.05) / (y + 0.05);
   }
 
+  function mix(fg: string, bg: string, fraction: number): string {
+    return "#" + [1, 3, 5].map((offset) => {
+      const foreground = parseInt(fg.slice(offset, offset + 2), 16);
+      const background = parseInt(bg.slice(offset, offset + 2), 16);
+      return Math.round(foreground * fraction + background * (1 - fraction)).toString(16).padStart(2, "0");
+    }).join("");
+  }
+
   const protos = [
     "default", "http", "dns", "redis", "valkey", "memcached", "postgres",
     "mysql", "mongodb", "kafka", "amqp", "ws", "tcp", "udp", "icmp", "cilium",
@@ -118,6 +124,18 @@ describe("badge/text contrast (WCAG AA, ≥ 4.5:1)", () => {
       }
     });
 
+    it(`status text stays readable on tinted surfaces in the ${themeName} theme`, () => {
+      for (const state of ["ok", "warn", "err"]) {
+        const fg = token(block, state);
+        const bg = token(block, "bg");
+        expect(ratio(fg, mix(fg, bg, 0.12)), `--${state} on status background`).toBeGreaterThanOrEqual(4.5);
+        if (state !== "warn") {
+          expect(ratio(fg, mix(fg, token(block, "panel"), 0.14)), `--${state} on diff background`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      expect(ratio(token(block, "text-faint"), token(block, "bg-3"))).toBeGreaterThanOrEqual(4.5);
+    });
+
     it(`accent button text hits ≥ 4.5:1 in the ${themeName} theme`, () => {
       expect(ratio(token(block, "on-accent"), token(block, "accent"))).toBeGreaterThanOrEqual(4.5);
     });
@@ -130,16 +148,18 @@ describe("JSX class coverage", () => {
   // test fails LOUDLY on new unstyled classes instead of shipping them.
   it("styles every class the components use", async () => {
     const { readdirSync, readFileSync: read } = await import(/* @vite-ignore */ fsModule) as {
-      readdirSync: (dir: string) => string[];
+      readdirSync: (dir: string, options: { withFileTypes: true }) => { name: string; isDirectory: () => boolean }[];
       readFileSync: (p: string, enc: string) => string;
     };
     const srcDir = `${(import.meta as ImportMeta & { dirname: string }).dirname}`;
     const cssFiles: string[] = [];
     const tsxFiles: string[] = [];
     const walk = (dir: string) => {
-      for (const name of readdirSync(dir)) {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const { name } = entry;
         const p = `${dir}/${name}`;
-        if (name.endsWith(".css")) cssFiles.push(p);
+        if (entry.isDirectory()) walk(p);
+        else if (name.endsWith(".css")) cssFiles.push(p);
         else if (name.endsWith(".tsx") && !name.endsWith(".test.tsx")) tsxFiles.push(p);
       }
     };

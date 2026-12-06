@@ -65,6 +65,12 @@ describe("EntryDetail", () => {
     expect(onApply).toHaveBeenCalledWith("grpc.status == 0");
   });
 
+  it("applies the theme color to the detail protocol badge", () => {
+    render(<EntryDetail entry={httpEntry} onClose={vi.fn()} />);
+    const badge = screen.getByText("http", { selector: ".proto-badge" });
+    expect(badge.getAttribute("style")).toContain("background: var(--proto-http)");
+  });
+
   it("shows upload and download timing with a zero wait when they overlap", () => {
     render(<EntryDetail entry={{
       ...httpEntry,

@@ -1,3 +1,4 @@
+import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 import { ExplainError } from "./ExplainError";
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -140,7 +141,8 @@ export function EntryDetail({
         title="drag to resize · double-click to reset"
       />
       <div className="detail-head">
-        <span className={`proto-badge big st-${entry.status}`}>{entry.protocol}</span>
+        <span className={`proto-badge big st-${entry.status}`}
+          style={{ background: PROTO_COLORS[entry.protocol] ?? UNKNOWN_PROTO_COLOR }}>{entry.protocol}</span>
         {entry.pairing && (
           <span className="pairing-badge" title={entry.pairingReason}>
             {entry.pairing === "unpaired-request" ? "unpaired request" : "unpaired response"}
