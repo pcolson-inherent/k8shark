@@ -202,8 +202,9 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   // stays hidden. setTimeout is throttled but not suspended in the background
   // (browsers cap it to ~1/s), so we fall back to it whenever the document isn't
   // visible and switch back to rAF once it is.
-  const bufRef = useRef<Entry[]>([]);
-  const removedRef = useRef(new Set<string>());
+  const bufRef = useRef(new Map<string, Entry>());
+  const correctionsRef = useRef(new Map<string, Entry>());
+  const bufTruncatedRef = useRef(false);
   const frameRef = useRef<number | null>(null);
   const frameKindRef = useRef<"raf" | "timeout">("raf");
 
@@ -229,20 +230,15 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     if (frameRef.current !== null) return;
     const flush = () => {
       frameRef.current = null;
-      const buf = bufRef.current;
-      const removed = removedRef.current;
-      if (buf.length === 0 && removed.size === 0) return;
-      bufRef.current = [];
-      removedRef.current = new Set();
-      // buf holds this frame's entries oldest-first; newest goes to the front.
-      // Reversed here rather than inside the updater because reverse() mutates
-      // in place: a second invocation of the updater (StrictMode, dev) would
-      // flip the batch back to oldest-first and render it upside down.
-      buf.reverse();
+      const buf = [...bufRef.current.values(), ...correctionsRef.current.values()].reverse();
+      const overflow = bufTruncatedRef.current;
+      bufRef.current.clear();
+      correctionsRef.current.clear();
+      bufTruncatedRef.current = false;
       // Likewise hoisted out of the updater — queueing a further state update
       // from inside one is a side effect in what must be a pure function.
-      if (entriesLenRef.current + buf.length > capRef.current) setTruncated(true);
-      setEntries(flushUpdater(buf, capRef.current, removed));
+      if (overflow || entriesLenRef.current + buf.length > capRef.current) setTruncated(true);
+      if (buf.length) setEntries(flushUpdater(buf, capRef.current));
     };
     if (document.visibilityState === "hidden") {
       frameKindRef.current = "timeout";
@@ -265,15 +261,30 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       const seq = e.seq ?? 0;
       if (e.rev && seq <= clearedSeqRef.current) continue;
       maxSeqRef.current = Math.max(maxSeqRef.current, seq);
-      removedRef.current.delete(e.id);
-      bufRef.current.push(e);
+      const key = entryKey(e);
+      const correction = Boolean(e.rev || e.httpStreamRevision);
+      const buf = correction && !bufRef.current.has(key) ? correctionsRef.current : bufRef.current;
+      const previous = buf.get(key);
+      if (previous && !supersedes(e, previous)) continue;
+      buf.set(key, e);
+      if (buf.size > MAX_ENTRIES) {
+        const oldest = buf.keys().next();
+        if (!oldest.done) buf.delete(oldest.value);
+        bufTruncatedRef.current = true;
+      }
     }
     scheduleFlush();
   }, [scheduleFlush]);
 
   const retract = useCallback((retracted: EntryRef[]) => {
     if (pausedRef.current) return;
-    bufRef.current = retractEntries(bufRef.current, retracted);
+    for (const ref of retracted) {
+      const key = entryKey(ref);
+      for (const buf of [bufRef.current, correctionsRef.current]) {
+        const entry = buf.get(key);
+        if (entry && (entry.rev ?? 0) <= (ref.rev ?? 0)) buf.delete(key);
+      }
+    }
     setEntries((prev) => retractEntries(prev, retracted));
   }, []);
 
@@ -341,14 +352,19 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
         if (msg.retracted?.length) {
           retract(msg.retracted);
         } else if (!pausedRef.current && msg.removedIds?.length) {
-          for (const id of msg.removedIds) removedRef.current.add(id);
-          scheduleFlush();
+          const ids = new Set(msg.removedIds);
+          for (const buf of [bufRef.current, correctionsRef.current]) {
+            for (const [key, entry] of buf) {
+              if (ids.has(entry.id)) buf.delete(key);
+            }
+          }
+          setEntries((previous) => previous.filter((entry) => !ids.has(entry.id)));
         }
       } else if (msg.type === "filterError") {
         setFilterError(msg.error ?? "invalid filter");
       }
     };
-  }, [receive, retract, scheduleFlush]);
+  }, [receive, retract]);
 
   // Hydrate history once from the hub's rolling buffer so a fresh page load
   // shows a trend immediately instead of an empty sparkline that only fills
@@ -404,8 +420,9 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     const controller = new AbortController();
     restRef.current = controller;
     cancelScheduledFlush();
-    bufRef.current = [];
-    removedRef.current = new Set();
+    bufRef.current.clear();
+    correctionsRef.current.clear();
+    bufTruncatedRef.current = false;
     setEntries([]);
     setTruncated(false);
     setFilterError(null);
@@ -442,9 +459,10 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     setLoadingRange(false);
     setRequestError(null);
     setOlderError(null);
-    bufRef.current = [];
+    bufRef.current.clear();
+    correctionsRef.current.clear();
+    bufTruncatedRef.current = false;
     clearedSeqRef.current = maxSeqRef.current;
-    removedRef.current = new Set();
     setEntries([]);
     setTruncated(false);
     setNoMoreHistory(false);

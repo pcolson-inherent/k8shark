@@ -46,6 +46,7 @@ export function DnsView({ filter, range, onOpenEntry }: {
   const dnsFilter = effectiveFilter(filter, [{ kind: "clause", value: "protocol == dns" }]);
   const { result, retry } = usePollingJson<Entry[]>(
     `/api/entries?${trafficParams(dnsFilter, range, { limit: String(DNS_VIEW_LIMIT) })}`,
+    range ? 30_000 : undefined,
   );
   const data = result?.data;
 

@@ -22,8 +22,6 @@ const baseProps = {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  // recent-filter history (UI-6) persists across mounts via localStorage;
-  // clear it so tests don't leak into each other.
   localStorage.clear();
   // useFields() hits GET /api/fields on mount; stub it out so tests don't
   // depend on (or wait on) a real network call.
