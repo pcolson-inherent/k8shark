@@ -78,7 +78,7 @@ export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }:
       const [since, end] = first <= last ? [first, last] : [last, first];
       const start = range ? Math.max(Date.parse(since), Date.parse(range.since)) : Date.parse(since);
       const bucketEnd = Date.parse(end) + seconds * 1000;
-      const until = range ? Math.min(bucketEnd, Date.parse(range.until)) : bucketEnd;
+      const until = Math.min(bucketEnd, range ? Date.parse(range.until) : Date.now());
       if (start < until) onRangeSelect(new Date(start).toISOString(), new Date(until).toISOString());
     }
   };

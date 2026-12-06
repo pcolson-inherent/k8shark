@@ -148,7 +148,7 @@ func TestE2EH2CReplayToHub(t *testing.T) {
 	}
 	if row := rows[missing[0].ID]; row == nil || !row.Compact || !row.LatencyUnknown ||
 		row.HTTP2 == nil || row.HTTP2.GRPC == nil || row.HTTP2.GRPC.Status != nil {
-		t.Fatalf("compact cursor lost unknown latency or kept full HTTP/2 detail: %+v", row)
+		t.Fatalf("compact cursor should keep unknown latency and omit unobserved terminal status: %+v", row)
 	}
 	if row := rows[ok[0].ID]; row == nil || row.LatencyUnknown || row.ElapsedMs != 15 {
 		t.Fatalf("compact cursor lost measured latency: %+v", row)

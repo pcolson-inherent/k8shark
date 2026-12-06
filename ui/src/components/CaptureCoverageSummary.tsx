@@ -8,9 +8,16 @@ export function CaptureCoverageSummary({ range, label }: { range?: HistoricalRan
   const coverage = useTimelineCoverage(expanded && !tooLong ? range?.since ?? "15m" : undefined, range?.until);
   const report = coverage?.kind === "loaded" ? coverage.report : undefined;
   const workers = report?.series.filter(({ source }) => source === "worker") ?? [];
-  const interruptions = workers.filter(({ samples }) => samples.some(({ state }) =>
-    state === "degraded" || state === "disconnected" || state === "paused" || state === "not_reported_active"
-  )).length;
+  const hasSamples = workers.some(({ samples }) => samples.length > 0);
+  const hasPriorState = workers.some(({ latest }) => latest?.observedAt);
+  const affected = workers.filter(({ samples, latest }) =>
+    (latest && latest.state !== "reported_active" && latest.state !== "unavailable") ||
+    samples.some(({ state }) =>
+      state === "degraded" || state === "disconnected" || state === "paused" || state === "not_reported_active")
+  ).length;
+  const cutoff = Date.parse(report?.retentionCutoff ?? "");
+  const fullyExpired = !!range && Date.parse(range.until) <= cutoff;
+  const partlyExpired = !!range && Date.parse(range.since) < cutoff && !fullyExpired;
   return (
     <details onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary>{label}</summary>
@@ -21,9 +28,13 @@ export function CaptureCoverageSummary({ range, label }: { range?: HistoricalRan
       {report && (
         <>
           <p>Cluster-wide worker telemetry. Samples do not establish continuous coverage.</p>
-          {workers.every(({ samples }) => samples.length === 0)
-            ? <p>No worker capture evidence retained in this window.</p>
-            : <p>{interruptions} of {workers.length} returned workers reported loss, disconnection, pause, or inactive capture in this window.</p>}
+          {fullyExpired && <p>This window is older than the retained capture telemetry.</p>}
+          {partlyExpired && <p>Part of this window is older than the retained capture telemetry.</p>}
+          {!hasSamples && (
+            <p>{hasPriorState ? "No worker samples in this window. Latest observations are shown below."
+              : "No worker capture evidence retained in this window."}</p>
+          )}
+          {affected > 0 && <p>{affected} of {workers.length} returned workers have interruption, inactive capture, or stale evidence.</p>}
           {workers.length > 0 && (
             <ul>
               {workers.map(({ node, latest }) => (

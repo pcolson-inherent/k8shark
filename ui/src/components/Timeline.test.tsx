@@ -69,6 +69,23 @@ describe("Timeline", () => {
     expect(until).toBe(new Date(new Date(buckets[2].start).getTime() + 60_000).toISOString());
   });
 
+  it("ends a live selection at the current time inside the latest bucket", async () => {
+    const current = bucket(0, 10);
+    const now = new Date(Date.parse(current.start) + 10_000);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now.getTime());
+    try {
+      stubTimeline([current], 60);
+      const onRangeSelect = vi.fn();
+      render(<Timeline filter="" onRangeSelect={onRangeSelect} />);
+      const svg = await screen.findByRole("img", { name: /traffic histogram/ });
+      fireEvent.mouseDown(svg, { clientX: 50 });
+      fireEvent.mouseUp(svg, { clientX: 50 });
+      expect(onRangeSelect).toHaveBeenCalledExactlyOnceWith(current.start, now.toISOString());
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("reports a single-bucket range on a plain click (no drag)", async () => {
     const buckets = [bucket(0, 10), bucket(1, 5)]; // 400px each
     stubTimeline(buckets, 60);

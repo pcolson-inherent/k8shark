@@ -81,7 +81,8 @@ samples. In Live mode the histogram shows the latest 15 minutes. A fixed
 incident range sets both the histogram bounds and the coverage request. The
 dashboard passes `endExclusive=true` to `/api/timeline` so records at the
 ending timestamp are excluded, matching the traffic list.
-Coverage requests support windows up to 30 minutes. Markers show when
+Coverage requests support windows up to 30 minutes, ending at or before hub
+time. Only telemetry from the last 30 minutes is retained. Markers show when
 the hub observed loss, a disconnect, a pause, or an inactive worker.
 The worker list shows the latest reported state relative to the window end,
 including stale or unavailable evidence. The traffic filter does not narrow
