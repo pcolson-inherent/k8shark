@@ -229,7 +229,13 @@ See the [hub and worker inventory](AGENTS.md#features-inventory) for byte budget
 
 With an API token configured, [`GET /api/coverage`](docs/observation-coverage.md)
 shows recent worker and Hubble observation evidence, independently of captured
-entry retention.
+entry retention. In the dashboard, expand **Capture coverage** below the traffic
+timeline to see recent losses, pauses, and disconnections.
+
+From an entry with both endpoint IPs and ports, **Follow IPs and ports** adds
+a filter for the same addresses and ports in either direction. Separate
+connections that reuse those addresses and ports can appear together. The
+action requires known ports, which synthetic TLS endpoints may lack.
 
 ## Configuration (Helm values)
 

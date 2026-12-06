@@ -1,5 +1,7 @@
 # Targeted packet capture
 
+The target is configured at deployment time and applies to every capture session.
+
 Set at least one field under `capture.target` in the Helm values to enable targeting.
 
 ```yaml
