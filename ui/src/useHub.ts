@@ -33,6 +33,7 @@ function wsURL(filter: string): string {
 export interface HubState {
   entries: Entry[];
   stats: Stats | null;
+  hubRestarted: boolean;
   connected: boolean;
   paused: boolean;
   pausedCount: number;
@@ -151,6 +152,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   const liveFilter = useSnapshot ? "protocol == http and protocol != http" : filter;
   const [entries, setEntries] = useState<Entry[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
+  const [restartAt, setRestartAt] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [paused, setPaused] = useState(false);
   // Entries that arrived while paused, dropped rather than buffered — surfaced
@@ -189,6 +191,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const restRef = useRef<AbortController | null>(null);
+  const historyRef = useRef<AbortController | null>(null);
   const backoffRef = useRef(BACKOFF_BASE);
 
   // Coalesce arriving entries: buffer them and flush to state once per animation
@@ -225,6 +228,21 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     else clearTimeout(frameRef.current);
     frameRef.current = null;
   }, []);
+
+  const resetEntries = useCallback(() => {
+    cancelScheduledFlush();
+    bufRef.current.clear();
+    correctionsRef.current.clear();
+    bufTruncatedRef.current = false;
+    setEntries([]);
+    setTruncated(false);
+    setFilterError(null);
+    setNoMoreHistory(false);
+    setLoadingOlder(false);
+    setRequestError(null);
+    setOlderError(null);
+    capRef.current = MAX_ENTRIES;
+  }, [cancelScheduledFlush]);
 
   const scheduleFlush = useCallback(() => {
     if (frameRef.current !== null) return;
@@ -296,8 +314,8 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     ws.onopen = () => {
       setConnected(true);
       backoffRef.current = BACKOFF_BASE; // healthy connection resets the backoff
-      // A restarted hub counts seq from zero again.
-      maxSeqRef.current = clearedSeqRef.current = 0;
+      // Older hubs don't send an instance boundary before replay.
+      if (!statsRef.current?.hubStartedAt) maxSeqRef.current = clearedSeqRef.current = 0;
     };
     ws.onerror = (ev) => {
       console.error("hub websocket error", ev);
@@ -328,6 +346,26 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
         return; // ignore a malformed frame rather than throwing in onmessage
       }
       if (msg.type === "stats" && msg.stats) {
+        const startedAt = msg.stats.hubStartedAt;
+        const previousStart = statsRef.current?.hubStartedAt;
+        const restarted = !!startedAt && !!previousStart && startedAt !== previousStart;
+        if (restarted) {
+          setRestartAt(startedAt);
+          setBaseline(null);
+          setPausedCount(0);
+          maxSeqRef.current = clearedSeqRef.current = 0;
+          historyRef.current?.abort();
+          restRef.current?.abort();
+          if (useSnapshot) {
+            refreshSnapshot();
+          } else {
+            restRef.current = new AbortController();
+            resetEntries();
+          }
+        } else if (!startedAt && previousStart) {
+          // A legacy hub cannot confirm this is still the same instance.
+          maxSeqRef.current = clearedSeqRef.current = 0;
+        }
         statsRef.current = msg.stats;
         setStats(msg.stats);
         const point: StatsPoint = {
@@ -336,7 +374,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
           totalEntries: msg.stats.totalEntries,
         };
         setStatsHistory((prev) => {
-          const next = prev.concat(point);
+          const next = restarted ? [point] : prev.concat(point);
           if (next.length > STATS_HISTORY_CAP) next.shift();
           return next;
         });
@@ -364,16 +402,21 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
         setFilterError(msg.error ?? "invalid filter");
       }
     };
-  }, [receive, retract]);
+  }, [receive, refreshSnapshot, resetEntries, retract, useSnapshot]);
 
   // Hydrate history once from the hub's rolling buffer so a fresh page load
   // shows a trend immediately instead of an empty sparkline that only fills
   // in as live "stats" ticks arrive over the next several minutes.
   useEffect(() => {
-    fetch("/api/stats/history")
+    const controller = new AbortController();
+    historyRef.current = controller;
+    fetch("/api/stats/history", { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : []))
-      .then((points: StatsPoint[]) => setStatsHistory(points))
+      .then((points: StatsPoint[]) => {
+        if (!controller.signal.aborted) setStatsHistory(points);
+      })
       .catch(() => {});
+    return () => controller.abort();
   }, []);
 
   useLayoutEffect(() => {
@@ -419,18 +462,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   useLayoutEffect(() => {
     const controller = new AbortController();
     restRef.current = controller;
-    cancelScheduledFlush();
-    bufRef.current.clear();
-    correctionsRef.current.clear();
-    bufTruncatedRef.current = false;
-    setEntries([]);
-    setTruncated(false);
-    setFilterError(null);
-    setNoMoreHistory(false);
-    setLoadingOlder(false);
-    setRequestError(null);
-    setOlderError(null);
-    capRef.current = MAX_ENTRIES;
+    resetEntries();
     setLoadingRange(useSnapshot);
 
     if (useSnapshot) {
@@ -450,7 +482,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     }
 
     return () => restRef.current?.abort();
-  }, [filter, range, ranked, snapshotRequest, useSnapshot, cancelScheduledFlush]);
+  }, [filter, range, ranked, snapshotRequest, useSnapshot, resetEntries]);
 
   const clear = useCallback(() => {
     restRef.current?.abort();
@@ -519,6 +551,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   return {
     entries,
     stats: displayStats,
+    hubRestarted: restartAt !== null && restartAt === stats?.hubStartedAt,
     connected,
     paused,
     pausedCount,

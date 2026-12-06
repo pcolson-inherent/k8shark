@@ -1,8 +1,8 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { App } from "./App";
-import type { Entry } from "./types";
+import type { Entry, Stats } from "./types";
 
 const entry: Entry = {
   id: "demo/1",
@@ -22,8 +22,42 @@ const entry: Entry = {
 
 const range = { since: "2026-01-01T10:00:00.000Z", until: "2026-01-01T10:05:00.000Z" };
 
+class Socket {
+  static instances: Socket[] = [];
+  onopen?: () => void;
+  onclose?: () => void;
+  onmessage?: (event: { data: string }) => void;
+
+  constructor() { Socket.instances.push(this); }
+  close() {}
+
+  stats(hubStartedAt?: string) {
+    const stats: Stats = {
+      hubStartedAt, totalEntries: 0, entriesPerSec: 0, workers: 0, byProtocol: {}, byStatus: {}, broadcastDropped: 0,
+    };
+    act(() => this.onmessage?.({ data: JSON.stringify({ type: "stats", stats }) }));
+  }
+}
+
+function currentSocket() {
+  return Socket.instances[Socket.instances.length - 1];
+}
+
+function reconnectSocket() {
+  const previous = currentSocket();
+  vi.useFakeTimers();
+  try {
+    act(() => previous.onclose?.());
+    act(() => vi.advanceTimersByTime(2_000));
+    expect(currentSocket()).not.toBe(previous);
+  } finally {
+    vi.useRealTimers();
+  }
+  act(() => currentSocket().onopen?.());
+}
+
 beforeEach(() => {
-  class Socket { close() {} }
+  Socket.instances = [];
   vi.stubGlobal("WebSocket", Socket);
   vi.stubGlobal("fetch", vi.fn((url: string) => {
     if (url === "/api/entry/demo%2F1") return Promise.resolve(Response.json(entry));
@@ -170,10 +204,64 @@ it("offers to clear a filter with no matches while preserving the incident range
   const table = within(container.querySelector(".table-wrap-outer")!);
   expect(await table.findByText("No matches for this filter")).toBeInTheDocument();
   fireEvent.click(table.getByRole("button", { name: "Clear filter" }));
-  expect(await table.findByText("No traffic in this time range")).toBeInTheDocument();
+  expect(await table.findByText("No retained traffic in this time range")).toBeInTheDocument();
   const params = new URLSearchParams(location.search);
   expect(params.has("filter")).toBe(false);
   expect(params.get("until")).toBe(range.until);
+});
+
+it.each([
+  { hubStartedAt: "2026-01-01T10:02:00Z", gap: true },
+  { hubStartedAt: "2026-01-01T10:06:00Z", gap: true },
+  { hubStartedAt: range.since, gap: false },
+  { hubStartedAt: undefined, gap: false },
+])("assesses a reloaded fixed range against stats start $hubStartedAt", async ({ hubStartedAt, gap }) => {
+  history.replaceState(null, "", `?${new URLSearchParams(range)}`);
+  const { container } = render(<App />);
+  currentSocket().stats(hubStartedAt);
+  expect(await screen.findByText("GET /cart")).toBeVisible();
+  const notice = container.querySelector(".history-notice");
+  if (gap) {
+    expect(notice).toHaveTextContent("The selected range includes time before this hub instance started.");
+    expect(notice).toHaveTextContent("Missing history does not mean there was no traffic.");
+  } else {
+    expect(notice).toBeNull();
+  }
+  expect(screen.queryByText("Hub restarted.")).not.toBeInTheDocument();
+});
+
+it("warns about lost history in Live only when the hub instance changes", () => {
+  render(<App />);
+  const start = "2026-01-01T10:00:00Z";
+  currentSocket().stats(start);
+  reconnectSocket();
+  currentSocket().stats(start);
+  expect(screen.queryByText("Hub restarted.")).not.toBeInTheDocument();
+
+  reconnectSocket();
+  currentSocket().stats("2026-01-01T10:02:00Z");
+  expect(screen.getByText("Hub restarted.")).toBeVisible();
+  expect(screen.getByText(/Pre-restart observation history is no longer available/)).toBeVisible();
+});
+
+it("refreshes a held investigation range when a new hub replaces the old one", async () => {
+  history.replaceState(null, "", `?${new URLSearchParams(range)}`);
+  const request = vi.mocked(fetch);
+  const fallback = request.getMockImplementation()!;
+  let afterRestart = false;
+  request.mockImplementation((url, init) => afterRestart && String(url).startsWith("/api/entries?")
+    ? Promise.resolve(Response.json([])) : fallback(url, init));
+  render(<App />);
+  currentSocket().stats("2026-01-01T09:00:00Z");
+  expect(await screen.findByText("GET /cart")).toBeVisible();
+
+  afterRestart = true;
+  reconnectSocket();
+  currentSocket().stats("2026-01-01T10:02:00Z");
+  expect(screen.getByText(/Observation history unavailable/)).toBeVisible();
+  expect(await screen.findByText("No retained traffic in this time range")).toBeVisible();
+  expect(screen.queryByText("GET /cart")).not.toBeInTheDocument();
+  expect(request.mock.calls.some(([url]) => String(url).startsWith("/api/coverage"))).toBe(false);
 });
 
 it("shows range and pagination failures as retryable states", async () => {

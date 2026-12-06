@@ -348,6 +348,9 @@ export function App() {
     focusFilter();
   }, [closeSelection]);
 
+  const historyUnavailable = range
+    ? Date.parse(range.since) < Date.parse(hub.stats?.hubStartedAt ?? "")
+    : hub.hubRestarted;
   const emptyState = hub.entries.length === 0 && (
     <TrafficEmptyState
       requestError={hub.requestError}
@@ -414,6 +417,14 @@ export function App() {
           label: range === comparison?.current ? "Switch to baseline window" : "Switch to current window",
           onClick: () => changeRange(otherComparisonRange),
         } : undefined} />
+      {historyUnavailable && (
+        <div className="history-notice" role="status">
+          <strong>{range ? "Observation history unavailable for part or all of this range." : "Hub restarted."}</strong>{" "}
+          {range ? "The selected range includes time before this hub instance started." :
+            "Pre-restart observation history is no longer available from the hub."}{" "}
+          Missing history does not mean there was no traffic.
+        </div>
+      )}
       <Timeline filter={filter} onRangeSelect={selectRange} />
       {entryError && (
         <div className="entry-link-status">

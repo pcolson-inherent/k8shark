@@ -137,6 +137,9 @@ jobs:
           fi
           echo "OK: found $n enriched HTTP entries (dst.namespace == demo-traffic)"
 
+      - name: Verify live capture resumes after hub restart
+        run: bash scripts/test-nightly-hub-restart.sh
+
       - name: Diagnostics
         if: failure()
         run: |
