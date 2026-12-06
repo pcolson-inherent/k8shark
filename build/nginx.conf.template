@@ -1,6 +1,30 @@
+map_hash_bucket_size 512;
+map $http_host $front_host {
+    default "";
+    "~^(?<front_literal>\[::1\]|[a-zA-Z0-9.-]+)(?::[0-9]{1,5})?$" $front_literal;
+}
+
+map $front_host $front_host_allowed {
+    default 0;
+    include /etc/nginx/conf.d/front-hosts.inc;
+}
+
+log_format front_safe '$remote_addr $request_method $status $body_bytes_sent';
+
 server {
     listen 80;
     server_name _;
+    if ($front_host_allowed = 0) { return 421; }
+
+    access_log /var/log/nginx/access.log front_safe;
+    # nginx error context can include the original request URI and its query.
+    error_log /dev/null;
+
+    proxy_ssl_verify on;
+    proxy_ssl_server_name on;
+    proxy_ssl_name ${HUB_TLS_SERVER_NAME};
+    proxy_ssl_trusted_certificate "${HUB_TLS_CA_FILE}";
+    proxy_ssl_verify_depth 4;
     root /usr/share/nginx/html;
     index index.html;
 
@@ -28,7 +52,7 @@ server {
     # hub's same-origin check compares against the browser's Origin header,
     # which keeps it (e.g. a port-forward on a non-default port) — with
     # $host that mismatch makes the hub reject every request as cross-origin.
-    location ~ ^/api/(entries|stats/history|summary|error-clusters|traffic/diff|timeline|graph|pcap|workers|capture/session|policies|namespaces/flows|fields|entry/.+|fields/[^/]+/values)$ {
+    location ~ ^/api/(entries|explain-connection|stats/history|summary|error-clusters|traffic/diff|timeline|graph|pcap|workers|capture/session|policies|namespaces/flows|fields|entry/.+|fields/[^/]+/values)$ {
         if ($request_method !~ ^(GET|HEAD)$) { return 405; }
         proxy_pass ${HUB_SCHEME}://${HUB_HOST}:${HUB_PORT};
         proxy_set_header Host $http_host;

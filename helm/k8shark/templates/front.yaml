@@ -1,3 +1,4 @@
+{{- $ca := and .Values.hub.tls.enabled (or .Values.front.upstreamTLS.caSecretName (and .Values.hub.tls.caFromSecret .Values.hub.tls.secretName)) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -48,6 +49,26 @@ spec:
           image: {{ include "k8shark.frontImage" . }}
           imagePullPolicy: {{ include "k8shark.imagePullPolicy" . }}
           env:
+            - name: FRONT_SERVICE_HOSTS
+              value: {{ printf "k8shark-front.%s k8shark-front.%s.svc k8shark-front.%s.svc.cluster.local" .Release.Namespace .Release.Namespace .Release.Namespace | quote }}
+            {{- range .Values.front.allowedHosts }}
+            {{- if not (regexMatch "^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*$" .) }}
+            {{- fail "front.allowedHosts must contain literal DNS names" }}
+            {{- end }}
+            {{- end }}
+            - name: FRONT_ALLOWED_HOSTS
+              value: {{ join " " .Values.front.allowedHosts | quote }}
+            {{- with .Values.front.upstreamTLS.serverName }}
+            {{- if not (regexMatch "^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$" .) }}
+            {{- fail "front.upstreamTLS.serverName must be a literal DNS name" }}
+            {{- end }}
+            - name: HUB_TLS_SERVER_NAME
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if $ca }}
+            - name: HUB_TLS_CA_FILE
+              value: /etc/k8shark/hub-ca/ca.crt
+            {{- end }}
             # nginx proxies /api and /ws to the hub service.
             - name: HUB_HOST
               value: k8shark-hub.{{ .Release.Namespace }}.svc
@@ -81,12 +102,14 @@ spec:
           readinessProbe:
             httpGet:
               path: /
+              httpHeaders: [{ name: Host, value: localhost }]
               port: {{ .Values.front.port }}
             initialDelaySeconds: 2
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /
+              httpHeaders: [{ name: Host, value: localhost }]
               port: {{ .Values.front.port }}
             initialDelaySeconds: 10
             periodSeconds: 10
@@ -97,8 +120,19 @@ spec:
             allowPrivilegeEscalation: false
             capabilities: { drop: ["ALL"] }
             seccompProfile: { type: RuntimeDefault }
+          {{- if $ca }}
+          volumeMounts:
+            - { name: hub-ca, mountPath: /etc/k8shark/hub-ca, readOnly: true }
+          {{- end }}
           resources:
             {{- toYaml .Values.front.resources | nindent 12 }}
+      {{- if $ca }}
+      volumes:
+        - name: hub-ca
+          secret:
+            secretName: {{ $ca | quote }}
+            items: [{ key: ca.crt, path: ca.crt }]
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service

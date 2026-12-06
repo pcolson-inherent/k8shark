@@ -166,7 +166,6 @@ spec:
     spec:
       serviceAccountName: k8shark-worker
       hostNetwork: true
-      hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
       # This standalone example opts into worker.priorityClassName; the
       # Helm chart leaves it unset unless requested.
@@ -192,33 +191,17 @@ spec:
             - name: NODE_IP
               valueFrom: { fieldRef: { fieldPath: status.hostIP } }
           securityContext:
-            privileged: true
+            privileged: false
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile: { type: RuntimeDefault }
             capabilities:
-              add:
-                - NET_RAW
-                - NET_ADMIN
-                - BPF
-                - PERFMON
-                - SYS_ADMIN
-                - SYS_RESOURCE
-                - SYS_PTRACE
-          volumeMounts:
-            - { name: bpf-fs,   mountPath: /sys/fs/bpf,       mountPropagation: Bidirectional }
-            - { name: debug-fs, mountPath: /sys/kernel/debug, readOnly: false }
-            - { name: proc,     mountPath: /host/proc,        readOnly: true }
-            - { name: cgroup,   mountPath: /sys/fs/cgroup,    readOnly: false }
+              drop: [ALL]
+              add: [NET_RAW, NET_ADMIN]
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits:   { memory: 512Mi }
-      volumes:
-        - name: bpf-fs
-          hostPath: { path: /sys/fs/bpf, type: DirectoryOrCreate }
-        - name: debug-fs
-          hostPath: { path: /sys/kernel/debug, type: Directory }
-        - name: proc
-          hostPath: { path: /proc, type: Directory }
-        - name: cgroup
-          hostPath: { path: /sys/fs/cgroup, type: Directory }
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -242,10 +225,13 @@ spec:
           env:
             - { name: HUB_HOST, value: k8shark-hub.k8shark.svc }
             - { name: HUB_PORT, value: "8898" }
+            - { name: FRONT_SERVICE_HOSTS, value: "k8shark-front.k8shark k8shark-front.k8shark.svc k8shark-front.k8shark.svc.cluster.local" }
+            # Set for an external Ingress; list its exact hostnames separated by spaces.
+            # - { name: FRONT_ALLOWED_HOSTS, value: "k8shark.example.com" }
           ports:
             - { name: http, containerPort: 80 }
           readinessProbe:
-            httpGet: { path: /, port: 80 }
+            httpGet: { path: /, port: 80, httpHeaders: [{ name: Host, value: localhost }] }
             initialDelaySeconds: 2
             periodSeconds: 5
           resources:
@@ -294,6 +280,7 @@ spec:
   ingress: []
 ---
 # --- OPTIONAL INGRESS: set host/class/TLS/auth and allow the controller in the front policy above ---
+# Set FRONT_ALLOWED_HOSTS on the front Deployment to match this hostname.
 # apiVersion: networking.k8s.io/v1
 # kind: Ingress
 # metadata:

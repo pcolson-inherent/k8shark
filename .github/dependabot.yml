@@ -33,3 +33,9 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+
+  # Digest-pinned base images for the binary and frontend.
+  - package-ecosystem: docker
+    directory: /build
+    schedule:
+      interval: weekly

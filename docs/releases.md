@@ -9,6 +9,9 @@ their SHA and any reserved version, but only a verified current main run
 updates latest. The Helm chart version, appVersion and default image selection
 follow the chart's own lifecycle.
 
+External GitHub Actions use full commit SHAs, and the Dockerfiles pin their
+base images by digest. Dependabot proposes updates to both.
+
 ## Commit conventions
 
 Write the squash commit subject (or the individual commit subjects for a merge)

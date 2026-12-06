@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -76,13 +77,11 @@ func ensureNamespace(ctx context.Context, log *slog.Logger, namespace string) er
 	return runStdin(ctx, log, namespaceManifest(namespace), "kubectl", "apply", "-f", "-")
 }
 
+var bearerToken = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+
 // Install runs `helm upgrade --install` for the embedded chart, after ensuring
 // the namespace exists with the privileged PSA labels.
 func Install(ctx context.Context, log *slog.Logger, release, namespace string, sets []string) error {
-	if err := ensureNamespace(ctx, log, namespace); err != nil {
-		return fmt.Errorf("ensure namespace: %w", err)
-	}
-
 	chartDir, cleanup, err := extractChart()
 	if err != nil {
 		return fmt.Errorf("extract chart: %w", err)
@@ -96,11 +95,44 @@ func Install(ctx context.Context, log *slog.Logger, release, namespace string, s
 		"--namespace", namespace,
 		"--wait", "--timeout", "3m",
 	}
-	for _, s := range sets {
-		args = append(args, "--set", s)
+	tokenKeys := []string{"hub.apiToken", "hub.workerToken", "hub.adminToken"}
+	for _, setting := range sets {
+		key, value, _ := strings.Cut(setting, "=")
+		switch key {
+		case "hub.apiToken", "hub.workerToken", "hub.adminToken":
+			if value != "" && !bearerToken.MatchString(value) {
+				return fmt.Errorf("%s must be a bearer token in a separate --set argument", key)
+			}
+			// Helm reads the literal token from a private file. The extracted
+			// chart's parent directory is mode 0700 and is removed on return.
+			path := filepath.Join(filepath.Dir(chartDir), key)
+			if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+				return fmt.Errorf("write Helm token file: %w", err)
+			}
+			args = append(args, "--set-file", key+"="+path)
+		default:
+			// Require token settings in their own --set. Helm permits comma
+			// assignments and backslash escapes inside a single argument.
+			unescaped := strings.ReplaceAll(setting, "\\", "")
+			for _, tokenKey := range tokenKeys {
+				if strings.Contains(unescaped, tokenKey) {
+					return fmt.Errorf("provide %s as a separate --set argument", tokenKey)
+				}
+			}
+			args = append(args, "--set", setting)
+		}
 	}
+	if err := ensureNamespace(ctx, log, namespace); err != nil {
+		return fmt.Errorf("ensure namespace: %w", err)
+	}
+
 	log.Info("installing chart", "release", release, "namespace", namespace)
-	return run(ctx, log, "helm", args...)
+	// Helm can include rendered Secret values in diagnostics. Return the exit
+	// error only and keep its stdout and stderr out of the terminal.
+	if err := exec.CommandContext(ctx, "helm", args...).Run(); err != nil {
+		return fmt.Errorf("helm install failed: %w", err)
+	}
+	return nil
 }
 
 // Uninstall removes the release and keeps its namespace unless deleteNamespace

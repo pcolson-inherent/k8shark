@@ -239,3 +239,33 @@ end
   check(docs.select { |doc| doc["kind"] == "Role" }.all? { |r| endpointslice_rules(r["rules"]).empty? },
         "EndpointSlice RBAC must not live in a namespaced Role")
 end
+
+front_tls = pod(chart("--namespace", "observe",
+                     "--set", "hub.tls.enabled=true,hub.tls.secretName=hub-cert,front.upstreamTLS.caSecretName=front-ca",
+                     "--set", "front.allowedHosts[0]=observe.example.com,front.upstreamTLS.serverName=hub.example.com"),
+                "k8shark-front")
+front_container = front_tls.fetch("containers").first
+front_env = front_container.fetch("env").to_h { |item| [item.fetch("name"), item["value"]] }
+check(front_env["FRONT_ALLOWED_HOSTS"] == "observe.example.com", "front must allow the configured ingress host")
+check(front_env.fetch("FRONT_SERVICE_HOSTS").split.include?("k8shark-front.observe.svc"), "front must allow its Service DNS name")
+check(front_env["HUB_TLS_SERVER_NAME"] == "hub.example.com", "front must verify the configured hub identity")
+check(front_tls.fetch("volumes").first.fetch("secret") ==
+      { "secretName" => "front-ca", "items" => [{ "key" => "ca.crt", "path" => "ca.crt" }] },
+      "front must project only the designated CA")
+%w[readinessProbe livenessProbe].each do |probe|
+  check(front_container.dig(probe, "httpGet", "httpHeaders") == [{ "name" => "Host", "value" => "localhost" }],
+        "front #{probe} must use a permitted host")
+end
+_, errors, status = render("--set", "front.allowedHosts[0]=*.example.com")
+check(!status.success? && errors.include?("literal DNS names"), "front must reject wildcard hostname configuration")
+default_ca_front = pod(chart("--set", "hub.tls.enabled=true,hub.tls.secretName=hub-cert"), "k8shark-front")
+check(default_ca_front.dig("volumes", 0, "secret", "secretName") == "hub-cert",
+      "front must use the hub CA by default")
+standalone = YAML.load_stream(File.read("deploy/k8shark.yaml")).compact
+standalone_worker = pod(standalone, "k8shark-worker")
+chart_af_packet_worker = pod(defaults, "k8shark-worker")
+check(standalone_worker.dig("containers", 0, "securityContext") ==
+      chart_af_packet_worker.dig("containers", 0, "securityContext"),
+      "standalone AF_PACKET worker security context must match Helm")
+check(!standalone_worker["hostPID"] && !standalone_worker["volumes"],
+      "standalone AF_PACKET worker must omit host PID and eBPF mounts")
