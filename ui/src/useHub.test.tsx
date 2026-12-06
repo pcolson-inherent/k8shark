@@ -226,6 +226,7 @@ describe("useHub background-tab flush", () => {
     act(() => {
       ws.emit({ type: "entryBatch", entries });
       ws.emit({ type: "entryBatch", entries: [{ ...last, rev: 2 }, { ...last, rev: 1 }] });
+      ws.emit({ type: "entryBatch", entries: [{ ...entries[0], rev: 1 }] });
       ws.emit({ type: "entryBatch", retracted: [{ id: last.id, seq: last.seq, rev: 1 }] });
     });
     expect(rafStub).toHaveBeenCalledTimes(1);

@@ -203,6 +203,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   // (browsers cap it to ~1/s), so we fall back to it whenever the document isn't
   // visible and switch back to rAF once it is.
   const bufRef = useRef(new Map<string, Entry>());
+  const correctionsRef = useRef(new Map<string, Entry>());
   const bufTruncatedRef = useRef(false);
   const frameRef = useRef<number | null>(null);
   const frameKindRef = useRef<"raf" | "timeout">("raf");
@@ -229,9 +230,10 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     if (frameRef.current !== null) return;
     const flush = () => {
       frameRef.current = null;
-      const buf = Array.from(bufRef.current.values()).reverse();
+      const buf = [...bufRef.current.values(), ...correctionsRef.current.values()].reverse();
       const overflow = bufTruncatedRef.current;
       bufRef.current.clear();
+      correctionsRef.current.clear();
       bufTruncatedRef.current = false;
       // Likewise hoisted out of the updater — queueing a further state update
       // from inside one is a side effect in what must be a pure function.
@@ -259,8 +261,9 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       const seq = e.seq ?? 0;
       if (e.rev && seq <= clearedSeqRef.current) continue;
       maxSeqRef.current = Math.max(maxSeqRef.current, seq);
-      const buf = bufRef.current;
       const key = entryKey(e);
+      const correction = Boolean(e.rev || e.httpStreamRevision);
+      const buf = correction && !bufRef.current.has(key) ? correctionsRef.current : bufRef.current;
       const previous = buf.get(key);
       if (previous && !supersedes(e, previous)) continue;
       buf.set(key, e);
@@ -277,8 +280,10 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     if (pausedRef.current) return;
     for (const ref of retracted) {
       const key = entryKey(ref);
-      const entry = bufRef.current.get(key);
-      if (entry && (entry.rev ?? 0) <= (ref.rev ?? 0)) bufRef.current.delete(key);
+      for (const buf of [bufRef.current, correctionsRef.current]) {
+        const entry = buf.get(key);
+        if (entry && (entry.rev ?? 0) <= (ref.rev ?? 0)) buf.delete(key);
+      }
     }
     setEntries((prev) => retractEntries(prev, retracted));
   }, []);
@@ -348,8 +353,10 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
           retract(msg.retracted);
         } else if (!pausedRef.current && msg.removedIds?.length) {
           const ids = new Set(msg.removedIds);
-          for (const [key, entry] of bufRef.current) {
-            if (ids.has(entry.id)) bufRef.current.delete(key);
+          for (const buf of [bufRef.current, correctionsRef.current]) {
+            for (const [key, entry] of buf) {
+              if (ids.has(entry.id)) buf.delete(key);
+            }
           }
           setEntries((previous) => previous.filter((entry) => !ids.has(entry.id)));
         }
@@ -414,6 +421,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     restRef.current = controller;
     cancelScheduledFlush();
     bufRef.current.clear();
+    correctionsRef.current.clear();
     bufTruncatedRef.current = false;
     setEntries([]);
     setTruncated(false);
@@ -452,6 +460,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     setRequestError(null);
     setOlderError(null);
     bufRef.current.clear();
+    correctionsRef.current.clear();
     bufTruncatedRef.current = false;
     clearedSeqRef.current = maxSeqRef.current;
     setEntries([]);
