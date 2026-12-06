@@ -225,6 +225,9 @@ spec:
             {{- with .Values.capture.target.podName }}
             - {{ printf "--capture-pod=%s" . | quote }}
             {{- end }}
+            {{- with .Values.capture.target.podSelector }}
+            - {{ printf "--capture-pod-selector=%s" . | quote }}
+            {{- end }}
             - --port={{ .Values.hub.port }}
             - --log-level={{ .Values.logLevel }}
             {{- with include "k8shark.logFormatArg" . }}

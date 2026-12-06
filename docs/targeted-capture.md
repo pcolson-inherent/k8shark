@@ -1,15 +1,16 @@
 # Targeted packet capture
 
-Set either field under `capture.target` in the Helm values to enable targeting.
+Set at least one field under `capture.target` in the Helm values to enable targeting.
 
 ```yaml
 capture:
   target:
     namespaces: [payments, checkout]
     podName: ""
+    podSelector: "app.kubernetes.io/name in (payments,checkout)"
 ```
 
-Namespace names are exact and combined with OR. A nonempty `podName` is an exact Kubernetes pod name, with no glob or label matching. When both fields are set, a pod must match its name and one listed namespace. A name alone matches pods with that name across namespaces. Leave both fields empty for the default capture behavior. For a manual installation, start the hub with `--capture-namespaces=payments,checkout` and/or `--capture-pod=example-0`, and pass `--targeted-capture` to **every** worker. Upgrade the hub and workers together. A targeted hub refuses worker connections lacking the targeted worker marker.
+Namespace names are exact and combined with OR. A nonempty `podName` matches an exact Kubernetes pod name. `podSelector` accepts Kubernetes label selectors, including equality, set membership and existence requirements. A pod must match every configured constraint. Leave all three fields empty for the default capture behavior. For a manual installation, configure the hub with `--capture-namespaces=payments,checkout`, `--capture-pod=example-0`, or `--capture-pod-selector='app in (payments,checkout)'` as needed, and pass `--targeted-capture` to **every** worker. Upgrade the hub and workers together. A targeted hub refuses worker connections lacking the targeted worker marker.
 
 The worker processes a packet only when at least one of its visible IPv4 or IPv6 endpoints is eligible under a current lease. The AF_PACKET reader checks before handing a packet off, without a userspace packet queue in targeted mode. The routing loop checks again before TCP reassembly, DNS and L4 tracking, and protocol dissection. The hub uses its existing read-only pod-list permission. Workers require no Kubernetes API permissions. The hub inventories running, non-terminating pods, records their UIDs, and excludes host-network pods, known node addresses, and addresses claimed by multiple pods. NAT and the capture interface determine which endpoint IPs the worker can see.
 

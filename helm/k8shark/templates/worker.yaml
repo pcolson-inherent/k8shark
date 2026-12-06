@@ -1,5 +1,5 @@
 {{- $target := .Values.capture.target }}
-{{- $targeted := or $target.namespaces $target.podName }}
+{{- $targeted := or $target.namespaces $target.podName $target.podSelector }}
 {{- if and $targeted (or .Values.worker.demo .Values.worker.tls.enabled .Values.worker.tls.goTLS .Values.cilium.hubble.enabled .Values.isolation.demo) }}
 {{- fail "capture.target requires AF_PACKET alone: disable worker demo, TLS, Hubble and isolation demo" }}
 {{- end }}

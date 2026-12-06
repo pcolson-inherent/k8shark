@@ -1,5 +1,6 @@
 import { memo, useRef, useState } from "react";
 import { useTimeline } from "../useTimeline";
+import { useTimelineCoverage } from "../useTimelineCoverage";
 import type { TimelineBucket } from "../types";
 
 const VB_W = 1000;
@@ -37,6 +38,18 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
   const [rangePicker, setRangePicker] = useState<{ buckets: TimelineBucket[]; bucketSeconds: number } | null>(null);
   const [drag, setDrag] = useState<{ start: number; end: number } | null>(null);
   const [hover, setHover] = useState<Tooltip | null>(null);
+
+  const [showCoverage, setShowCoverage] = useState(false);
+  const firstBucket = buckets[0]?.start;
+  const coverage = useTimelineCoverage(showCoverage ? firstBucket : undefined);
+  const chartStart = Date.parse(firstBucket ?? "");
+  const chartDuration = buckets.length * bucketSeconds * 1000;
+  const report = coverage?.kind === "loaded" ? coverage.report : undefined;
+  const points = (report?.series ?? []).flatMap(({ source, node, samples }) => samples.map((sample) => ({
+    ...sample, source: node ?? source, key: `${source}/${node ?? ""}/${sample.at}/${sample.state}`,
+    offset: (Date.parse(sample.at) - chartStart) / chartDuration,
+  }))).filter(({ offset }) => offset >= 0 && offset < 1).sort((a, b) => a.offset - b.offset);
+  const signals = points.filter(({ state }) => state === "degraded" || state === "disconnected" || state === "paused");
 
   const barW = buckets.length > 0 ? VB_W / buckets.length : 0;
   const maxEntries = Math.max(1, ...buckets.map((b) => b.entries));
@@ -123,6 +136,10 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
             </g>
           );
         })}
+        {signals.map(({ key, offset, state }) => (
+          <circle key={key} cx={offset * VB_W} cy={4} r={3}
+            fill={state === "degraded" ? "var(--warn)" : "var(--text-dim)"} pointerEvents="none" />
+        ))}
         {drag && (
           <rect
             x={Math.min(drag.start, drag.end) * barW}
@@ -168,6 +185,39 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
             })}
             <button type="submit" className="toggle">Apply timeline range</button>
           </form>
+        )}
+      </div>
+
+      <div className="timeline-range">
+        <button type="button" className="toggle" aria-expanded={showCoverage}
+          onClick={() => setShowCoverage(!showCoverage)}>Capture coverage</button>
+        {showCoverage && (
+          <div>
+            {!coverage && <p role="status">Loading capture coverage…</p>}
+            {coverage?.kind === "unconfigured" && <p>Capture coverage requires a configured hub API token.</p>}
+            {coverage?.kind === "error" && <p role="status">Capture coverage could not be loaded.</p>}
+            {report && (
+              <>
+                <p>Cluster-wide samples over the timeline. Samples do not establish continuous coverage.</p>
+                {points.length === 0 && <p>No capture evidence retained in this window.</p>}
+                {points.length > 0 && signals.length === 0 && <p>No loss, disconnect or pause samples in the returned evidence.</p>}
+                {(report.moreSeries || report.workerSeriesCapped || report.series.some((series) => series.moreSamples)) &&
+                  <p>Coverage history is limited to the retained series and samples returned by the hub.</p>}
+                {signals.length > 0 && (
+                  <ul aria-label="Capture coverage signals">
+                    {signals.slice(-10).reverse().map(({ key, at, source, state, loss, deltaSince }) => (
+                      <li key={key}>
+                        <time dateTime={at}>{new Date(at).toLocaleTimeString()}</time> · {source} · {state}
+                        {loss && Object.entries(loss).map(([name, count]) => ` · ${name} +${count}`)}
+                        {deltaSince && ` since the ${new Date(deltaSince).toLocaleTimeString()} sample`}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {signals.length > 10 && <p>Showing 10 of {signals.length} signals.</p>}
+              </>
+            )}
+          </div>
         )}
       </div>
 

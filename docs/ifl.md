@@ -129,7 +129,7 @@ snapshot available.
 | `grpc.method` | string |
 | `grpc.status` | number (observed terminal status; `0` is OK, missing does not equal `0`) |
 
-Plaintext HTTP/2 uses `protocol == http` and `http.version == "HTTP/2.0"`. HTTP status is still
+HTTP/2 (h2c and decrypted TLS) uses `protocol == http` and `http.version == "HTTP/2.0"`. HTTP status is still
 `response.status`: a gRPC call can fail with HTTP 200. Try `grpc.status > 0` for observed gRPC failures
 or `http2.outcome == unknown` for a completed exchange with missing or invalid gRPC status.
 `complete` means the response's `END_STREAM` was observed and, for gRPC, a terminal status was decoded;

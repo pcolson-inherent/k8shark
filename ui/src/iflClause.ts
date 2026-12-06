@@ -23,6 +23,19 @@ export function conversationClause(src: Locatable, dst: Locatable): string {
   return `${endpointSideClause("src", src)} and ${endpointSideClause("dst", dst)}`;
 }
 
+interface SocketEndpoint {
+  ip: string;
+  port?: number;
+}
+
+export function socketPairClause(src: SocketEndpoint, dst: SocketEndpoint): string | undefined {
+  if (!src.ip || !dst.ip || !src.port || !dst.port) return undefined;
+  const direction = (from: SocketEndpoint, to: SocketEndpoint) =>
+    `src.ip == ${iflString(from.ip)} and src.port == ${from.port} and ` +
+    `dst.ip == ${iflString(to.ip)} and dst.port == ${to.port}`;
+  return `(${direction(src, dst)}) or (${direction(dst, src)})`;
+}
+
 // The workload union follows nodeLabel in graph.go: workload, then name, then IP.
 function workloadLabelClause(side: "src" | "dst", namespace: string, label: string): string {
   const value = iflString(label);

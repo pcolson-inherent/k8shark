@@ -30,7 +30,7 @@ func hubCmd() *cobra.Command {
 	var captureDefaultDuration, captureMaxDuration, captureIdleTimeout time.Duration
 	var hubble hub.HubbleOptions
 	var captureNamespaces []string
-	var capturePod string
+	var capturePod, capturePodSelector string
 	var appSec hub.AppSecOptions
 	var isolation hub.IsolationOptions
 	var changeTimeline bool
@@ -87,6 +87,7 @@ func hubCmd() *cobra.Command {
 				Hubble:                 hubble,
 				CaptureNamespaces:      captureNamespaces,
 				CapturePod:             capturePod,
+				CapturePodSelector:     capturePodSelector,
 				AppSec:                 appSec,
 				Isolation:              isolation,
 				ChangeTimeline:         changeTimeline,
@@ -97,6 +98,7 @@ func hubCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringSliceVar(&captureNamespaces, "capture-namespaces", nil, "target pod namespaces (comma-separated exact names)")
+	cmd.Flags().StringVar(&capturePodSelector, "capture-pod-selector", "", "Kubernetes pod label selector, intersected with other capture selectors")
 	cmd.Flags().StringVar(&capturePod, "capture-pod", "", "target exact pod name, intersected with capture-namespaces when set")
 	cmd.Flags().IntVar(&port, "port", config.DefaultHubPort, "listen port")
 	cmd.Flags().StringVar(&uiDir, "serve-ui", "", "serve a built front from this directory (local dev)")

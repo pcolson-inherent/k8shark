@@ -76,9 +76,13 @@ func (p *pipeline) trackH2Direction(c connID) *h2Direction {
 	if len(p.h2Pairs) >= h2MaxTrackedPairs {
 		return nil
 	}
-	pair = &h2Pair{p: p, key: key, first: c, clientSide: -1, lastServerStream: 1<<31 - 1}
+	pair = p.newH2Pair(c)
 	p.h2Pairs[key] = pair
 	return &h2Direction{pair: pair}
+}
+
+func (p *pipeline) newH2Pair(c connID) *h2Pair {
+	return &h2Pair{p: p, key: c.key(), first: c, clientSide: -1, lastServerStream: 1<<31 - 1}
 }
 
 func (d *h2Direction) detach() {
@@ -162,7 +166,7 @@ func (c *h2Pair) stopLocked(reason string) {
 		return
 	}
 	if c.clientSide != -1 || reason == "HTTP/2 connection budget exceeded" {
-		c.p.log.Debug("abandoning h2c decode", "reason", reason)
+		c.p.log.Debug("abandoning HTTP/2 decode", "reason", reason)
 	}
 	for id, s := range c.streams {
 		if s.request != nil {
@@ -173,7 +177,7 @@ func (c *h2Pair) stopLocked(reason string) {
 	c.releaseSlotLocked()
 }
 
-func (p *pipeline) sniffH2C(br *bufio.Reader, wire *httpWireReader) bool {
+func (p *pipeline) sniffHTTP2(br *bufio.Reader, wire *httpWireReader, d *h2Direction) bool {
 	prefix, _ := br.Peek(4)
 	var client bool
 	switch {
@@ -199,10 +203,9 @@ func (p *pipeline) sniffH2C(br *bufio.Reader, wire *httpWireReader) bool {
 		return false
 	}
 
-	d := wire.stream.h2
 	if d == nil {
 		if client {
-			p.log.Debug("abandoning h2c decode", "reason", "no TCP binding available")
+			p.log.Debug("abandoning HTTP/2 decode", "reason", "no connection binding available")
 		}
 		return true
 	}

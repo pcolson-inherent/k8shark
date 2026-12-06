@@ -1,0 +1,59 @@
+import { useEffect, useState } from "react";
+
+interface CoverageSample {
+  at: string;
+  state: string;
+  deltaSince?: string;
+  loss?: Record<string, number>;
+}
+
+interface CoverageSeries {
+  source: string;
+  node?: string;
+  samples: CoverageSample[];
+  moreSamples?: boolean;
+}
+
+interface CoverageReport {
+  series: CoverageSeries[];
+  moreSeries?: boolean;
+  workerSeriesCapped?: boolean;
+}
+
+type CoverageResult =
+  | { kind: "loaded"; report: CoverageReport }
+  | { kind: "unconfigured" | "error" };
+
+export function useTimelineCoverage(since: string | undefined) {
+  const [snapshot, setSnapshot] = useState<{ since: string; result: CoverageResult } | null>(null);
+
+  useEffect(() => {
+    if (!since) return;
+    let controller: AbortController | undefined;
+
+    const load = async () => {
+      controller?.abort();
+      const request = new AbortController();
+      controller = request;
+      let result: CoverageResult;
+      try {
+        const query = new URLSearchParams({ since });
+        const response = await fetch(`/api/coverage?${query}`, { signal: request.signal });
+        if (response.ok) result = { kind: "loaded", report: await response.json() };
+        else result = { kind: response.status === 503 ? "unconfigured" : "error" };
+      } catch {
+        result = { kind: "error" };
+      }
+      if (!request.signal.aborted) setSnapshot({ since, result });
+    };
+
+    void load();
+    const id = setInterval(load, 10_000);
+    return () => {
+      clearInterval(id);
+      controller?.abort();
+    };
+  }, [since]);
+
+  return since && snapshot?.since === since ? snapshot.result : null;
+}

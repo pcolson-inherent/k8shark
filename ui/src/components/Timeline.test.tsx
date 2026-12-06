@@ -145,3 +145,53 @@ it("keeps the original half-open range in the keyboard picker after buckets refr
   expect(onRangeSelect).toHaveBeenCalledExactlyOnceWith(buckets[1].start, buckets[3].start);
   expect(trigger).toHaveFocus();
 });
+
+it("shows capture loss and disconnect samples without implying continuous coverage", async () => {
+  const start = bucket(0, 0).start;
+  const lostAt = new Date(Date.parse(start) + 10_000).toISOString();
+  const disconnectedAt = new Date(Date.parse(start) + 20_000).toISOString();
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
+    ok: true,
+    json: async () => url.startsWith("/api/coverage?")
+      ? { series: [{ source: "worker", node: "node-a", samples: [
+        { at: lostAt, state: "degraded", deltaSince: start, loss: { ringDrops: 3 } },
+        { at: disconnectedAt, state: "disconnected" },
+        { at: bucket(1, 0).start, state: "paused" },
+      ] }] }
+      : { bucketSeconds: 60, buckets: [bucket(0, 0)] },
+  })));
+  render(<Timeline filter="http" onRangeSelect={vi.fn()} />);
+  const button = await screen.findByRole("button", { name: "Capture coverage" });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  fireEvent.click(button);
+  const list = await screen.findByRole("list", { name: "Capture coverage signals" });
+  expect(list).toHaveTextContent("node-a · disconnected");
+  expect(list).toHaveTextContent("node-a · degraded · ringDrops +3");
+  expect(list).not.toHaveTextContent("paused");
+  expect(screen.getByText(/Samples do not establish continuous coverage/)).toBeVisible();
+  expect(fetch).toHaveBeenCalledWith(
+    `/api/coverage?${new URLSearchParams({ since: start })}`,
+    expect.objectContaining({ signal: expect.any(AbortSignal) }),
+  );
+});
+
+it("reports an empty coverage response as missing evidence", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
+    ok: true,
+    json: async () => url.startsWith("/api/coverage?")
+      ? { series: [] }
+      : { bucketSeconds: 60, buckets: [bucket(0, 0)] },
+  })));
+  render(<Timeline filter="" onRangeSelect={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Capture coverage" }));
+  expect(await screen.findByText("No capture evidence retained in this window.")).toBeVisible();
+});
+
+it("explains why coverage is unavailable when the API token is disabled", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.startsWith("/api/coverage?")
+    ? { ok: false, status: 503 }
+    : { ok: true, json: async () => ({ bucketSeconds: 60, buckets: [bucket(0, 0)] }) }));
+  render(<Timeline filter="" onRangeSelect={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Capture coverage" }));
+  expect(await screen.findByText("Capture coverage requires a configured hub API token.")).toBeVisible();
+});

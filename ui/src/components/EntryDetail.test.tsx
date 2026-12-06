@@ -37,6 +37,18 @@ beforeEach(() => {
 });
 
 describe("EntryDetail", () => {
+  it("filters both directions by IP and port independently of pod names", async () => {
+    const onApply = vi.fn();
+    render(<EntryDetail entry={httpEntry} onClose={vi.fn()} onApply={onApply} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Follow IPs and ports" }));
+
+    expect(onApply).toHaveBeenCalledWith(
+      '(src.ip == "10.0.0.1" and src.port == 1234 and dst.ip == "10.0.0.2" and dst.port == 8080) or ' +
+      '(src.ip == "10.0.0.2" and src.port == 8080 and dst.ip == "10.0.0.1" and dst.port == 1234)',
+    );
+  });
+
   it("renders the overview tab by default with protocol-specific fields", () => {
     render(<EntryDetail entry={httpEntry} onClose={vi.fn()} />);
     expect(screen.getByRole("tab", { name: "overview", selected: true })).toBeInTheDocument();
