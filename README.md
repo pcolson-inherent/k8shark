@@ -145,11 +145,17 @@ helm install k8shark ./helm/k8shark \
   --set image.tag=v0.1.0
 ```
 
-Enable eBPF TLS capture (needs a node with BTF, i.e. `/sys/kernel/btf/vmlinux`):
+Enable eBPF TLS capture (currently requires an x86-64 Linux node with BTF,
+i.e. `/sys/kernel/btf/vmlinux`):
 
 ```bash
 helm upgrade k8shark ./helm/k8shark --reuse-values --set worker.tls.enabled=true
 ```
+
+The nightly kind workflow tests both live AF_PACKET capture and eBPF TLS capture
+on x86-64 Linux. The TLS smoke test sends synthetic HTTPS to an OpenSSL-backed
+nginx pod and requires the hub to report the decrypted HTTP request paired with
+its response.
 
 ### On a cluster, via plain manifests (no Helm)
 
