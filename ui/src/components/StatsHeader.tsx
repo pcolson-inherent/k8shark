@@ -1,7 +1,7 @@
 import { CaptureTarget } from "./CaptureTarget";
 import { memo, useEffect, useState } from "react";
 import type { Stats, StatsPoint } from "../types";
-import { PROTO_COLORS } from "../constants";
+import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 import { Sparkline } from "./Sparkline";
 import { useTheme } from "../useTheme";
 import { useWorkers } from "../useWorkers";
@@ -82,12 +82,12 @@ export const StatsHeader = memo(function StatsHeader({
                 key={p}
                 type="button"
                 className={`pill${activeProto === p ? " active" : ""}`}
-                style={{ borderColor: PROTO_COLORS[p] ?? "#888" }}
+                style={{ borderColor: PROTO_COLORS[p] ?? UNKNOWN_PROTO_COLOR }}
                 onClick={() => onProtoClick?.(p)}
                 title={`Filter: protocol == ${p}`}
                 aria-pressed={activeProto === p}
               >
-                <span className="dot" style={{ background: PROTO_COLORS[p] ?? "#888" }} />
+                <span className="dot" style={{ background: PROTO_COLORS[p] ?? UNKNOWN_PROTO_COLOR }} />
                 {p} <b>{fmt(n)}</b>
               </button>
             ))}

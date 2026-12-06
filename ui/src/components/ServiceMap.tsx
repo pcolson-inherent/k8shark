@@ -116,7 +116,16 @@ function layoutGraph(edges: Edge[], focus: string) {
   return { nodes: sorted, pos: nodes, maxCount };
 }
 
-const NS_COLORS = ["#4aa8ff", "#b07cff", "#37c98b", "#ffb454", "#ff6b6b", "#22d3ee"];
+// The map keeps namespace identity stable across live updates, but the actual
+// hue belongs to the theme so light mode does not inherit a dark-only palette.
+const NS_COLORS = [
+  "var(--ns-1)",
+  "var(--ns-2)",
+  "var(--ns-3)",
+  "var(--ns-4)",
+  "var(--ns-5)",
+  "var(--ns-6)",
+];
 function nsColor(ns: string): string {
   let h = 0;
   for (let i = 0; i < ns.length; i++) h = (h * 31 + ns.charCodeAt(i)) & 0xffff;

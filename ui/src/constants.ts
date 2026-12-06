@@ -1,17 +1,25 @@
+// Protocol identities are deliberately CSS variables rather than fixed hex
+// values. styles.css defines accessible dark-theme and light-theme variants;
+// the same reference works for badge backgrounds and header dots while keeping
+// the JS contract stable.
 export const PROTO_COLORS: Record<string, string> = {
-  http: "#4aa8ff",
-  dns: "#b07cff",
-  redis: "#ff6b6b",
-  valkey: "#5a9e6f",
-  memcached: "#b47d32",
-  postgres: "#22c3dd",
-  mysql: "#d6608a",
-  mongodb: "#2ecc71",
-  kafka: "#7048e8",
-  amqp: "#ff8c42",
-  ws: "#e6c84f",
-  tcp: "#7a8699",
-  udp: "#7f9c6c",
-  icmp: "#c98b6a",
-  cilium: "#f8c517",
+  http: "var(--proto-http)",
+  dns: "var(--proto-dns)",
+  redis: "var(--proto-redis)",
+  valkey: "var(--proto-valkey)",
+  memcached: "var(--proto-memcached)",
+  postgres: "var(--proto-postgres)",
+  mysql: "var(--proto-mysql)",
+  mongodb: "var(--proto-mongodb)",
+  kafka: "var(--proto-kafka)",
+  amqp: "var(--proto-amqp)",
+  ws: "var(--proto-ws)",
+  tcp: "var(--proto-tcp)",
+  udp: "var(--proto-udp)",
+  icmp: "var(--proto-icmp)",
+  cilium: "var(--proto-cilium)",
 };
+
+// Fallback for a protocol a newer worker emits but this front doesn't know:
+// the neutral default token, defined in both themes in styles.css.
+export const UNKNOWN_PROTO_COLOR = "var(--proto-default)";

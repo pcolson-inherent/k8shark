@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { isTypingTarget } from "../dom";
 import type { Entry } from "../types";
-import { PROTO_COLORS } from "../constants";
+import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 
 // Matches the row height content-visibility used to assume before real
 // virtualization replaced it (styles.css .row).
@@ -88,7 +88,7 @@ function compareEntries(a: Entry, b: Entry, key: SortKey): number {
 const PROTO_BADGE_STYLES: Record<string, CSSProperties> = Object.fromEntries(
   Object.entries(PROTO_COLORS).map(([proto, color]) => [proto, { background: color }])
 );
-const UNKNOWN_PROTO_BADGE_STYLE: CSSProperties = { background: "#888" };
+const UNKNOWN_PROTO_BADGE_STYLE: CSSProperties = { background: UNKNOWN_PROTO_COLOR };
 
 // Exactly the options Date.prototype.toLocaleTimeString([], { hour12: false })
 // resolves to (it defaults hour/minute/second to "numeric" when none of the

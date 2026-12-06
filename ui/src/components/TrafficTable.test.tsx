@@ -2,7 +2,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TrafficTable } from "./TrafficTable";
-import { PROTO_COLORS } from "../constants";
+import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 import type { Entry } from "../types";
 
 // jsdom implements no table layout at all, so the column-sizing invariant the
@@ -582,8 +582,16 @@ describe("TrafficTable", () => {
         entry({ id: "b", protocol: "quic" as Entry["protocol"] }),
       ];
       render(<TrafficTable {...baseProps} entries={entries} />);
-      expect(screen.getByText("redis")).toHaveStyle({ background: PROTO_COLORS.redis });
-      expect(screen.getByText("quic")).toHaveStyle({ background: "#888" });
+      // The palette moved to CSS variables (theme tokens), so the contract is
+      // now "the inline style references the protocol's var()"; jsdom's
+      // cssstyle can't round-trip var() through toHaveStyle's shorthand
+      // parsing, so compare the serialized style attribute instead.
+      expect(screen.getByText("redis").getAttribute("style")).toContain(
+        `background: ${PROTO_COLORS.redis}`
+      );
+      expect(screen.getByText("quic").getAttribute("style")).toContain(
+        `background: ${UNKNOWN_PROTO_COLOR}`
+      );
     });
   });
 
