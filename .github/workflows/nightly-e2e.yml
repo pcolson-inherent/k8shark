@@ -161,6 +161,8 @@ jobs:
         if: failure() && steps.tls-capture.outcome == 'failure'
         run: |
           kubectl get pods || true
+          kubectl describe deploy/k8shark-hub || true
+          kubectl logs deploy/k8shark-hub --tail=200 || true
           kubectl describe daemonset/k8shark-worker || true
           kubectl logs daemonset/k8shark-worker --tail=200 || true
           kubectl -n demo-traffic get pods || true
