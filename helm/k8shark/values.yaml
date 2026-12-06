@@ -259,10 +259,11 @@ changes:
   enabled: false
 
 capture:
-  # At least one namespace or an exact pod name enables AF_PACKET targeting.
+  # Any configured namespace, exact pod name, or label selector enables AF_PACKET targeting.
   target:
     namespaces: []
     podName: ""
+    podSelector: ""
   onDemand:
     enabled: true
     defaultDuration: 15m

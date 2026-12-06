@@ -15,23 +15,27 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/labels"
+
 	"github.com/pablocolson/k8shark/internal/capturescope"
 )
 
 type captureScope struct {
-	mu         sync.Mutex
-	owners     map[netip.Addr]string
-	ips        []netip.Addr // immutable for the generation
-	generation string
-	expires    time.Time
-	namespaces map[string]bool
-	podName    string
+	mu          sync.Mutex
+	owners      map[netip.Addr]string
+	ips         []netip.Addr // immutable for the generation
+	generation  string
+	expires     time.Time
+	namespaces  map[string]bool
+	podName     string
+	podSelector labels.Selector
 }
 
 type scopePod struct {
 	Metadata struct {
 		Namespace, Name, UID string
 		DeletionTimestamp    *time.Time
+		Labels               map[string]string
 	}
 	Spec   struct{ HostNetwork bool }
 	Status struct {
@@ -76,7 +80,8 @@ func (c *captureScope) list(ctx context.Context, r *resolver) (map[netip.Addr]st
 			m := pod.Metadata
 			selected := m.UID != "" && m.DeletionTimestamp == nil && pod.Status.Phase == "Running" &&
 				!pod.Spec.HostNetwork && (len(c.namespaces) == 0 || c.namespaces[m.Namespace]) &&
-				(c.podName == "" || c.podName == m.Name)
+				(c.podName == "" || c.podName == m.Name) &&
+				(c.podSelector == nil || c.podSelector.Matches(labels.Set(m.Labels)))
 			addresses := make(map[netip.Addr]bool)
 			for _, addr := range append(pod.Status.PodIPs, struct{ IP string }{pod.Status.PodIP}) {
 				if ip, err := netip.ParseAddr(addr.IP); err == nil && ip.IsGlobalUnicast() && ip.Zone() == "" {
@@ -190,7 +195,7 @@ func (s *Server) handleCaptureScope(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) initCaptureScope(opts Options) {
-	if len(opts.CaptureNamespaces) == 0 && opts.CapturePod == "" {
+	if len(opts.CaptureNamespaces) == 0 && opts.CapturePod == "" && opts.CapturePodSelector == "" {
 		return
 	}
 	s.scope = &captureScope{namespaces: make(map[string]bool), podName: opts.CapturePod}
@@ -204,6 +209,18 @@ func (s *Server) initCaptureScope(opts Options) {
 	if opts.CapturePod != "" && !explainName(opts.CapturePod) {
 		s.scopeErr = errors.New("capture pod must be an exact pod name")
 		return
+	}
+	if opts.CapturePodSelector != "" {
+		selector, err := labels.Parse(opts.CapturePodSelector)
+		if err != nil {
+			s.scopeErr = fmt.Errorf("invalid capture pod selector: %w", err)
+			return
+		}
+		if selector.Empty() {
+			s.scopeErr = errors.New("capture pod selector must contain a label requirement")
+			return
+		}
+		s.scope.podSelector = selector
 	}
 	if opts.Hubble.Relay != "" || opts.Isolation.Demo {
 		s.scopeErr = errors.New("targeted capture is incompatible with Hubble and isolation demo")

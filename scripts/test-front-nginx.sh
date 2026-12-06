@@ -45,6 +45,7 @@ EOF_BACKEND
         test "$(request "$host" /api/explain-connection)" = hub
     done
     test "$(request localhost /api/entry/example/explanation)" = hub
+    test "$(request localhost /api/coverage)" = hub
     expect_status() {
         output=$(request "$2" "$3" 2>&1) && exit 1
         printf "%s\n" "$output" | grep -q "HTTP/1.1 $1 "

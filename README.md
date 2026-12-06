@@ -40,7 +40,8 @@ A single Go binary provides three roles, selected by sub-command:
 ## Capabilities
 
 - **Packet capture and replay.** Linux workers use AF_PACKET and TCP reassembly. Plaintext dissection covers HTTP/1.x and WebSocket, DNS over UDP/TCP, Redis/Valkey, Memcached text, PostgreSQL, MySQL/MariaDB, MongoDB, Kafka and AMQP 0-9-1, alongside generic TCP/UDP and ICMP. Reassembly reserves both directions at the opening SYN, up to 2,048 connections per worker. Connections already in progress or over the limit retain L4 metadata without raw payload; rejected opening SYNs are logged. Memcached retains command and outcome metadata, counts and sizes. Kafka distinguishes decoded errors and successes from partial or unknown outcomes. Pairing gaps are surfaced in entries. See the [protocol inventory](AGENTS.md#protocols--dispatch).
-- **Plaintext HTTP/2 + gRPC** — h2c prior knowledge over packet capture or pcap replay. Filter with
+- **HTTP/2 + gRPC** — h2c prior knowledge over packet capture or pcap replay, and HTTP/2 over
+  TLS when OpenSSL/BoringSSL uprobes observe the decrypted connection from its start. Filter with
   `http.version == "HTTP/2.0"` and [`grpc.status`, `grpc.service`, `grpc.method`, or `http2.outcome`](docs/ifl.md#http2-and-grpc).
   Captures method, authority, path (without query), HTTP status, and terminal gRPC status, including
   trailers-only responses. Each observed client-initiated stream produces one row at response end, reset,
@@ -49,16 +50,17 @@ A single Go binary provides three roles, selected by sub-command:
   raw payloads are exported, regardless of capture flags. These metadata-only entries are not mirrored to
   CrowdSec AppSec.
   Detection requires the connection start and the client preface. HTTP/1.1 `Upgrade: h2c` is not decoded
-  past the HTTP/1.1 handshake; TLS HTTP/2 and server push are not supported. Use `--http-ports` for h2c
-  ports outside the live capture defaults (80 and 8080). TCP gaps, invalid framing/HPACK, and decoder limits
+  past the HTTP/1.1 handshake. Server push is unsupported. Use `--http-ports` for h2c
+  ports outside the live capture defaults (80 and 8080). Decrypted HTTP/2 entries have unknown latency
+  because TLS records carry no wire timestamps. Capture gaps, invalid framing/HPACK, and decoder limits
   stop decoding the connection rather than trying to resynchronize. Limits include 16 KiB per frame
   (even if a peer advertised more), 32 KiB per compressed or decoded header block, 32 header fragments,
   4 KiB per field string or directional HPACK table, 1 KiB retained path or authority,
   64 in-flight streams per connection, 256 active HTTP/2 decoders, and 8,192 candidate TCP bindings.
   Pending HTTP/2 streams share `--pending-budget-bytes` with other protocols; exhausting it stops
   decoding that connection and emits outstanding requests as incomplete.
-- **Optional TLS capture.** OpenSSL/BoringSSL uprobes read plaintext in-process. The TLS path recognizes HTTP/1.x (including WebSocket upgrades), PostgreSQL, RESP and AMQP 0-9-1. Endpoints are synthetic: a thread's last-used TCP socket isn't proof of an SSL object's peer. Workers report TLS capture active only with attached uprobes. A loss that cannot be attributed to one SSL object stops TLS capture until restart; AF_PACKET is unaffected. Go TLS and Java JSSE hooks are unavailable.
-- **Traffic queries.** IFL filters run on the hub for live traffic and REST queries. The dashboard shares filters and time scope across incident views. HTTP packet capture and replay expose upload, wait and download timing and body completeness. Decrypted HTTP uses parser timing. See the [IFL reference](docs/ifl.md).
+- **Optional TLS capture.** OpenSSL/BoringSSL uprobes read plaintext in-process. The TLS path recognizes HTTP/1.x (including WebSocket upgrades), HTTP/2 and gRPC, PostgreSQL, RESP and AMQP 0-9-1. Endpoints are synthetic: a thread's last-used TCP socket isn't proof of an SSL object's peer. Workers report TLS capture active only with attached uprobes. A loss that cannot be attributed to one SSL object stops TLS capture until restart; AF_PACKET is unaffected. Go TLS and Java JSSE hooks are unavailable.
+- **Traffic queries.** IFL filters run on the hub for live traffic and REST queries. The dashboard shares filters and time scope across incident views. HTTP packet capture and replay expose upload, wait and download timing and body completeness. Decrypted HTTP/1.x uses parser timing. See the [IFL reference](docs/ifl.md).
 
   ```text
   http.method == "POST" and response.status >= 500

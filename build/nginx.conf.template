@@ -52,7 +52,7 @@ server {
     # hub's same-origin check compares against the browser's Origin header,
     # which keeps it (e.g. a port-forward on a non-default port) — with
     # $host that mismatch makes the hub reject every request as cross-origin.
-    location ~ ^/api/(entries|explain-connection|stats/history|summary|error-clusters|traffic/diff|timeline|graph|pcap|workers|capture/session|policies|namespaces/flows|fields|entry/.+|fields/[^/]+/values)$ {
+    location ~ ^/api/(entries|explain-connection|stats/history|summary|error-clusters|traffic/diff|timeline|coverage|graph|pcap|workers|capture/session|policies|namespaces/flows|fields|entry/.+|fields/[^/]+/values)$ {
         if ($request_method !~ ^(GET|HEAD)$) { return 405; }
         proxy_pass ${HUB_SCHEME}://${HUB_HOST}:${HUB_PORT};
         proxy_set_header Host $http_host;

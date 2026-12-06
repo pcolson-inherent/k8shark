@@ -6,7 +6,7 @@ import { incidentLink } from "../query";
 import { ClipboardButton } from "./ClipboardButton";
 import { Modal } from "./Modal";
 import { curlCommand } from "../curl";
-import { conversationClause, endpointSideClause, iflString } from "../iflClause";
+import { conversationClause, endpointSideClause, iflString, socketPairClause } from "../iflClause";
 import { rawBytes, renderHexDump } from "../rawView";
 import { useEntryDetail } from "../useEntryDetail";
 import type { Entry, KafkaDetail, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
@@ -126,6 +126,7 @@ export function EntryDetail({
     tabRefs.current[nextTab]?.focus();
   };
 
+  const socketPair = socketPairClause(entry.src, entry.dst);
   return (
     <aside className="detail" style={{ width }}>
       <div
@@ -229,6 +230,7 @@ export function EntryDetail({
           <button type="button" className="toggle" onClick={() => onApply(endpointSideClause("src", entry.src))}>Filter to source</button>
           <button type="button" className="toggle" onClick={() => onApply(endpointSideClause("dst", entry.dst))}>Filter to destination</button>
           <button type="button" className="toggle" onClick={() => onApply(conversationClause(entry.src, entry.dst))}>Follow this pair</button>
+          {socketPair && <button type="button" className="toggle" onClick={() => onApply(socketPair)}>Follow IPs and ports</button>}
         </div>
       )}
 

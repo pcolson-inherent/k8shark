@@ -33,8 +33,9 @@ import (
 
 // Options configures a hub. The zero value is a working local-dev hub.
 type Options struct {
-	CaptureNamespaces []string
-	CapturePod        string
+	CaptureNamespaces  []string
+	CapturePod         string
+	CapturePodSelector string
 	// UIDir, when non-empty, is a directory whose static files are served at
 	// "/" (used for local runs; in-cluster the front is a separate nginx pod).
 	UIDir string

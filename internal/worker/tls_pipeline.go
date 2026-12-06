@@ -232,14 +232,19 @@ func newTLSStream(p *pipeline, rec ebpf.TLSRecord, budget *tlsByteBudget, reader
 	key := c.key()
 	p.addPairingStream(key, false)
 	p.addPairingStream(key, false)
-	consume := func(c connID, pipe *chanPipe, isWrite bool) {
+	// Both readers belong to this SSL object. Keep their HTTP/2 state
+	// independent of AF_PACKET bindings and other SSL objects.
+	h2 := p.newH2Pair(c)
+	consume := func(c connID, pipe *chanPipe, isWrite bool, side int) {
+		d := &h2Direction{pair: h2, side: side}
+		defer d.finish()
 		defer p.removePairingStream(key, false)
 		defer pipe.discard()
-		p.consumeSniffedID(c, pipe, isWrite)
+		p.consumeSniffedStream(c, pipe, isWrite, d)
 	}
 	reversed := connID{srcIP: c.dstIP, dstIP: c.srcIP, srcPort: c.dstPort, dstPort: c.srcPort}
-	readers.Go(func() { consume(c, st.write, true) })
-	readers.Go(func() { consume(reversed, st.read, false) })
+	readers.Go(func() { consume(c, st.write, true, 0) })
+	readers.Go(func() { consume(reversed, st.read, false, 1) })
 	return st
 }
 
@@ -253,12 +258,17 @@ func newTLSStream(p *pipeline, rec ebpf.TLSRecord, budget *tlsByteBudget, reader
 // heuristic instead) — sniffTLS only falls back to it for the handful of
 // message types ambiguous from content alone.
 func (p *pipeline) consumeSniffedID(c connID, r io.Reader, isRequest bool) {
+	p.consumeSniffedStream(c, r, isRequest, nil)
+}
+
+func (p *pipeline) consumeSniffedStream(c connID, r io.Reader, isRequest bool, h2 *h2Direction) {
 	wire := tcpHTTPWireReader(r)
 	if wire != nil {
 		r = wire
+		h2 = wire.stream.h2
 	}
 	br := bufio.NewReaderSize(r, httpReadBuffer)
-	if wire != nil && p.sniffH2C(br, wire) {
+	if (wire != nil || h2 != nil) && p.sniffHTTP2(br, wire, h2) {
 		return
 	}
 	proto, req := sniffTLS(br, isRequest)

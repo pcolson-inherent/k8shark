@@ -76,6 +76,14 @@ the page. This is a hub lifetime boundary, not the exact interval of missing
 traffic or proof of coverage since startup. The dashboard does not need
 access to `/api/coverage` to show the warning.
 
+Expand **Capture coverage** below the traffic timeline to request the
+cluster-wide coverage samples for the visible histogram. Markers show when
+the hub observed a loss counter increase, a disconnect, or a pause. The
+details list the most recent signals and their source. The traffic filter
+does not narrow the coverage data. A gap between markers does not establish
+continuous capture, and the panel reports when no evidence was retained or
+the response was limited.
+
 `entryBuffer` gives separately timestamped **current** ring occupancy (entry
 count, capacity, serialized bytes and byte budget), even for historical
 queries. It is not a count of evictions and says nothing about which node or

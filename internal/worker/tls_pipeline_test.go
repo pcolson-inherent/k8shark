@@ -10,6 +10,7 @@ import (
 
 	"github.com/pablocolson/k8shark/internal/worker/ebpf"
 	"github.com/pablocolson/k8shark/pkg/api"
+	"golang.org/x/net/http2"
 )
 
 // fakeTLSSource is a canned ebpf.Source: the test pushes TLSRecords directly.
@@ -59,6 +60,56 @@ func (f *fakeTLSSource) Close() error {
 		close(f.ch)
 	}
 	return nil
+}
+
+func TestConsumeTLSHTTP2GRPCTrailers(t *testing.T) {
+	for _, localServer := range []bool{false, true} {
+		name := "client-side"
+		if localServer {
+			name = "server-side"
+		}
+		t.Run(name, func(t *testing.T) {
+			log := discardLogger()
+			s := newSink("", "", "n", log)
+			p := newPipeline(s, "n", "", log)
+			src := newFakeTLSSource()
+
+			clientDir, serverDir := ebpf.TLSDirWrite, ebpf.TLSDirRead
+			if localServer {
+				clientDir, serverDir = serverDir, clientDir
+			}
+			send := func(dir ebpf.TLSDirection, data string) {
+				src.ch <- ebpf.TLSRecord{PID: 1, ConnID: 9, Direction: dir, Data: []byte(data)}
+			}
+			client, server := newH2TestWire(), newH2TestWire()
+			send(serverDir, server.write(server.fr.WriteSettings()))
+			send(clientDir, http2.ClientPreface[:7])
+			send(clientDir, http2.ClientPreface[7:]+client.write(client.fr.WriteSettings()))
+			send(clientDir, client.headers(1, true, true, ":method", "POST", ":scheme", "https",
+				":path", "/example.Widget/Get", "content-type", "application/grpc"))
+			send(serverDir, server.headers(1, false, false, ":status", "200", "content-type", "application/grpc"))
+			send(serverDir, server.headers(1, true, false, "grpc-status", "7"))
+			_ = src.Close()
+			p.consumeTLS(t.Context(), src)
+
+			select {
+			case e := <-s.ch:
+				if e.HTTP2 == nil || e.HTTP2.Outcome != "complete" || e.HTTP2.StreamID != 1 ||
+					e.HTTP2.GRPC == nil || e.HTTP2.GRPC.Service != "example.Widget" || e.HTTP2.GRPC.Method != "Get" ||
+					e.HTTP2.GRPC.Status == nil || *e.HTTP2.GRPC.Status != 7 || e.Status != "error" {
+					t.Fatalf("unexpected gRPC entry: %+v", e)
+				}
+				if !e.LatencyUnknown {
+					t.Fatal("TLS HTTP/2 capture without wire timestamps must leave latency unknown")
+				}
+			default:
+				t.Fatal("no entry for decrypted HTTP/2 stream")
+			}
+			if len(s.ch) != 0 || len(p.h2Slots) != 0 {
+				t.Fatal("extra entries or leaked HTTP/2 decoder slot")
+			}
+		})
+	}
 }
 
 func TestConsumeTLSOrientsAMQPByRecordDirection(t *testing.T) {
