@@ -130,7 +130,7 @@ func TestDecodeEventUnknownFamilyIgnoresAddr(t *testing.T) {
 }
 
 func TestDecodeEventPayloadBoundaries(t *testing.T) {
-	for _, n := range []int{1, 16383, 16384, 16385} {
+	for _, n := range []int{1, 16383, 16384} {
 		raw := make([]byte, eventOffData+n)
 		binary.LittleEndian.PutUint32(raw[eventOffDataLen:], uint32(n))
 		for i := range raw[eventOffData:] {
@@ -142,6 +142,19 @@ func TestDecodeEventPayloadBoundaries(t *testing.T) {
 		}
 		if len(rec.Data) != n || rec.Lagged {
 			t.Errorf("length %d: got data=%d lagged=%v", n, len(rec.Data), rec.Lagged)
+		}
+	}
+}
+
+func TestDecodeEventTruncatedOrOversizedPayloadBecomesKeyedLoss(t *testing.T) {
+	for _, tc := range [][2]int{{4, 3}, {16385, 16385}} {
+		raw := make([]byte, eventOffData+tc[1])
+		binary.LittleEndian.PutUint32(raw[eventOffPID:], 9)
+		binary.LittleEndian.PutUint64(raw[eventOffSSLCtx:], 42)
+		binary.LittleEndian.PutUint32(raw[eventOffDataLen:], uint32(tc[0]))
+		rec, err := decodeEvent(raw)
+		if err != nil || !rec.Lagged || len(rec.Data) != 0 || rec.ConnectionKey() != (TLSConnKey{PID: 9, ConnID: 42}) {
+			t.Fatalf("declared/actual %v did not preserve the loss identity: %+v, %v", tc, rec, err)
 		}
 	}
 }

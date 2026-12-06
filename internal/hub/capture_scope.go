@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 type captureScope struct {
 	mu         sync.Mutex
 	owners     map[netip.Addr]string
+	ips        []netip.Addr // immutable for the generation
 	generation string
 	expires    time.Time
 	namespaces map[string]bool
@@ -116,6 +118,13 @@ func (c *captureScope) publish(owners map[netip.Addr]string, since time.Time) bo
 		var id [16]byte
 		_, _ = rand.Read(id[:])
 		c.generation = hex.EncodeToString(id[:])
+		c.ips = nil
+		if len(owners) > 0 {
+			c.ips = make([]netip.Addr, 0, len(owners))
+			for ip := range owners {
+				c.ips = append(c.ips, ip)
+			}
+		}
 	}
 	c.owners = owners
 	c.expires = since.Add(capturescope.LeaseDuration)
@@ -162,20 +171,20 @@ func (s *Server) handleCaptureScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := s.scope
+	w.Header().Set("Cache-Control", "no-store")
 	c.mu.Lock()
-	remaining := time.Until(c.expires).Milliseconds()
-	reply := capturescope.Snapshot{Generation: c.generation, ValidMillis: remaining}
-	if remaining > 0 {
-		for ip := range c.owners {
-			reply.IPs = append(reply.IPs, ip)
-		}
-	}
+	reply := capturescope.Snapshot{Generation: c.generation, ValidMillis: time.Until(c.expires).Milliseconds(), IPs: c.ips}
 	c.mu.Unlock()
-	if remaining <= 0 {
+	if reply.ValidMillis <= 0 {
 		http.Error(w, "capture scope unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
+	if r.Header.Get(capturescope.GenerationHeader) == reply.Generation {
+		w.Header().Set(capturescope.GenerationHeader, reply.Generation)
+		w.Header().Set(capturescope.LeaseMillisHeader, strconv.FormatInt(reply.ValidMillis, 10))
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(reply)
 }

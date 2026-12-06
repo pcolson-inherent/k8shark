@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -23,8 +24,9 @@ func (l *countedLink) Close() error { l.closes++; return nil }
 
 func TestAttachmentLifecycle(t *testing.T) {
 	s := &linuxSource{cfg: Config{Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, attached: map[string]*attachment{}, grace: time.Minute}
-	static, dynamic := &countedLink{}, &countedLink{}
-	s.staticLinks = []link.Link{static}
+	var active []bool
+	s.cfg.OnActive = func(on bool) { active = append(active, on) }
+	dynamic := &countedLink{}
 	calls := 0
 	attach := func(libTarget) ([]link.Link, error) { calls++; return []link.Link{dynamic}, nil }
 	targets := []libTarget{{devIno: "same", pid: 1}, {devIno: "same", pid: 2}}
@@ -47,15 +49,18 @@ func TestAttachmentLifecycle(t *testing.T) {
 		t.Fatal("incomplete scan detached probes")
 	}
 	s.reconcileAttachments(nil, true, now.Add(3*time.Minute), attach)
-	if dynamic.closes != 1 || len(s.attached) != 0 || static.closes != 0 {
+	if dynamic.closes != 1 || len(s.attached) != 0 {
 		t.Fatal("stale ownership not released precisely")
 	}
 	second := &countedLink{}
 	s.reconcileAttachments(targets, true, now.Add(4*time.Minute), func(libTarget) ([]link.Link, error) { return []link.Link{second}, nil })
 	s.closeAttachments()
 	s.closeAttachments()
-	if dynamic.closes != 1 || second.closes != 1 || static.closes != 1 {
+	if dynamic.closes != 1 || second.closes != 1 {
 		t.Fatal("links were not closed exactly once")
+	}
+	if !slices.Equal(active, []bool{true, false, true, false}) {
+		t.Fatalf("active reported %v, want attach and detach transitions", active)
 	}
 }
 

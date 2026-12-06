@@ -17,4 +17,8 @@ The hub refreshes the complete paginated pod list every five seconds, with a fou
 
 Hub logs report inventory refresh failures and changes in eligible IP count. Worker logs report installed scope sizes and when capture is blocked. `captureLive` on the worker status still reports the AF_PACKET source, including while its scope admits zero packets.
 
+An unexpired worker scope can renew the same inventory generation without
+downloading the IP list again. A new generation always requires a full
+snapshot; unavailable or expired inventory cannot be renewed.
+
 Targeted mode requires AF_PACKET alone. Helm rejects worker demo, eBPF TLS and Hubble together with targeting. Worker CLI rejects demo, pcap replay and eBPF TLS. Hub CLI rejects Hubble and isolation demo. Hub pcap export remains available for retained entries. Worker scope is observability configuration and grants no namespace access control. Traffic involving a selected pod may still include peers outside the target namespaces, and the kernel ring can still see traffic that the worker discards.

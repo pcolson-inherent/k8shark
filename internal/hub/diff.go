@@ -114,15 +114,17 @@ func (s *Server) handleTrafficDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := s.cachedAgg("traffic-diff:"+r.URL.RequestURI(), func() ([]byte, error) {
+	ctx := r.Context()
+	key := aggregateKey(r, "groupBy", "rank", "limit", "minCount", "filter", "lookback", "baselineSince", "baselineUntil", "currentSince", "currentUntil")
+	body, err := s.cachedAgg(ctx, key, func() ([]byte, error) {
 		entries := s.store.snapshotEntries(s.store.capacity)
-		res := compareTraffic(entries, pred, windows, groupBy, rank, int64(minCount))
+		res := compareTraffic(entries, whileActive(ctx, pred), windows, groupBy, rank, int64(minCount))
 		res.Truncated = res.TotalGroups > limit
 		res.Groups = res.Groups[:min(res.TotalGroups, limit)]
 		return json.Marshal(res)
 	})
 	if err != nil {
-		http.Error(w, "encode traffic diff: "+err.Error(), http.StatusInternalServerError)
+		writeAggregateError(w, r, "traffic diff", err)
 		return
 	}
 	writeCachedJSON(w, body)

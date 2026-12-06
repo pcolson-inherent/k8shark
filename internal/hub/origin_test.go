@@ -10,6 +10,7 @@ package hub
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -69,8 +70,13 @@ func TestCORSAllowOriginList(t *testing.T) {
 	star := New(discardLogger(), Options{AllowedOrigins: []string{"*"}})
 	ts2 := httptest.NewServer(star.handler())
 	defer ts2.Close()
-	if acao := corsGet(t, ts2.URL, "http://anything.example"); acao != "http://anything.example" {
-		t.Errorf("wildcard ACAO = %q, want echoed origin", acao)
+	if acao := corsGet(t, ts2.URL, "http://anything.example"); acao != "" {
+		t.Errorf("wildcard ACAO = %q, want none", acao)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := star.Run(ctx, "127.0.0.1:0"); err == nil || !strings.Contains(err.Error(), "wildcard browser origins") {
+		t.Fatalf("want explicit wildcard configuration error, got %v", err)
 	}
 }
 

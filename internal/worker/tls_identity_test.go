@@ -34,6 +34,20 @@ func TestConsumeTLSSeparatesProcessesSharingSSLPointer(t *testing.T) {
 	}
 }
 
+func TestConsumeTLSSeparatesConnectionsSharingLowPointerBits(t *testing.T) {
+	p, src := startTLSIdentityPipeline(t, 4)
+	first := ebpf.TLSRecord{PID: 101, TID: 7, ConnID: 42}
+	second := first
+	second.ConnID += 1 << 16
+	sendTLSIdentityRecord(src, first, ebpf.TLSDirWrite, "GET /first HTTP/1.1\r\nHost: test\r\n\r\n")
+	sendTLSIdentityRecord(src, second, ebpf.TLSDirWrite, "GET /second HTTP/1.1\r\nHost: test\r\n\r\n")
+	waitTLSIdentity(t, "both requests parsed", func() bool { return tlsIdentityPending(p) == 2 })
+	sendTLSIdentityRecord(src, second, ebpf.TLSDirRead, "HTTP/1.1 202 Accepted\r\nContent-Length: 1\r\n\r\nB")
+	assertTLSIdentityEntry(t, nextTLSIdentityEntry(t, p.sink), first.PID, "/second", 202, "B")
+	sendTLSIdentityRecord(src, first, ebpf.TLSDirRead, "HTTP/1.1 201 Created\r\nContent-Length: 1\r\n\r\nA")
+	assertTLSIdentityEntry(t, nextTLSIdentityEntry(t, p.sink), first.PID, "/first", 201, "A")
+}
+
 func TestConsumeTLSLaggedIsolatesProcessesSharingSSLPointer(t *testing.T) {
 	for _, laggedPID := range []uint32{101, 0} {
 		t.Run(fmt.Sprintf("lagged_pid_%d", laggedPID), func(t *testing.T) {
@@ -56,11 +70,12 @@ func TestConsumeTLSLaggedIsolatesProcessesSharingSSLPointer(t *testing.T) {
 				t.Fatal("one tombstone truncated more than one process")
 			}
 
-			// A new record for the truncated identity must start a fresh stream.
+			// A later record for the truncated identity must not start a fresh stream.
 			sendTLSIdentityRecord(src, lagged, ebpf.TLSDirWrite, "GET /fresh HTTP/1.1\r\nHost: fresh\r\n\r\n")
-			waitTLSIdentity(t, "fresh request parsed", func() bool { return tlsIdentityPending(p) == 1 })
 			sendTLSIdentityRecord(src, lagged, ebpf.TLSDirRead, "HTTP/1.1 201 Created\r\nContent-Length: 1\r\n\r\nF")
-			assertTLSIdentityEntry(t, nextTLSIdentityEntry(t, p.sink), lagged.PID, "/fresh", 201, "F")
+			sendTLSIdentityRecord(src, healthy, ebpf.TLSDirWrite, "GET /next HTTP/1.1\r\nHost: next\r\n\r\n")
+			sendTLSIdentityRecord(src, healthy, ebpf.TLSDirRead, "HTTP/1.1 204 No Content\r\n\r\n")
+			assertTLSIdentityEntry(t, nextTLSIdentityEntry(t, p.sink), healthy.PID, "/next", 204, "")
 		})
 	}
 }

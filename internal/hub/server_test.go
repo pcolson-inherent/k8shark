@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -60,6 +61,63 @@ func TestHandleMetrics(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics output missing %q\n%s", want, body)
 		}
+	}
+}
+
+func TestWorkerMetricsUsePrometheusLabelEscapes(t *testing.T) {
+	s := New(slog.Default(), Options{})
+	s.workerUpdate("node-\u00e9\t\n\"\\", func(wi *workerInfo) { wi.Connected = true })
+	w := httptest.NewRecorder()
+	s.handleMetrics(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	want := "k8shark_worker_connected{node=\"node-\u00e9\t\\n\\\"\\\\\"} 1\n"
+	if !strings.Contains(w.Body.String(), want) {
+		t.Fatalf("metrics missing line %q", want)
+	}
+}
+
+func TestBroadcastBoundsPendingBacklog(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		size int
+		want int
+	}{
+		{"entries", 2, broadcastPendingLimit},
+		{"bytes", 1 << 20, broadcastPendingBytes >> 20},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{}
+			s.frontCount.Store(1)
+			s.flushMu.Lock()
+			defer s.flushMu.Unlock()
+			e, raw := &api.Entry{}, make([]byte, tt.size)
+			for i := 0; i < tt.want+1; i++ {
+				s.broadcast(e, raw)
+			}
+			if got, dropped := len(s.pending), atomic.LoadInt64(&s.broadcastDropped); got != tt.want || dropped != 1 {
+				t.Fatalf("queued=%d dropped=%d, want queued=%d dropped=1", got, dropped, tt.want)
+			}
+		})
+	}
+}
+
+func TestFrontClientsShareQueueBudget(t *testing.T) {
+	var shared atomic.Int64
+	frame := make([]byte, frontQueueBytes)
+	clients := make([]*frontClient, frontSharedQueueBytes/frontQueueBytes)
+	for i := range clients {
+		c := &frontClient{send: make(chan []byte, 1), sharedBytes: &shared}
+		if !c.trySend(frame) {
+			t.Fatalf("shared budget rejected client %d", i)
+		}
+		clients[i] = c
+	}
+	waiting := &frontClient{send: make(chan []byte, 1), sharedBytes: &shared}
+	if waiting.trySend(frame) || waiting.queuedBytes.Load() != 0 || shared.Load() != frontSharedQueueBytes {
+		t.Fatal("rejected send did not preserve the queue reservations")
+	}
+	clients[0].release(len(<-clients[0].send))
+	if !waiting.trySend(frame) {
+		t.Fatal("released bytes were not available to another client")
 	}
 }
 
@@ -153,6 +211,8 @@ func TestTimeQueryRejectsUnserializableUnixSeconds(t *testing.T) {
 
 func TestPolicyInventoryKeepsLastCompleteSnapshot(t *testing.T) {
 	var fail atomic.Bool
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
 	kube := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/networkpolicies"):
@@ -160,32 +220,53 @@ func TestPolicyInventoryKeepsLastCompleteSnapshot(t *testing.T) {
 				http.Error(w, "unavailable", http.StatusServiceUnavailable)
 				return
 			}
+			started <- struct{}{}
+			<-release
 			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"keep","namespace":"shop"}}]}`)
 		default:
 			_, _ = io.WriteString(w, `{"items":[]}`)
 		}
 	}))
 	defer kube.Close()
+	defer unblock()
 	s := New(discardLogger(), Options{})
 	s.policies.resolve = &resolver{api: kube.URL, client: kube.Client(), log: discardLogger()}
-	get := func(canceled bool) (int, string) {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "/api/policies", nil)
-		if canceled {
-			ctx, cancel := context.WithCancel(req.Context())
-			cancel()
-			req = req.WithContext(ctx)
-		}
+	get := func(ctx context.Context) (int, string) {
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/policies", nil)
 		rec := httptest.NewRecorder()
 		s.handler().ServeHTTP(rec, req)
 		return rec.Code, rec.Body.String()
 	}
-	if code, body := get(true); code != http.StatusOK || !strings.Contains(body, `"name":"keep"`) {
-		t.Errorf("canceled client prevented refresh: %d %s", code, body)
+	clientCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	returned := make(chan string, 1)
+	go func() {
+		_, body := get(clientCtx)
+		returned <- body
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inventory refresh did not start")
 	}
+	cancel()
+	select {
+	case body := <-returned:
+		if body != "" {
+			t.Errorf("canceled client received %q", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled client did not stop waiting for the inventory")
+	}
+	unblock()
+	if code, body := get(t.Context()); code != http.StatusOK || !strings.Contains(body, `"name":"keep"`) {
+		t.Fatalf("canceled client interrupted shared refresh: %d %s", code, body)
+	}
+	s.policies.invMu.Lock()
 	s.policies.invAt = time.Time{}
+	s.policies.invMu.Unlock()
 	fail.Store(true)
-	if code, body := get(false); code != http.StatusOK || !strings.Contains(body, `"name":"keep"`) || !strings.Contains(body, `"inventoryError"`) {
+	if code, body := get(t.Context()); code != http.StatusOK || !strings.Contains(body, `"name":"keep"`) || !strings.Contains(body, `"inventoryError"`) {
 		t.Errorf("failed refresh must serve last complete inventory with error: %d %s", code, body)
 	}
 }

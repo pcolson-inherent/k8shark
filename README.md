@@ -39,7 +39,7 @@ A single Go binary provides three roles, selected by sub-command:
 
 ## Capabilities
 
-- **Packet capture and replay.** Linux workers use AF_PACKET and TCP reassembly. Plaintext dissection covers HTTP/1.x and WebSocket, DNS over UDP/TCP, Redis/Valkey, Memcached text, PostgreSQL, MySQL/MariaDB, MongoDB, Kafka and AMQP 0-9-1, alongside generic TCP/UDP and ICMP. Memcached retains command and outcome metadata, counts and sizes. Kafka distinguishes decoded errors and successes from partial or unknown outcomes. Pairing gaps are surfaced in entries. See the [protocol inventory](AGENTS.md#protocols--dispatch).
+- **Packet capture and replay.** Linux workers use AF_PACKET and TCP reassembly. Plaintext dissection covers HTTP/1.x and WebSocket, DNS over UDP/TCP, Redis/Valkey, Memcached text, PostgreSQL, MySQL/MariaDB, MongoDB, Kafka and AMQP 0-9-1, alongside generic TCP/UDP and ICMP. Reassembly reserves both directions at the opening SYN, up to 2,048 connections per worker. Connections already in progress or over the limit retain L4 metadata without raw payload; rejected opening SYNs are logged. Memcached retains command and outcome metadata, counts and sizes. Kafka distinguishes decoded errors and successes from partial or unknown outcomes. Pairing gaps are surfaced in entries. See the [protocol inventory](AGENTS.md#protocols--dispatch).
 - **Plaintext HTTP/2 + gRPC** — h2c prior knowledge over packet capture or pcap replay. Filter with
   `http.version == "HTTP/2.0"` and [`grpc.status`, `grpc.service`, `grpc.method`, or `http2.outcome`](docs/ifl.md#http2-and-grpc).
   Captures method, authority, path (without query), HTTP status, and terminal gRPC status, including
@@ -57,7 +57,7 @@ A single Go binary provides three roles, selected by sub-command:
   64 in-flight streams per connection, 256 active HTTP/2 decoders, and 8,192 candidate TCP bindings.
   Pending HTTP/2 streams share `--pending-budget-bytes` with other protocols; exhausting it stops
   decoding that connection and emits outstanding requests as incomplete.
-- **Optional TLS capture.** OpenSSL/BoringSSL uprobes read plaintext in-process. The TLS path recognizes HTTP/1.x (including WebSocket upgrades), PostgreSQL, RESP and AMQP 0-9-1. Go TLS and Java JSSE hooks are unavailable.
+- **Optional TLS capture.** OpenSSL/BoringSSL uprobes read plaintext in-process. The TLS path recognizes HTTP/1.x (including WebSocket upgrades), PostgreSQL, RESP and AMQP 0-9-1. Endpoints are synthetic: a thread's last-used TCP socket isn't proof of an SSL object's peer. Workers report TLS capture active only with attached uprobes. A loss that cannot be attributed to one SSL object stops TLS capture until restart; AF_PACKET is unaffected. Go TLS and Java JSSE hooks are unavailable.
 - **Traffic queries.** IFL filters run on the hub for live traffic and REST queries. The dashboard shares filters and time scope across incident views. HTTP packet capture and replay expose upload, wait and download timing and body completeness. Decrypted HTTP uses parser timing. See the [IFL reference](docs/ifl.md).
 
   ```text
@@ -67,7 +67,7 @@ A single Go binary provides three roles, selected by sub-command:
   "checkout"
   ```
 
-- **Exports.** Dashboard JSON retrieves full details where retained and marks missing details as compact. CSV contains summary columns. PCAP export generates synthetic packets from entries. For continuous export, opt in to rotating JSONL or batched webhooks. Workers can separately replay an existing PCAP offline.
+- **Exports.** Dashboard JSON retrieves full details where retained and marks missing details as compact. CSV contains summary columns. PCAP export generates synthetic packets from entries. Continuous export supports private, rotating JSONL files or batched HTTPS webhooks without redirects (HTTP only to a literal loopback address). Workers can separately replay an existing PCAP offline.
 - **Integrations.** The hub exposes health, Prometheus metrics and recent traffic queries. MCP runs over stdio and includes read tools for verdicts, HTTP comparison and capture status, the `investigate_incident` prompt, and IFL and entry resources. Optional CrowdSec AppSec mirroring adds detection verdicts to HTTP entries. See the [MCP guide](docs/mcp.md) and [AppSec guide](docs/crowdsec-appsec.md).
 
 For observed HTTP 5xx responses, the dashboard offers [Explain this error](docs/error-explanation.md).

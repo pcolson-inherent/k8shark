@@ -57,11 +57,12 @@ type policyStats struct {
 	refs     map[string]api.PolicyRef
 	bytes    int
 
-	invMu   sync.Mutex
-	invAt   time.Time
-	inv     []PolicyRow
-	invErr  string
-	resolve *resolver
+	invMu      sync.Mutex
+	invAt      time.Time
+	inv        []PolicyRow
+	invErr     string
+	invRefresh chan struct{}
+	resolve    *resolver
 }
 
 func newPolicyStats(r *resolver) *policyStats {
@@ -171,15 +172,37 @@ func renderSelector(labels map[string]string) string {
 
 // inventory lists CNPs, CCNPs and Kubernetes NetworkPolicies (Cilium enforces
 // those too), cached for policyInventoryTTL.
-func (p *policyStats) inventory(ctx context.Context) ([]PolicyRow, string) {
-	p.invMu.Lock()
-	defer p.invMu.Unlock()
-	if !p.invAt.IsZero() && time.Since(p.invAt) < policyInventoryTTL {
-		return p.inv, p.invErr
+func (p *policyStats) inventory(ctx, serverCtx context.Context) ([]PolicyRow, string) {
+	if err := ctx.Err(); err != nil {
+		return nil, err.Error()
 	}
 	if p.resolve == nil || !p.resolve.enabled() {
 		return nil, "kubernetes access is unavailable (not running in-cluster): policy inventory disabled"
 	}
+	p.invMu.Lock()
+	if !p.invAt.IsZero() && time.Since(p.invAt) < policyInventoryTTL {
+		rows, err := p.inv, p.invErr
+		p.invMu.Unlock()
+		return rows, err
+	}
+	if p.invRefresh == nil {
+		p.invRefresh = make(chan struct{})
+		go p.refreshInventory(serverCtx)
+	}
+	done := p.invRefresh
+	p.invMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err().Error()
+	case <-done:
+		p.invMu.Lock()
+		defer p.invMu.Unlock()
+		return p.inv, p.invErr
+	}
+}
+
+// A caller can stop waiting without canceling the refresh shared by all viewers.
+func (p *policyStats) refreshInventory(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, policyInventoryTimeout)
 	defer cancel()
 	var rows []PolicyRow
@@ -254,17 +277,23 @@ func (p *policyStats) inventory(ctx context.Context) ([]PolicyRow, string) {
 			break
 		}
 	}
+	p.invMu.Lock()
+	defer p.invMu.Unlock()
 	if len(errs) == 0 {
 		p.inv = rows
 	}
 	p.invErr, p.invAt = strings.Join(errs, "; "), time.Now()
-	return p.inv, p.invErr
+	close(p.invRefresh)
+	p.invRefresh = nil
 }
 
 // rows joins the inventory with the counters. Hubble's PolicyRef.Kind is the
 // same string as the inventory kinds; a ref without kind matches by key.
-func (p *policyStats) rows(ctx context.Context) ([]PolicyRow, string) {
-	inv, invErr := p.inventory(ctx)
+func (p *policyStats) rows(ctx, serverCtx context.Context) ([]PolicyRow, string) {
+	inv, invErr := p.inventory(ctx, serverCtx)
+	if ctx.Err() != nil {
+		return nil, invErr
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]PolicyRow, 0, len(inv)+len(p.counters))
@@ -309,7 +338,10 @@ func (s *Server) handlePolicies(ctx context.Context, w http.ResponseWriter, r *h
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	rows, invErr := s.policies.rows(ctx)
+	rows, invErr := s.policies.rows(r.Context(), ctx)
+	if r.Context().Err() != nil {
+		return
+	}
 	writeJSON(w, struct {
 		Hubble         hubbleStatus `json:"hubble"`
 		InventoryError string       `json:"inventoryError,omitempty"`

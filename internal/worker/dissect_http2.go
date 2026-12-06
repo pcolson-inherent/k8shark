@@ -111,9 +111,14 @@ func (d *h2Direction) finish() {
 	}
 	if (c.ended[0] && c.ended[1]) || c.sealedSolo.Load() {
 		c.clearStreamsLocked()
-		if c.reserved {
-			<-c.p.h2Slots
-		}
+		c.releaseSlotLocked()
+	}
+}
+
+func (c *h2Pair) releaseSlotLocked() {
+	if c.reserved {
+		<-c.p.h2Slots
+		c.reserved = false
 	}
 }
 
@@ -165,6 +170,7 @@ func (c *h2Pair) stopLocked(reason string) {
 		}
 	}
 	c.clearStreamsLocked()
+	c.releaseSlotLocked()
 }
 
 func (p *pipeline) sniffH2C(br *bufio.Reader, wire *httpWireReader) bool {

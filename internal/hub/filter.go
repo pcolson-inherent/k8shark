@@ -24,6 +24,8 @@ const (
 	// a pathological expression can't overflow the goroutine stack and crash the
 	// hub.
 	maxFilterDepth = 64
+	// Each bare term builds and searches the entry's full-text projection.
+	maxFulltextTerms = 16
 	// maxInListLen bounds how many literals an "in (...)" list may hold.
 	maxInListLen = 64
 	// maxRegexLen bounds a "matches" operator's pattern length. RE2 (Go's
@@ -183,10 +185,11 @@ func lex(s string) ([]token, error) {
 // --- parser (recursive descent) --------------------------------------------
 
 type parser struct {
-	crossing bool // evaluate the whole expression against one crossing at a time
-	toks     []token
-	pos      int
-	depth    int // recursion depth guard (nested parens / chained "not")
+	crossing      bool // evaluate the whole expression against one crossing at a time
+	toks          []token
+	pos           int
+	depth         int // recursion depth guard (nested parens / chained "not")
+	fulltextTerms int
 }
 
 func (p *parser) cur() token {
@@ -267,21 +270,26 @@ func (p *parser) parsePrimary() (Predicate, error) {
 		p.pos++
 		return inner, nil
 	case tString, tNumber:
-		// bare literal -> full-text match
-		p.pos++
-		needle := strings.ToLower(t.val)
-		return func(e *api.Entry) bool { return strings.Contains(fulltext(e), needle) }, nil
+		return p.parseFulltext(t.val)
 	case tIdent:
 		// Either "field op value" or a bare token (full-text).
 		if p.pos+1 < len(p.toks) && p.toks[p.pos+1].kind == tOp {
 			return p.parseComparison()
 		}
-		p.pos++
-		needle := strings.ToLower(t.val)
-		return func(e *api.Entry) bool { return strings.Contains(fulltext(e), needle) }, nil
+		return p.parseFulltext(t.val)
 	default:
 		return nil, fmt.Errorf("unexpected token %q", t.val)
 	}
+}
+
+func (p *parser) parseFulltext(term string) (Predicate, error) {
+	p.pos++
+	p.fulltextTerms++
+	if p.fulltextTerms > maxFulltextTerms {
+		return nil, fmt.Errorf("too many full-text terms (max %d); use field comparisons", maxFulltextTerms)
+	}
+	needle := strings.ToLower(term)
+	return func(e *api.Entry) bool { return strings.Contains(fulltext(e), needle) }, nil
 }
 
 func (p *parser) parseComparison() (Predicate, error) {

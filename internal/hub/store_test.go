@@ -35,6 +35,19 @@ func TestStoreGetByID(t *testing.T) {
 	}
 }
 
+func TestStoreGroupsUnrecognizedStatLabels(t *testing.T) {
+	s := newStore(2)
+	for i := range 12 {
+		s.add(&api.Entry{Protocol: api.Protocol(fmt.Sprintf("fixture-%d", i)), Status: fmt.Sprintf("status-%d", i)})
+	}
+	s.add(&api.Entry{Protocol: api.ProtocolHTTP, Status: "error"})
+	st := s.stats(0)
+	if len(st.ByProtocol) != 2 || st.ByProtocol["other"] != 12 || st.ByProtocol["http"] != 1 ||
+		len(st.ByStatus) != 2 || st.ByStatus["other"] != 12 || st.ByStatus["error"] != 1 {
+		t.Fatalf("unexpected counters: protocols=%v statuses=%v", st.ByProtocol, st.ByStatus)
+	}
+}
+
 func TestStoreRecentBefore(t *testing.T) {
 	s := newStore(10)
 	for i := 0; i < 5; i++ {

@@ -654,9 +654,12 @@ type tcpStreamFactory struct {
 	p             *pipeline
 	liveStreams   *atomic.Int64
 	streamCreates *atomic.Uint64
+	admission     *tcpAdmission
 }
 
 func (f *tcpStreamFactory) New(netFlow, transport gopacket.Flow) tcpassembly.Stream {
+	key := tcpDirectionKey{netFlow, transport}
+	f.admission.start(key)
 	if f.liveStreams != nil {
 		f.liveStreams.Add(1)
 	}
@@ -665,16 +668,33 @@ func (f *tcpStreamFactory) New(netFlow, transport gopacket.Flow) tcpassembly.Str
 	}
 	stream := &trackedTCPStream{
 		batches: make(chan []tcpassembly.Reassembly),
-		done:    make(chan struct{}), liveStreams: f.liveStreams,
-		h2: f.p.trackH2Direction(connIDFromFlows(netFlow, transport)),
+		done:    make(chan struct{}),
+		h2:      f.p.trackH2Direction(connIDFromFlows(netFlow, transport)),
 	}
 	p := f.p
-	if p.sink.scope == nil {
-		go p.consumeStream(netFlow, transport, stream)
-	} else {
-		p.scopeReaders.Go(func() { p.consumeStream(netFlow, transport, stream) })
+	parsed := make(chan struct{})
+	p.scopeReaders.Go(func() {
+		defer close(parsed)
+		p.consumeStream(netFlow, transport, stream)
+	})
+	return &admittedTCPStream{trackedTCPStream: stream, parsed: parsed, factory: f, key: key}
+}
+
+type admittedTCPStream struct {
+	*trackedTCPStream
+	parsed  <-chan struct{}
+	factory *tcpStreamFactory
+	key     tcpDirectionKey
+}
+
+func (s *admittedTCPStream) ReassemblyComplete() {
+	s.trackedTCPStream.ReassemblyComplete()
+	// Do not reuse the slot while its dissector still owns parser or pairing state.
+	<-s.parsed
+	s.factory.admission.complete(s.key)
+	if s.factory.liveStreams != nil {
+		s.factory.liveStreams.Add(-1)
 	}
-	return stream
 }
 
 // consumeStream routes one direction of an AF_PACKET-discovered TCP connection
@@ -868,11 +888,10 @@ func (p *pipeline) consumeHTTPID(c connID, r io.Reader) {
 
 func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireReader, sniff *bufio.Reader) {
 	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolHTTP, true))
-	br := bufio.NewReaderSize(r, httpReadBuffer)
-	// With raw capture disabled NewReaderSize may reuse the sniff reader.
-	if br == sniff {
-		sniff = nil
-	}
+	// The head budget sits below br, so br never aliases the sniff reader;
+	// wire.boundary accounts for bytes buffered in both.
+	lim := newHTTPHeadLimiter(r)
+	br := bufio.NewReaderSize(lim, httpReadBuffer)
 	timingSource := "parser"
 	if wire != nil {
 		timingSource = "capture"
@@ -888,6 +907,7 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 		// Server -> client: a stream of responses.
 		flow := c.responseFlow(api.ProtocolHTTP)
 		for {
+			lim.arm(br.Buffered())
 			if _, err := br.Peek(1); err != nil {
 				return
 			}
@@ -901,8 +921,12 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 			method, unsynced := p.peekPendingMethod(key)
 			resp, err := http.ReadResponse(br, &http.Request{Method: method})
 			if err != nil {
+				if lim.exceeded {
+					lim.abandon(br)
+				}
 				return
 			}
+			lim.disarm()
 			if isInterimStatus(resp.StatusCode) {
 				// 1xx informational responses (100 Continue, 103 Early
 				// Hints, ...) precede the real response to the same
@@ -971,14 +995,20 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 	// Client -> server: a stream of requests.
 	src, dst := c.endpoints()
 	for {
+		lim.arm(br.Buffered())
 		if _, err := br.Peek(1); err != nil {
 			return
 		}
 		wireStart := wire.boundary(br, sniff, false)
 		req, err := http.ReadRequest(br)
+		if err != nil && lim.exceeded {
+			lim.abandon(br)
+			return
+		}
 		if err != nil || (req.Method == "PRI" && req.RequestURI == "*" && req.Proto == "HTTP/2.0") {
 			return
 		}
+		lim.disarm()
 		// L7-dissected: don't also emit a generic L4 flow for this conn.
 		//
 		// Deliberately per request, not latched in a local "already flagged"
@@ -995,18 +1025,19 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 		// recurring bogus entries it prevents.
 		p.markL7(key)
 		ct := req.Header.Get("Content-Type")
+		target, query := requestTarget(req, p.redactHeaders)
 		// Reserve the pending slot *before* reading the body — see
 		// reserveRequest. Once readHTTPBody has to ask the reassembler for more
 		// bytes, the response direction can overtake this goroutine, and a
 		// response that finds nothing pending is dropped outright.
 		pr := p.reserveRequest(key, api.Payload{
 			Method:      req.Method,
-			Path:        redactedRequestURI(req.URL, p.redactHeaders),
+			Path:        target,
 			Host:        req.Host,
 			Headers:     p.flattenHeaders(req.Header),
 			ContentType: ct,
-			HTTP:        &api.HTTPDetail{Version: req.Proto, ContentType: ct, Query: parseQuery(req.URL, p.redactHeaders), TimingSource: timingSource, TransferEncoding: req.TransferEncoding},
-			Summary:     req.Method + " " + redactedRequestURI(req.URL, p.redactHeaders),
+			HTTP:        &api.HTTPDetail{Version: req.Proto, ContentType: ct, Query: query, TimingSource: timingSource, TransferEncoding: req.TransferEncoding},
+			Summary:     req.Method + " " + target,
 		}, src, dst, wireStart)
 		body := p.readHTTPBody(req.Body, req.Header.Get("Content-Encoding"), false)
 		// rawOf is read here rather than at reserve time so the Raw view still
@@ -1961,6 +1992,7 @@ var sensitiveQueryParams = map[string]bool{
 	"apikey":        true,
 	"auth":          true,
 	"client_secret": true,
+	"id_token":      true,
 	"password":      true,
 	"refresh_token": true,
 	"secret":        true,
@@ -1968,6 +2000,22 @@ var sensitiveQueryParams = map[string]bool{
 	"sig":           true,
 	"signature":     true,
 	"token":         true,
+}
+
+func requestTarget(req *http.Request, redact bool) (string, map[string]string) {
+	u := req.URL
+	if redact {
+		if i := strings.IndexByte(req.RequestURI, '#'); i >= 0 {
+			// A literal fragment isn't valid on the wire. net/http may accept
+			// it as path or query text, hiding the delimiter from redaction.
+			var err error
+			u, err = url.ParseRequestURI(req.RequestURI[:i])
+			if err != nil {
+				return redactedValue, nil
+			}
+		}
+	}
+	return redactedRequestURI(u, redact), parseQuery(u, redact)
 }
 
 // parseQuery renders a URL's query parameters as a flat map (nil if none),
@@ -1985,7 +2033,7 @@ func parseQuery(u *url.URL, redact bool) map[string]string {
 	}
 	out := make(map[string]string, len(q))
 	for k, v := range q {
-		if redact && sensitiveQueryParams[strings.ToLower(k)] {
+		if redact && sensitiveParamName(k) {
 			out[k] = redactedValue
 			continue
 		}
@@ -2001,25 +2049,33 @@ func parseQuery(u *url.URL, redact bool) map[string]string {
 // original RequestURI() when nothing needed scrubbing, since re-encoding an
 // untouched query string (net/url.Values.Encode sorts keys and re-escapes)
 // would otherwise change formatting for no reason.
+//
+// The final redactSensitiveSpans pass keeps the target in step with the Raw
+// view (scrubHTTPRaw): `;name=value` path parameters and names the raw
+// scrubber treats as malformed are hidden in both.
 func redactedRequestURI(u *url.URL, redact bool) string {
-	if !redact || u.RawQuery == "" {
+	if !redact {
 		return u.RequestURI()
+	}
+	if u.RawQuery == "" {
+		return redactSensitiveSpans(u.RequestURI())
 	}
 	q, err := url.ParseQuery(u.RawQuery)
 	changed := err != nil // malformed input must never fall back to the raw URI
 	for k := range q {
-		if sensitiveQueryParams[strings.ToLower(k)] {
+		if sensitiveParamName(k) {
 			q[k] = []string{redactedValue}
 			changed = true
 		}
 	}
 	if !changed {
-		return u.RequestURI()
+		return redactSensitiveSpans(u.RequestURI())
 	}
 	path := u.EscapedPath()
 	if path == "" {
 		path = "/"
 	}
+	path = redactSensitiveSpans(path)
 	if err != nil {
 		return path + "?" + url.QueryEscape(redactedValue)
 	}
@@ -2051,7 +2107,14 @@ func (p *pipeline) flattenHeaders(h http.Header) map[string]string {
 			out[lk] = redactedValue
 			continue
 		}
-		out[lk] = strings.Join(v, ", ")
+		val := strings.Join(v, ", ")
+		if p.redactHeaders {
+			// Same spans scrubHTTPRaw masks in the Raw view: credential query
+			// or fragment parameters and URL userinfo in Location, Referer,
+			// Refresh, forwarded-URI headers and the like.
+			val = redactSensitiveSpans(val)
+		}
+		out[lk] = val
 	}
 	return out
 }

@@ -61,6 +61,7 @@ type flowState struct {
 	// how much payload was actually seen, for the truncated flag.
 	rawBuf   []byte
 	rawTotal int
+	noRaw    bool
 
 	// Last payload-bearing segment seen per direction, for CAP-8 same-packet
 	// dedup (see dedupWindow) — AF_PACKET on the "any" interface can observe
@@ -249,6 +250,10 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 		f.src, f.dst, f.firstSeen = nf.src, nf.dst, ts
 		f.clientNetEP, f.clientTrEP = nf.clientNetEP, nf.clientTrEP
 	}
+	if meta.noPayload && !f.noRaw {
+		f.noRaw = true
+		f.rawBuf, f.rawTotal = nil, 0
+	}
 
 	// Per-direction accounting. The flow is oriented client->server by newFlow,
 	// so a packet whose (netFlow.Src, transport.Src) equals the recorded client
@@ -285,7 +290,9 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 	f.lastSeen = ts
 	f.packets++
 	f.bytes += int64(length)
-	f.captureRaw(tcp.Payload, p.rawCap)
+	if !f.noRaw {
+		f.captureRaw(tcp.Payload, p.rawCap)
+	}
 
 	// Copy the L3 header fields once (from whichever direction is seen first).
 	// Rendering happens here, inside the "not filled in yet" guards and after

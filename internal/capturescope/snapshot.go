@@ -7,12 +7,14 @@ import (
 )
 
 const (
-	LeaseDuration    = 15 * time.Second
-	Path             = "/ws/worker/scope"
-	MaxPods          = 50000
-	MaxIPs           = 100000
-	WorkerHeader     = "X-K8shark-Targeted-Capture"
-	MaxResponseBytes = 8 << 20
+	LeaseDuration     = 15 * time.Second
+	Path              = "/ws/worker/scope"
+	MaxPods           = 50000
+	MaxIPs            = 100000
+	WorkerHeader      = "X-K8shark-Targeted-Capture"
+	MaxResponseBytes  = 8 << 20
+	GenerationHeader  = "X-K8shark-Scope-Generation"
+	LeaseMillisHeader = "X-K8shark-Scope-Lease-Millis"
 )
 
 // Snapshot authorizes only the listed IPs for the remaining lease duration.

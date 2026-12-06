@@ -123,9 +123,15 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		}
 		s.scope = scope
 	}
-	ctx, stopCapture := context.WithCancel(ctx)
+	captureCtx, stopCapture := context.WithCancel(context.WithoutCancel(ctx))
+	var scopeDone <-chan struct{}
 	if s.scope != nil {
-		go s.scope.run(ctx, s)
+		done := make(chan struct{})
+		scopeDone = done
+		go func() {
+			defer close(done)
+			s.scope.run(captureCtx, s)
+		}()
 	}
 	sinkCtx, stopSink := context.WithCancel(context.WithoutCancel(ctx))
 	sinkDone := make(chan struct{})
@@ -133,17 +139,58 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		defer close(sinkDone)
 		s.run(sinkCtx)
 	}()
-	defer func() {
-		stopCapture()
-		stopSink()
-		<-sinkDone
+	captureDone := make(chan error, 1)
+	captureFailed := make(chan error, 1)
+	go func() {
+		captureDone <- runCaptureSources(captureCtx, log, opts, s, captureFailed)
 	}()
 
-	stop := ctx.Done()
+	var err error
+	select {
+	case <-ctx.Done():
+	case err = <-captureDone:
+		captureDone = nil
+	case err = <-captureFailed:
+	}
+	shutdownBy := time.Now().Add(sinkDrainTimeout)
+	s.shutdownBy.Store(&shutdownBy)
+	if s.scope != nil {
+		s.closeScope()
+	}
+	stopCapture()
+	producerTimeout := time.NewTimer(time.Until(shutdownBy.Add(-sinkDrainTimeout / 2)))
+	waiting := true
+	for waiting && (captureDone != nil || scopeDone != nil) {
+		select {
+		case captureErr := <-captureDone:
+			if err == nil {
+				err = captureErr
+			}
+			captureDone = nil
+		case <-scopeDone:
+			scopeDone = nil
+		case <-producerTimeout.C:
+			log.Warn("capture producers exceeded shutdown budget")
+			waiting = false
+		}
+	}
+	producerTimeout.Stop()
+	s.stopEnqueue.Store(true)
+	stopSink()
+	timer := time.NewTimer(time.Until(shutdownBy))
+	defer timer.Stop()
+	select {
+	case <-sinkDone:
+	case <-timer.C:
+		log.Warn("hub sink exceeded shutdown budget")
+	}
+	return err
+}
 
+func runCaptureSources(ctx context.Context, log *slog.Logger, opts Options, s *sink, captureFailed chan<- error) error {
 	if opts.Demo {
 		log.Info("worker started (demo mode)", "node", opts.Node, "rps", opts.DemoRPS)
-		runDemo(s, opts.Node, opts.NodeIP, opts.DemoRPS, stop)
+		runDemo(s, opts.Node, opts.NodeIP, opts.DemoRPS, ctx.Done())
 		return nil
 	}
 
@@ -200,18 +247,23 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 
 	// eBPF TLS (decrypted plaintext) — independent of AF_PACKET, so it still
 	// starts even when AF_PACKET above failed. Feeds the same pipeline p.
-	tlsUp := false
+	tlsCtx, stopTLS := context.WithCancel(ctx)
+	defer stopTLS()
+	var tlsDone <-chan struct{}
 	if opts.EnableTLS {
-		tlsUp = startTLSCapture(ctx, log, p, opts)
-		s.captureTLS.Store(tlsUp)
+		tlsDone = startTLSCapture(tlsCtx, log, p, opts)
 	}
 
-	if src == nil && !tlsUp {
+	if src == nil && tlsDone == nil {
 		log.Error("no capture source available — worker idle, no traffic will be reported",
 			"hint", "check privileges (root, NET_RAW, BPF) or pass --demo for synthetic traffic")
 	}
-
-	return captureLoop(ctx, log, p, src, reopenLive)
+	err := captureLoopWithFailure(ctx, log, p, src, reopenLive, captureFailed)
+	stopTLS()
+	if tlsDone != nil {
+		<-tlsDone
+	}
+	return err
 }
 
 func configuredPipeline(s *sink, log *slog.Logger, opts Options) *pipeline {
@@ -248,7 +300,93 @@ func configuredPipeline(s *sink, log *slog.Logger, opts Options) *pipeline {
 const (
 	maxBufferedPagesTotal         = 50000
 	maxBufferedPagesPerConnection = 4000
+	maxTCPDirections              = 4096
 )
+
+type tcpDirectionKey [2]gopacket.Flow
+
+type tcpDirectionState uint8
+
+const (
+	tcpUnseen tcpDirectionState = iota
+	tcpActive
+	tcpClosed
+)
+
+type admittedTCP struct {
+	first  tcpDirectionKey
+	states [2]tcpDirectionState
+}
+
+func (c *admittedTCP) side(key tcpDirectionKey) int {
+	if key == c.first {
+		return 0
+	}
+	return 1
+}
+
+type tcpAdmission struct {
+	limit      int
+	directions map[tcpDirectionKey]*admittedTCP
+	sink       *sink
+}
+
+type workerAssembler struct {
+	*tcpassembly.Assembler
+	admission *tcpAdmission
+}
+
+func reverseTCPDirection(key tcpDirectionKey) tcpDirectionKey {
+	return tcpDirectionKey{key[0].Reverse(), key[1].Reverse()}
+}
+
+// Admission and the factory's completion callbacks run on the capture loop,
+// never on parser goroutines. Reserve both directions before giving gopacket
+// a SYN: even a factory that returned a no-op stream would allocate state.
+func (a *workerAssembler) AssembleWithTimestamp(netFlow gopacket.Flow, tcp *layers.TCP, ts time.Time) bool {
+	key := tcpDirectionKey{netFlow, tcp.TransportFlow()}
+	entry := a.admission.directions[key]
+	if entry == nil {
+		reverse := reverseTCPDirection(key)
+		if !tcp.SYN || tcp.ACK || key == reverse {
+			return false // never start dissecting a rejected or unseen connection midstream
+		}
+		if len(a.admission.directions)+2 > a.admission.limit {
+			if dropped := a.admission.sink.tcpAdmissionDrops.Add(1); dropped == 1 || dropped%1000 == 0 {
+				a.admission.sink.log.Warn("TCP reassembly direction limit reached; keeping L4 only",
+					"limit", a.admission.limit, "rejectedSYNs", dropped)
+			}
+			return false
+		}
+		entry = &admittedTCP{first: key}
+		a.admission.directions[key] = entry
+		a.admission.directions[reverse] = entry
+	}
+	state := entry.states[entry.side(key)]
+	if state != tcpActive && (state == tcpClosed || !tcp.SYN) {
+		return false // never reopen a closed half of a still-live pairing
+	}
+	a.Assembler.AssembleWithTimestamp(netFlow, tcp, ts)
+	return true
+}
+
+func (a *workerAssembler) Assemble(netFlow gopacket.Flow, tcp *layers.TCP) {
+	a.AssembleWithTimestamp(netFlow, tcp, time.Now())
+}
+
+func (a *tcpAdmission) start(key tcpDirectionKey) {
+	entry := a.directions[key]
+	entry.states[entry.side(key)] = tcpActive
+}
+
+func (a *tcpAdmission) complete(key tcpDirectionKey) {
+	entry := a.directions[key]
+	entry.states[entry.side(key)] = tcpClosed
+	if entry.states[0] != tcpActive && entry.states[1] != tcpActive {
+		delete(a.directions, key)
+		delete(a.directions, reverseTCPDirection(key))
+	}
+}
 
 // captureLoop drives packet consumption plus the periodic flush/gc tickers.
 // src may be nil (AF_PACKET unavailable): the gc/flush loop still runs so an
@@ -263,6 +401,10 @@ const (
 // behavior: pausing them wouldn't free any comparable resource, and a pcap
 // file's channel closing on EOF must still read as "done", not "paused".
 func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture.PacketSource, reopen func() (capture.PacketSource, error)) error {
+	return captureLoopWithFailure(ctx, log, p, src, reopen, nil)
+}
+
+func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, src capture.PacketSource, reopen func() (capture.PacketSource, error), failed chan<- error) error {
 	var liveStreams atomic.Int64
 	var streamCreates atomic.Uint64
 	assembler := newWorkerAssembler(p, &liveStreams, &streamCreates)
@@ -282,9 +424,16 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 			assemblerCreated = streamCreates.Load()
 		}
 	}
-	if scopeChanged != nil {
-		defer func() { retireScopePipeline(p, assembler) }()
-	}
+	defer func() {
+		p.sink.captureLive.Store(false)
+		if scopeChanged != nil {
+			p.sink.closeScope()
+			retireScopePipeline(p, assembler)
+		} else {
+			assembler.FlushAll()
+			p.scopeReaders.Wait()
+		}
+	}()
 
 	var packets <-chan gopacket.Packet
 	if src != nil {
@@ -304,6 +453,9 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 	defer gc.Stop()
 
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -368,7 +520,11 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 						return nil
 					}
 					log.Error("AF_PACKET packet stream ended unexpectedly; exiting worker")
-					return errors.New("AF_PACKET packet stream ended unexpectedly")
+					err := errors.New("AF_PACKET packet stream ended unexpectedly")
+					if failed != nil {
+						failed <- err
+					}
+					return err
 				}
 				assembler.FlushAll() // pcap EOF: finish incomplete streams without waiting for wall-clock expiry
 				packets = nil        // keep the hub connection and periodic flow flushes alive
@@ -380,7 +536,7 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 	}
 }
 
-func retireScopePipeline(p *pipeline, assembler *tcpassembly.Assembler) {
+func retireScopePipeline(p *pipeline, assembler *workerAssembler) {
 	assembler.FlushAll()
 	p.scopeReaders.Wait()
 	p.conns, p.dns, p.mongo, p.kafka = nil, nil, nil, nil
@@ -388,7 +544,7 @@ func retireScopePipeline(p *pipeline, assembler *tcpassembly.Assembler) {
 	p.pendingBytes = 0
 }
 
-func rotateScopePipeline(p *pipeline, assembler *tcpassembly.Assembler, epoch uint64) *pipeline {
+func rotateScopePipeline(p *pipeline, assembler *workerAssembler, epoch uint64) *pipeline {
 	// FlushAll signals EOF; it does not join the parsers. Don't start a second
 	// budget-bearing pipeline until the old readers have finished.
 	retireScopePipeline(p, assembler)
@@ -397,14 +553,17 @@ func rotateScopePipeline(p *pipeline, assembler *tcpassembly.Assembler, epoch ui
 	return next
 }
 
-func newWorkerAssembler(p *pipeline, liveStreams *atomic.Int64, streamCreates *atomic.Uint64) *tcpassembly.Assembler {
-	a := tcpassembly.NewAssembler(tcpassembly.NewStreamPool(&tcpStreamFactory{p: p, liveStreams: liveStreams, streamCreates: streamCreates}))
+func newWorkerAssembler(p *pipeline, liveStreams *atomic.Int64, streamCreates *atomic.Uint64) *workerAssembler {
+	admission := &tcpAdmission{limit: maxTCPDirections, directions: make(map[tcpDirectionKey]*admittedTCP), sink: p.sink}
+	a := tcpassembly.NewAssembler(tcpassembly.NewStreamPool(&tcpStreamFactory{
+		p: p, liveStreams: liveStreams, streamCreates: streamCreates, admission: admission,
+	}))
 	a.MaxBufferedPagesTotal = maxBufferedPagesTotal
 	a.MaxBufferedPagesPerConnection = maxBufferedPagesPerConnection
-	return a
+	return &workerAssembler{Assembler: a, admission: admission}
 }
 
-func reclaimWorkerAssembler(a *tcpassembly.Assembler, p *pipeline, liveStreams *atomic.Int64, streamCreates *atomic.Uint64, assemblerCreated *uint64) *tcpassembly.Assembler {
+func reclaimWorkerAssembler(a *workerAssembler, p *pipeline, liveStreams *atomic.Int64, streamCreates *atomic.Uint64, assemblerCreated *uint64) *workerAssembler {
 	if liveStreams.Load() != 0 || streamCreates.Load() == *assemblerCreated {
 		return a
 	}
@@ -484,13 +643,13 @@ func capturePorts(opts Options) capture.Ports {
 // tracker; UDP goes to the DNS handler or the L4 flow tracker; ICMP is emitted
 // per-packet. Anything L7-dissected is flagged so it isn't double-counted as a
 // generic flow.
-func (p *pipeline) route(assembler *tcpassembly.Assembler, pkt gopacket.Packet) {
+func (p *pipeline) route(assembler *workerAssembler, pkt gopacket.Packet) {
 	if p.sink.paused() {
 		return // hub told this worker to stop turning capture into entries
 	}
 	if scope := p.sink.scope; scope != nil {
 		lease := scope.lease.Load()
-		if !lease.allows(p.scopeEpoch, time.Now()) || !lease.matches(pkt) {
+		if scope.closed.Load() || !lease.allows(p.scopeEpoch, time.Now()) || !lease.matches(pkt) {
 			return
 		}
 	}
@@ -507,7 +666,7 @@ func (p *pipeline) route(assembler *tcpassembly.Assembler, pkt gopacket.Packet) 
 	if tl := pkt.Layer(layers.LayerTypeTCP); tl != nil {
 		tcp, _ := tl.(*layers.TCP)
 		meta := extractL4Meta(pkt)
-		assembler.AssembleWithTimestamp(net.NetworkFlow(), tcp, ts)
+		meta.noPayload = !assembler.AssembleWithTimestamp(net.NetworkFlow(), tcp, ts)
 		p.trackTCP(net.NetworkFlow(), tcp.TransportFlow(), tcp, length, ts, meta)
 		return
 	}
@@ -556,6 +715,7 @@ type l4meta struct {
 	tcp       *layers.TCP
 	ipVersion int
 	ttl       int
+	noPayload bool // fallback must not bypass protocol-aware redaction with a raw TCP sample
 }
 
 // extractL4Meta picks the Ethernet/IP/TCP layers out of a packet and reads the
