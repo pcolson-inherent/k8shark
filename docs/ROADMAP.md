@@ -803,7 +803,7 @@ L7 du backlog sont livrés** (DNS-TCP, WebSocket, MySQL, MongoDB, Kafka +
 propriétés AMQP), et CAP-7/8, OPS-10, TST-8 clôturent le reste du backlog
 capture/CI identifié par l'audit initial.
 Prochain chantier logique : **Phase 3** (gros
-chantiers : DIS-1 HTTP/2+gRPC, CAP-4 Go crypto/tls, HUB-1 persistance, EXT-1
+chantiers : CAP-4 Go crypto/tls, HUB-1 persistance, EXT-1
 tap targeting, OPS-2/OPS-3 release automatisée + arm64 — voir plus bas).
 
 ## Phases proposées
@@ -848,7 +848,7 @@ Forte valeur utilisateur pour un effort modéré ; plusieurs items ne font qu'ex
 
 ### Phase 3 - Gros chantiers (par itérations, dans cet ordre de valeur)
 
-- **DIS-1** Dissecteur HTTP/2 + gRPC (h2c et via eBPF TLS) (impact fort, L (>3 j))
+- **DIS-1** Dissecteur HTTP/2 + gRPC livré pour h2c et TLS déchiffré par OpenSSL/BoringSSL. Validation eBPF réelle du scénario HTTP/2 à compléter sous Linux.
 - **CAP-4** Go crypto/tls non hooké : la majorité du trafic TLS des workloads k8s reste opaque (impact fort, L (>3 j))
 - **HUB-1** Persistance optionnelle du buffer et rétention configurable (durée et mémoire, pas seulement un compte fixe) (impact fort, L (>3 j))
 - **EXT-1** Ciblage de la capture par namespace/pod (tap targeting), la fonctionnalité phare de Kubeshark absente (impact fort, L (>3 j))
@@ -934,11 +934,12 @@ Fichiers : `internal/worker/capture/afpacket_linux.go`, `internal/worker/worker.
 
 #### DIS-1 - Dissecteur HTTP/2 + gRPC (h2c et via eBPF TLS)
 
-*impact fort | effort L (>3 j) | feature | confirmé*
-
-Aujourd'hui un flux HTTP/2 est silencieusement perdu : consumeHTTPID parse la preface « PRI * HTTP/2.0 » comme une requête HTTP/1 puis échoue sur les frames binaires et abandonne la connexion. Or gRPC est le trafic est-ouest dominant en Kubernetes et c'est la demande n°1 sur ce type d'outil. Détecter la preface client (et le côté serveur via le premier frame SETTINGS), parser avec http2.Framer + hpack de golang.org/x/net (déjà en dépendance directe du go.mod, aucun module à ajouter), corréler HEADERS/DATA/trailers par stream ID (corrélation exacte, meilleure que le FIFO). Surfacer :method/:path/:status, et quand content-type=application/grpc émettre Protocol "grpc" avec service/méthode découpés du path et grpc-status/grpc-message des trailers, plus les champs de filtre grpc.method/grpc.status. Le chemin eBPF TLS (tls_pipeline.go) en bénéficie directement puisque le TLS déchiffré passe par le même dispatch, ce qui couvre les meshes et l'HTTPS interne.
-
-Fichiers : `internal/worker/pipeline.go`, `internal/worker/tls_pipeline.go`, `pkg/api/types.go`, `internal/hub/filter.go`, `internal/hub/facets.go`, `ui/src/types.ts`
+Livré sur `main` pour h2c avec préface et pour les flux déchiffrés par les sondes OpenSSL/BoringSSL.
+Le décodeur associe les échanges par identifiant de stream et lit le statut gRPC terminal.
+Les entrées restent en `protocol == http` et contiennent les métadonnées HTTP/2 et gRPC.
+Les tests sur fixtures couvrent le décodage TLS. La validation de la capture HTTP/2 via eBPF
+sur un cluster Linux reste à compléter. Voir les [limites de capture](../README.md)
+et les [filtres HTTP/2 et gRPC](ifl.md#http2-and-grpc).
 
 #### DIS-2 - Bug : les réponses aux requêtes HEAD désynchronisent tout le flux réponse
 

@@ -77,8 +77,11 @@ traffic or proof of coverage since startup. The dashboard does not need
 access to `/api/coverage` to show the warning.
 
 Expand **Capture coverage** below the traffic timeline to request the
-cluster-wide coverage samples for the visible histogram. Markers show when
-the hub observed a loss counter increase, a disconnect, or a pause. The
+cluster-wide coverage samples for the traffic histogram. The histogram shows
+the latest 15 minutes, including when you select a fixed time range for the
+traffic list. Markers show when the hub observed a loss counter increase, a
+disconnect, or a pause. A connected worker that reports neither capture source
+as active can appear without a marker. The
 details list the most recent signals and their source. The traffic filter
 does not narrow the coverage data. A gap between markers does not establish
 continuous capture, and the panel reports when no evidence was retained or
