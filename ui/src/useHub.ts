@@ -420,6 +420,9 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   }, []);
 
   useLayoutEffect(() => {
+    // An intentional subscription change can replay rows from before Clear.
+    // Transport reconnects bypass this effect and retain the sequence cutoff.
+    maxSeqRef.current = clearedSeqRef.current = 0;
     connect(liveFilter);
     return () => {
       const ws = wsRef.current;

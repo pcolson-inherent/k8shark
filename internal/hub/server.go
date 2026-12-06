@@ -1235,7 +1235,13 @@ func (s *Server) handleFront(w http.ResponseWriter, r *http.Request) {
 
 	// Send the hub instance boundary before any replay so a reconnecting
 	// dashboard can discard old-instance state before accepting new rows.
-	c.trySend(s.statsBytes())
+	if stats := s.statsBytes(); len(stats) == 0 || !c.trySend(stats) {
+		s.log.Debug("front closed before replay: initial stats unavailable", "remote", r.RemoteAddr)
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "initial stats unavailable"),
+			time.Now().Add(time.Second))
+		return
+	}
 	if filterErr != nil {
 		if b, err := json.Marshal(api.Envelope{Type: api.MsgFilterError, Error: filterErr.Error()}); err == nil {
 			c.trySend(b)

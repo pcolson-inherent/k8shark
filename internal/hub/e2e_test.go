@@ -770,6 +770,23 @@ func TestE2EHubStartStats(t *testing.T) {
 	}
 }
 
+func TestE2EFrontRetriesWhenInitialStatsCannotBeQueued(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	s.ingest(httpEntry("replayed"))
+	s.frontBytes.Store(frontSharedQueueBytes)
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+
+	front := dialWS(t, wsURL(ts.URL, "/ws"), nil)
+	defer front.Close()
+	if err := front.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := front.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseTryAgainLater) {
+		t.Fatalf("expected retryable close instead of replay without initial stats, got %v", err)
+	}
+}
+
 // TestE2EWorkerEntryBatchIngest covers the worker->hub batching hop: a single
 // MsgEntryBatch frame must be indistinguishable from the same entries arriving
 // as individual MsgEntry frames — every entry enriched, stored, sequenced and

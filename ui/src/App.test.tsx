@@ -264,6 +264,30 @@ it("refreshes a held investigation range when a new hub replaces the old one", a
   expect(request.mock.calls.some(([url]) => String(url).startsWith("/api/coverage"))).toBe(false);
 });
 
+it("replaces a fixed dependency map snapshot after a hub restart", async () => {
+  history.replaceState(null, "", `?${new URLSearchParams({ ...range, view: "map", focus: "shop/backend" })}`);
+  const request = vi.mocked(fetch);
+  const fallback = request.getMockImplementation()!;
+  const dependency = { src: "store/web", dst: "shop/backend", count: 40, errors: 2, warnings: 0, p50Ms: 16, p95Ms: 75, maxMs: 100 };
+  let graphReads = 0;
+  request.mockImplementation((url, init) => String(url).startsWith("/api/graph?")
+    ? Promise.resolve(Response.json({ edges: [graphReads++ === 0 ? dependency : { ...dependency, count: 12 }], totalEdges: 1 }))
+    : fallback(url, init));
+  render(<App />);
+  const start = "2026-01-01T09:00:00Z";
+  currentSocket().stats(start);
+  const inbound = await screen.findByRole("table", { name: "Inbound" });
+  expect(within(inbound).getByRole("cell", { name: "40" })).toBeVisible();
+  reconnectSocket();
+  currentSocket().stats(start);
+  expect(graphReads).toBe(1);
+
+  reconnectSocket();
+  currentSocket().stats("2026-01-01T10:02:00Z");
+  expect(screen.queryByRole("cell", { name: "40" })).not.toBeInTheDocument();
+  expect(await screen.findByRole("cell", { name: "12" })).toBeVisible();
+});
+
 it("shows range and pagination failures as retryable states", async () => {
   history.replaceState(null, "", `?${new URLSearchParams(range)}`);
   let snapshots = 0;

@@ -76,6 +76,11 @@ describe("useHub", () => {
   let rafStub: ReturnType<typeof vi.fn>;
   let cafStub: ReturnType<typeof vi.fn>;
 
+  function Harness({ filter = "" }: { filter?: string }) {
+    latest = useHub(filter);
+    return null;
+  }
+
   beforeEach(() => {
     vi.useFakeTimers();
     setVisibility("visible");
@@ -96,10 +101,6 @@ describe("useHub", () => {
     root = createRoot(container);
     latest = null;
 
-    function Harness() {
-      latest = useHub("");
-      return null;
-    }
     act(() => {
       root.render(<Harness />);
     });
@@ -216,6 +217,45 @@ describe("useHub", () => {
 
     // Newest first after flush, so the batch's oldest ends up last.
     expect(latest?.entries.map((e) => e.id)).toEqual(["b3", "b2", "b1"]);
+  });
+
+  it("applies the Clear cutoff to reconnects but not a new subscription", () => {
+    const stats: Stats = {
+      hubStartedAt: "2026-01-01T10:00:00Z", totalEntries: 1, entriesPerSec: 0,
+      workers: 1, byProtocol: {}, byStatus: {}, broadcastDropped: 0,
+    };
+    const original = { ...fakeEntry("row"), seq: 1 };
+    const corrected = { ...original, rev: 1 };
+    const flush = () => act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    const connect = (socket: FakeWebSocket) => {
+      socket.onopen?.();
+      socket.emit({ type: "stats", stats });
+    };
+    const first = FakeWebSocket.instances[0];
+    act(() => {
+      connect(first);
+      first.emit({ type: "entry", entry: original });
+    });
+    flush();
+    act(() => latest?.clear());
+    act(() => first.onclose?.());
+    act(() => vi.advanceTimersByTime(2_000));
+    const reconnect = FakeWebSocket.instances[1];
+    act(() => {
+      connect(reconnect);
+      reconnect.emit({ type: "entry", entry: corrected });
+    });
+    flush();
+    expect(latest?.entries).toEqual([]);
+
+    act(() => root.render(<Harness filter="protocol == http" />));
+    const newQuery = FakeWebSocket.instances[2];
+    act(() => {
+      connect(newQuery);
+      newQuery.emit({ type: "entry", entry: corrected });
+    });
+    flush();
+    expect(latest?.entries).toEqual([corrected]);
   });
 
   it("upserts a correction in place, retracts rows, and keeps cleared rows cleared", () => {
