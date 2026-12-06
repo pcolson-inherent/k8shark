@@ -21,6 +21,10 @@ export type Locale = "en" | "fr";
 export const LOCALES: readonly Locale[] = ["en", "fr"];
 export const LOCALE_STORAGE_KEY = "k8shark.locale";
 
+export function isLocale(value: unknown): value is Locale {
+  return LOCALES.some((locale) => locale === value);
+}
+
 export interface Messages {
   common: CommonMessages;
   header: HeaderMessages;
@@ -40,7 +44,7 @@ export interface Formatters {
   dateTime24(iso: string): string;
   /** Numeric clock time with seconds, 24-hour. */
   time(iso: string): string;
-  /** Compact notation ("1.2K"-style), one fraction digit max. */
+  /** Compact counts, preserving the existing English k/M notation. */
   compact(n: number): string;
   /** Fixed-decimal number (replaces toFixed); digits defaults to 0. */
   number(n: number, digits?: number): string;
@@ -50,7 +54,7 @@ export interface Formatters {
   ms(n: number): string;
   /** Byte size; units are B/KB/MB in en, o/Ko/Mo in fr. */
   bytes(n: number): string;
-  /** Whole minutes + zero-padded seconds ("4m 05s" / "4 min 05 s"). */
+  /** Countdown rounded up to seconds ("4m 6s" / "4 min 6 s"). */
   durationMinSec(totalSeconds: number): string;
 }
 
@@ -136,7 +140,7 @@ function buildFormatters(locale: Locale): Formatters {
 
   // Milliseconds: plain integers, no grouping — the table renders `${n} ms`
   // today and EN must stay byte-identical.
-  const msFormat = new Intl.NumberFormat(locale, { useGrouping: false });
+  const msFormat = new Intl.NumberFormat(locale, { useGrouping: false, maximumFractionDigits: 20 });
 
   const fromDateTimeFormat = (format: Intl.DateTimeFormat) => (iso: string) => {
     const date = new Date(iso);
@@ -152,19 +156,24 @@ function buildFormatters(locale: Locale): Formatters {
     dateTime: fromDateTimeFormat(dateTimeFormat),
     dateTime24: fromDateTimeFormat(dateTimeFormat),
     time: fromDateTimeFormat(timeFormat),
-    compact: (n) => compactFormat.format(n),
+    compact: (n) => {
+      if (locale === "fr") return compactFormat.format(n);
+      if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+      if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+      return String(n);
+    },
     number: (n, digits = 0) => decimal(digits).format(n),
     percent: (ratio) => percentFormat.format(ratio),
-    ms: (n) => `${msFormat.format(n)} ms`,
+    ms: (n) => `${locale === "en" ? n : msFormat.format(n)} ms`,
     bytes: (n) => {
       if (n >= 1_000_000) return `${decimal(1).format(n / 1_000_000)} ${byteUnits.mb}`;
       if (n >= 1_000) return `${decimal(1).format(n / 1_000)} ${byteUnits.kb}`;
       return `${unitsFormat.format(n)} ${byteUnits.b}`;
     },
     durationMinSec: (totalSeconds) => {
-      const seconds = Number.isFinite(totalSeconds) ? Math.max(0, Math.trunc(totalSeconds)) : 0;
+      const seconds = Number.isFinite(totalSeconds) ? Math.max(0, Math.ceil(totalSeconds)) : 0;
       const minutes = Math.floor(seconds / 60);
-      const rest = String(seconds % 60).padStart(2, "0");
+      const rest = seconds % 60;
       return locale === "fr" ? `${minutes} min ${rest} s` : `${minutes}m ${rest}s`;
     },
   };
@@ -175,7 +184,7 @@ function buildFormatters(locale: Locale): Formatters {
 function readStoredLocale(): Locale {
   try {
     const stored = localStorage.getItem(LOCALE_STORAGE_KEY);
-    if (stored === "en" || stored === "fr") return stored;
+    if (isLocale(stored)) return stored;
   } catch {
     // Storage blocked (private mode, policy): fall through to the default.
   }
@@ -190,15 +199,20 @@ export function getLocale(): Locale {
   return current;
 }
 
-export function setLocale(locale: Locale): void {
+function updateLocale(locale: Locale): void {
+  if (locale === current) return;
   current = locale;
+  document.documentElement.lang = locale;
+  for (const listener of listeners) listener();
+}
+
+export function setLocale(locale: Locale): void {
   try {
     localStorage.setItem(LOCALE_STORAGE_KEY, locale);
   } catch {
     // Storage blocked: keep the choice in memory for this session only.
   }
-  document.documentElement.lang = locale;
-  for (const listener of listeners) listener();
+  updateLocale(locale);
 }
 
 function subscribe(listener: () => void): () => void {
@@ -213,7 +227,7 @@ function subscribe(listener: () => void): () => void {
 window.addEventListener("storage", (event) => {
   if (event.key !== LOCALE_STORAGE_KEY) return;
   const next = event.newValue;
-  if ((next === "en" || next === "fr") && next !== current) setLocale(next);
+  if (isLocale(next)) updateLocale(next);
 });
 
 // Apply the resolved locale to <html lang> before the first React frame
@@ -231,8 +245,13 @@ export function useI18n(): { locale: Locale; t: Messages; fmt: Formatters } {
   return useMemo(() => ({ locale, t: CATALOG[locale], fmt: formattersFor(locale) }), [locale]);
 }
 
-/** Test hook: back to the English default in memory, without writing storage. */
+/** Test hook: back to the English default and remove the saved choice. */
 export function __resetLocaleForTests(): void {
   current = "en";
   document.documentElement.lang = "en";
+  try {
+    localStorage.removeItem(LOCALE_STORAGE_KEY);
+  } catch {
+    // Tests also exercise blocked storage.
+  }
 }

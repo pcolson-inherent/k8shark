@@ -23,6 +23,20 @@ describe("constants", () => {
 });
 
 describe("locale store", () => {
+  it("accepts valid cross-tab changes and ignores unrelated or invalid events", () => {
+    const dispatch = (key: string, newValue: string | null) =>
+      window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
+    dispatch("unrelated", "fr");
+    dispatch(LOCALE_STORAGE_KEY, "de");
+    expect(getLocale()).toBe("en");
+    dispatch(LOCALE_STORAGE_KEY, "fr");
+    expect(getLocale()).toBe("fr");
+    expect(document.documentElement.lang).toBe("fr");
+    expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBeNull();
+    dispatch(LOCALE_STORAGE_KEY, null);
+    expect(getLocale()).toBe("fr");
+  });
+
   it("defaults to English even when navigator.language is French", async () => {
     localStorage.removeItem(LOCALE_STORAGE_KEY);
     const originalNavigatorLanguage = navigator.language;
@@ -124,9 +138,6 @@ describe("formatters", () => {
       expect(fmt.dateTime(ISO)).toBe(expectedDateTime);
       expect(fmt.dateTime24(ISO)).toBe(expectedDateTime);
       expect(fmt.time(ISO)).toBe(expectedTime);
-      expect(fmt.compact(1234)).toBe(
-        new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 }).format(1234),
-      );
       expect(fmt.number(1234.56, 1)).toBe(
         new Intl.NumberFormat(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: false }).format(1234.56),
       );
@@ -155,11 +166,19 @@ describe("formatters", () => {
     expect(formattersFor("fr").bytes(2_500_000)).toBe("2,5 Mo");
   });
 
-  it("format durations as minutes + zero-padded seconds", () => {
-    expect(formattersFor("en").durationMinSec(245)).toBe("4m 05s");
-    expect(formattersFor("fr").durationMinSec(245)).toBe("4 min 05 s");
-    expect(formattersFor("en").durationMinSec(59.9)).toBe("0m 59s");
-    expect(formattersFor("en").durationMinSec(-3)).toBe("0m 00s");
+  it("preserves existing English compact counts and localizes French counts", () => {
+    const en = formattersFor("en");
+    expect([999, 1000, 1234, 999999, 1000000].map(en.compact)).toEqual(["999", "1.0k", "1.2k", "1000.0k", "1.0M"]);
+    expect(formattersFor("fr").compact(1234)).toBe(
+      new Intl.NumberFormat("fr", { notation: "compact", maximumFractionDigits: 1 }).format(1234),
+    );
+  });
+
+  it("rounds the countdown up without padding seconds", () => {
+    expect(formattersFor("en").durationMinSec(245.2)).toBe("4m 6s");
+    expect(formattersFor("fr").durationMinSec(245.2)).toBe("4 min 6 s");
+    expect(formattersFor("en").durationMinSec(59.9)).toBe("1m 0s");
+    expect(formattersFor("en").durationMinSec(-3)).toBe("0m 0s");
   });
 
   it("degrade Invalid Date to the raw input (never throw)", () => {

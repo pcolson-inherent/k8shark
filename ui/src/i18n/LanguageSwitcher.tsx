@@ -1,5 +1,4 @@
-import { LOCALES, setLocale, useI18n } from "./index";
-import type { Locale } from "./index";
+import { isLocale, LOCALES, setLocale, useI18n, type Locale } from "./index";
 
 // Option labels are endonyms: "English" and "Français" are never translated,
 // whatever the current locale is — the language choice is explicit, so the
@@ -19,7 +18,7 @@ export function LanguageSwitcher() {
       value={locale}
       onChange={(event) => {
         const next = event.target.value;
-        if (next === "en" || next === "fr") setLocale(next);
+        if (isLocale(next)) setLocale(next);
       }}
     >
       {LOCALES.map((code) => (
