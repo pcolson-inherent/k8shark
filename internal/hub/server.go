@@ -1353,26 +1353,39 @@ func (s *Server) replayHistory(c *frontClient, pred Predicate) {
 				raws = append(raws, history[i])
 			}
 		}
+		prefix := fullBatchPrefix
 		if c.compact {
-			c.trySend(assembleRowBatch(raws, captures))
-		} else {
-			c.trySend(assembleBatch(raws))
+			prefix = rowBatchPrefix(len(raws), captures)
+		}
+		size := batchWireSize(prefix, raws)
+		if !c.reserve(size) || !c.sendReserved(spliceBatchSized(prefix, raws, size)) {
+			atomic.AddInt64(&s.broadcastDropped, int64(len(raws)))
 		}
 	}
 }
 
+const fullBatchPrefix = `{"type":"entryBatch","entries":[`
+
 // assembleBatch builds a MsgEntryBatch frame by splicing cached per-entry
 // JSON into the envelope — the entries are never re-marshaled.
 func assembleBatch(raws [][]byte) []byte {
-	return spliceBatch(`{"type":"entryBatch","entries":[`, raws)
+	return spliceBatch(fullBatchPrefix, raws)
 }
 
 // spliceBatch joins raws into prefix's open array and closes the envelope.
 func spliceBatch(prefix string, raws [][]byte) []byte {
-	size := len(prefix) + len(`]}`) + len(raws)
+	return spliceBatchSized(prefix, raws, batchWireSize(prefix, raws))
+}
+
+func batchWireSize(prefix string, raws [][]byte) int {
+	size := len(prefix) + len(`]}`) + max(0, len(raws)-1)
 	for _, r := range raws {
 		size += len(r)
 	}
+	return size
+}
+
+func spliceBatchSized(prefix string, raws [][]byte, size int) []byte {
 	b := make([]byte, 0, size)
 	b = append(b, prefix...)
 	for i, r := range raws {
@@ -1441,7 +1454,11 @@ func (c *frontClient) release(size int) {
 // client is too far behind — either the slot buffer is full or the queued
 // bytes would exceed frontQueueBytes — so the caller can account for the drop.
 func (c *frontClient) trySend(b []byte) bool {
-	n := int64(len(b))
+	return c.reserve(len(b)) && c.sendReserved(b)
+}
+
+func (c *frontClient) reserve(size int) bool {
+	n := int64(size)
 	// Reserve first, release on failure: frontWriter decrements concurrently,
 	// so incrementing only after a successful send would let the counter go
 	// negative. A frame larger than the whole budget is still admitted when
@@ -1452,9 +1469,13 @@ func (c *frontClient) trySend(b []byte) bool {
 		return false
 	}
 	if c.sharedBytes != nil && c.sharedBytes.Add(n) > frontSharedQueueBytes {
-		c.release(len(b))
+		c.release(size)
 		return false
 	}
+	return true
+}
+
+func (c *frontClient) sendReserved(b []byte) bool {
 	select {
 	case c.send <- b:
 		return true

@@ -327,10 +327,7 @@ func TestScrubHTTPRawURLs(t *testing.T) {
 
 	// A URL cut by the end of the sample is masked up to the cut.
 	cut := scrubbed(t, scrubHTTPRaw, []byte("Referer: https://u:cut-pass"))
-	if string(cut) != "Referer: https://u:cut-pass" {
-		// No '@' yet: nothing identifies a credential, and nothing is invented.
-		t.Errorf("unterminated authority without '@' = %q", cut)
-	}
+	assertMasked(t, cut, []string{"cut-pass"}, []string{"Referer: https://"})
 	cut = scrubbed(t, scrubHTTPRaw, []byte("Referer: https://u:cut-pass@ho"))
 	assertMasked(t, cut, []string{"cut-pass"}, []string{"@ho"})
 }

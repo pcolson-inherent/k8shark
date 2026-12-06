@@ -122,7 +122,9 @@ func scrubHTTPRaw(b []byte) {
 		}
 		start = lineEnd + 1
 	}
-	sensitiveSpans(b, func(s, e int) { maskBytes(b[s:e]) })
+	mask := func(s, e int) { maskBytes(b[s:e]) }
+	sensitiveParamSpans(b, mask)
+	userinfoSpans(b, true, mask)
 }
 
 func isHeaderToken(name []byte) bool {
@@ -142,7 +144,7 @@ func isHeaderToken(name []byte) bool {
 // binary) input.
 func sensitiveSpans(b []byte, fn func(start, end int)) {
 	sensitiveParamSpans(b, fn)
-	userinfoSpans(b, fn)
+	userinfoSpans(b, false, fn)
 }
 
 // sensitiveParamSpans matches decoded names but reports the original value
@@ -181,7 +183,7 @@ func sensitiveParamSpans(b []byte, fn func(start, end int)) {
 // (a bare token used as the user name). The authority ends at the first
 // path/query/fragment delimiter, whitespace or quote, or the end of b — so a
 // URL cut by the end of a sample is still covered up to its last '@'.
-func userinfoSpans(b []byte, fn func(start, end int)) {
+func userinfoSpans(b []byte, rawSample bool, fn func(start, end int)) {
 	for from := 0; ; {
 		i := bytes.Index(b[from:], []byte("://"))
 		if i < 0 {
@@ -198,6 +200,11 @@ func userinfoSpans(b []byte, fn func(start, end int)) {
 		}
 		at := bytes.LastIndexByte(b[from:auth], '@')
 		if at <= 0 {
+			// A raw sample may have stopped before the '@', so the
+			// final authority cannot be assumed to be a hostname.
+			if rawSample && auth == len(b) && auth > from {
+				fn(from, auth)
+			}
 			continue
 		}
 		at += from

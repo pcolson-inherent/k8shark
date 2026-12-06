@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"regexp"
@@ -67,6 +68,11 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 	if ctx.Err() != nil {
 		return
 	}
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		s.log.Warn("pcap write deadline failed", "err", err)
+		http.Error(w, "could not start PCAP export", http.StatusServiceUnavailable)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
 	w.Header().Set("Content-Disposition", `attachment; filename="k8shark.pcap"`)
@@ -85,7 +91,10 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 		if ctx.Err() != nil {
 			return
 		}
-		s.writeEntryPackets(pw, entries[i], &ipID)
+		if err := writeEntryPackets(pw, entries[i], &ipID); err != nil {
+			s.log.Debug("pcap packet write failed", "err", err)
+			return
+		}
 	}
 }
 
@@ -93,11 +102,13 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 // request bytes and the server->client response bytes, timestamped at the
 // entry time and entry+elapsed respectively. A direction with no recoverable
 // bytes is skipped (ICMP is the exception — an empty echo is still a packet).
-func (s *Server) writeEntryPackets(pw *pcapgo.Writer, e *api.Entry, ipID *uint16) {
+func writeEntryPackets(pw *pcapgo.Writer, e *api.Entry, ipID *uint16) error {
 	reqBytes := pcapPayloadBytes(&e.Request)
 	if len(reqBytes) > 0 || e.Protocol == api.ProtocolICMP {
 		if frame, ok := buildFrame(e, true, reqBytes, 0, ipID); ok {
-			s.writePcapPacket(pw, e.Timestamp, frame)
+			if err := writePcapPacket(pw, e.Timestamp, frame); err != nil {
+				return err
+			}
 		}
 	}
 	respBytes := pcapPayloadBytes(&e.Response)
@@ -107,16 +118,15 @@ func (s *Server) writeEntryPackets(pw *pcapgo.Writer, e *api.Entry, ipID *uint16
 			ts = ts.Add(time.Duration(e.ElapsedMs) * time.Millisecond)
 		}
 		if frame, ok := buildFrame(e, false, respBytes, len(reqBytes), ipID); ok {
-			s.writePcapPacket(pw, ts, frame)
+			return writePcapPacket(pw, ts, frame)
 		}
 	}
+	return nil
 }
 
-func (s *Server) writePcapPacket(pw *pcapgo.Writer, ts time.Time, frame []byte) {
+func writePcapPacket(pw *pcapgo.Writer, ts time.Time, frame []byte) error {
 	ci := gopacket.CaptureInfo{Timestamp: ts, CaptureLength: len(frame), Length: len(frame)}
-	if err := pw.WritePacket(ci, frame); err != nil {
-		s.log.Debug("pcap packet write failed", "err", err)
-	}
+	return pw.WritePacket(ci, frame)
 }
 
 // transportKind picks the L4 protocol for an entry's synthesized frames.
