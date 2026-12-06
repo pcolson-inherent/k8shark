@@ -1,7 +1,7 @@
 # Releases
 
-CI publishes stable GitHub Releases from `main` after the Go, UI, Helm and kind
-checks pass. The existing Trivy scan runs separately. The release tag is
+CI publishes stable GitHub Releases from `main` after the Go, UI, Helm, kind
+and release image checks pass. The release tag is
 `vMAJOR.MINOR.PATCH`. Both GHCR images use the same version without the `v`,
 and `k8shark version` reports that version in the published binary image.
 Main continues to publish SHA and latest tags. Older queued runs may publish
@@ -11,6 +11,22 @@ follow the chart's own lifecycle.
 
 External GitHub Actions use full commit SHAs, and the Dockerfiles pin their
 base images by digest. Dependabot proposes updates to both.
+
+## Image security gate
+
+Every `main` and manual `v*` image publication first builds both `linux/amd64`
+images into local OCI layouts. Trivy scans both candidates and blocks all
+publication on any `CRITICAL` vulnerability for which a fix exists, or on a
+scan error. CI promotes the same digests, including their provenance and SBOM,
+without rebuilding. The separate CI scan still reports `HIGH` findings
+without blocking. Pull requests changing the workflow, Dockerfiles or
+exception policy run the same release gate without pushing images or tags.
+
+Prefer updating the affected dependency or base image. A temporary exception
+in `.trivyignore.yaml` must specify a finding `id`, a `statement` explaining why
+publication can proceed, and a quoted `expired_at: "YYYY-MM-DDT00:00:00Z"`.
+Trivy stops honoring it at midnight UTC on that date. Keep exceptions narrow
+(use `purls` or `paths` where applicable) and remove them when the fix ships.
 
 ## Commit conventions
 
@@ -41,21 +57,28 @@ classified changes and use a free stable version.
 
 ## Publishing and recovery
 
-The shared image workflow serializes publishers. A main run reserves the version
-with an annotated Git tag pointing to the tested commit. The annotation stores
+The shared image workflow serializes publishers. A main run plans the version
+before building and reserves it only after both scans pass. The reservation is
+an annotated Git tag pointing to the tested commit. The annotation stores
 the release plan format version, baseline commit and version, and rendered
 notes. The run pushes both versioned images before publishing the GitHub Release.
 The GitHub token's tag push does not need to trigger another run.
 
-If a run fails after reserving a tag, rerun the failed jobs on that commit. The
-rerun uses the original version and notes for that exact commit, even if a
-manual tag changes the baseline for new releases. A completed release on a
-rerun skips both pushes. New releases are blocked while a reservation on an
-earlier commit is unfinished; rerun that commit first, then retry the later run.
+If a scan blocks publication before reservation, fix the finding on `main`
+and let a later run plan the release. A manual tag already exists when its CI
+starts; a failed scan leaves its images unpublished. If a run fails after
+reserving a tag, rerun the failed jobs on that commit. The rerun scans both
+images again and uses the original version and notes for that exact commit.
+A completed release on a rerun skips the builds and pushes. New releases
+are blocked while an earlier reservation is unfinished; rerun that commit
+first, then retry the later run. If a new finding now blocks that reserved
+commit, a maintainer must reconcile the unfinished tag and any partial image
+publication before retrying on a fixed commit.
 
-A planning or reservation error is reported as a failed release job, but it
-does not block ordinary SHA/latest image publication. Check the `Plan and
-reserve release` step for the cause. Invalid or duplicate `Release-As`
+A planning error is reported as a failed release job, but it does not block
+ordinary SHA/latest publication if the scans pass. A reservation error blocks
+publication. Check the `Plan release` or `Reserve verified release` step for
+the cause. Invalid or duplicate `Release-As`
 trailers remain in the release range on rerun; if there is no pending
 reservation, coordinate a manual stable release whose tag includes the
 offending commits to advance the baseline. A reservation with missing or
