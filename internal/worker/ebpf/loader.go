@@ -211,11 +211,20 @@ func (s *linuxSource) watchKernelLoss() {
 			return
 		case <-tick.C:
 			if s.checkKernelLoss() {
-				go s.Close() // Close joins this goroutine
+				s.stopAsync()
 				return
 			}
 		}
 	}
+}
+
+// Close joins the source goroutines, so they cannot call it inline.
+func (s *linuxSource) stopAsync() {
+	go func() {
+		if err := s.Close(); err != nil {
+			s.cfg.Log.Warn("ebpf: close TLS source", "err", err)
+		}
+	}()
 }
 
 func (s *linuxSource) checkKernelLoss() bool {
@@ -256,8 +265,7 @@ func forwardLoss(out chan TLSRecord, lagged map[TLSConnKey]bool, ev TLSRecord) {
 func (s *linuxSource) stopOnLedgerOverflow(size int) {
 	s.lost.Store(true)
 	s.cfg.Log.Error("ebpf: lagged-connection ledger saturated; stopping TLS source until restart", "size", size)
-	// Close waits for drainLoop's WaitGroup; never call it inline from there.
-	go s.Close()
+	s.stopAsync()
 }
 
 // drainLoop drops the newest record on backpressure, keeping queued prefixes
@@ -286,14 +294,14 @@ func (s *linuxSource) drainLoop() {
 			}
 			s.lost.Store(true)
 			s.cfg.Log.Error("ebpf: ring buffer read failed; stopping TLS capture until restart", "err", err)
-			go s.Close()
+			s.stopAsync()
 			return
 		}
 		ev, err := decodeEvent(rec.RawSample)
 		if err != nil {
 			s.lost.Store(true)
 			s.cfg.Log.Error("ebpf: TLS record has no usable identity; stopping TLS capture until restart", "err", err)
-			go s.Close()
+			s.stopAsync()
 			return
 		}
 		key := ev.ConnectionKey()
