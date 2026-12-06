@@ -18,6 +18,7 @@ WARNING: the hub API is UNAUTHENTICATED.
   Any pod in the cluster can read all captured traffic (including request
   bodies and eBPF-decrypted TLS), inject forged entries and start/pause capture.
 {{- end }}
-  Set --set hub.apiToken=$(openssl rand -hex 24), or install with
-  `k8shark tap`, which generates one. /metrics is never authenticated.
+  Configure three distinct credentials (hub.apiToken, hub.workerToken and
+  hub.adminToken), or install with `k8shark tap`, which generates them.
+  /metrics is never authenticated.
 {{- end }}

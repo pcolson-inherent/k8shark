@@ -148,3 +148,30 @@ layer (OpenSSL/boringssl `SSL_read`/`SSL_write` uprobes, see
 `internal/worker/ebpf/`). They are only rendered/applied when
 `worker.tls.enabled=true` (Helm) — the default install stays on AF_PACKET
 only and does not request them.
+
+## Frontend hosts and hub TLS
+
+For an Ingress, list the exact hosts it forwards to nginx in
+`FRONT_ALLOWED_HOSTS` (space-separated), or set `front.allowedHosts` in Helm.
+The frontend accepts loopback and its Service DNS names by default. For a
+custom cluster DNS suffix, add the full Service hostname to this list.
+Protect external access at the Ingress. The frontend supplies hub credentials
+for dashboard requests.
+
+The standalone manifest uses HTTP between components by default. For HTTPS,
+mount the hub certificate and key into the hub and set `--tls-cert` and
+`--tls-key`. Switch the worker URL to `wss://` and the hub probes to HTTPS.
+Set `HUB_SCHEME=https` on the frontend. Mount an issuing CA bundle read-only
+and set `HUB_TLS_CA_FILE` to its path if the certificate uses a private CA.
+Set `HUB_TLS_SERVER_NAME` if the expected frontend upstream identity differs
+from `HUB_HOST`. The worker still verifies the DNS name in its URL using
+system roots or a mounted CA bundle configured through `SSL_CERT_FILE`.
+
+## Capture session RBAC
+
+When Helm capture sessions are enabled, the hub can patch the named
+`k8shark-worker` DaemonSet in its release namespace. Kubernetes RBAC scopes
+the resource name. Clusters that need field-level enforcement can use
+admission to restrict that service account to the capture session's
+node-selector update. See the capture session implementation for the
+reserved selector and account for admission that also mutates the DaemonSet.

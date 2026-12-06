@@ -7,7 +7,7 @@
 # .o objects are committed and pulled in via go:embed, so the image needs no
 # clang/llvm/libbpf toolchain. CO-RE relocates the embedded .o against node BTF
 # at load time, no compiler needed at runtime either.
-FROM golang:1.26-bookworm AS build
+FROM golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     linux-libc-dev \
@@ -49,7 +49,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 # Runtime: slim Debian (glibc for the cgo binary). No libpcap needed — AF_PACKET
 # talks to the kernel directly.
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/k8shark /usr/local/bin/k8shark

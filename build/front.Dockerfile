@@ -1,6 +1,6 @@
 # k8shark front image — builds the React dashboard and serves it via nginx,
 # which reverse-proxies /api and /ws to the hub service.
-FROM node:22-alpine AS build
+FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS build
 WORKDIR /ui
 COPY ui/package.json ui/package-lock.json* ./
 # The npm cache mount needs BuildKit (default builder since Docker 23, always
@@ -12,10 +12,11 @@ RUN --mount=type=cache,target=/root/.npm \
 COPY ui/ .
 RUN npm run build
 
-FROM nginx:1.27-alpine
+FROM nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
 # The official nginx image envsubst's /etc/nginx/templates/*.template at startup
 # using env vars set by the chart. Tokens default to empty so the entrypoint
 # substitutes them even in unauthenticated deployments.
+COPY --chmod=755 build/front-hosts.sh /docker-entrypoint.d/19-front-hosts.sh
 COPY build/nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=build /ui/dist /usr/share/nginx/html
 # The chart runs this container as the non-root `nginx` user (uid 101) with
@@ -23,4 +24,5 @@ COPY --from=build /ui/dist /usr/share/nginx/html
 # stock image does when started as root — pre-own them at build time instead.
 RUN chown -R nginx:nginx /var/cache/nginx /etc/nginx/conf.d /run
 ENV HUB_HOST=k8shark-hub HUB_PORT=8898 HUB_SCHEME=http HUB_TOKEN="" HUB_CAPTURE_TOKEN=""
+ENV HUB_TLS_SERVER_NAME='$proxy_host' HUB_TLS_CA_FILE=/etc/ssl/certs/ca-certificates.crt
 EXPOSE 80

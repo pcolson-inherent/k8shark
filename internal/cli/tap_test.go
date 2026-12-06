@@ -23,20 +23,21 @@ func TestHasSetValue(t *testing.T) {
 }
 
 func TestTapGeneratesDistinctTokens(t *testing.T) {
-	sets, read, err := tapAuthSets(nil, false)
+	sets, err := tapAuthSets(nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	read, _ := setValue(sets, "hub.apiToken")
 	worker, _ := setValue(sets, "hub.workerToken")
 	admin, _ := setValue(sets, "hub.adminToken")
 	if len(read) != 64 || len(worker) != 64 || len(admin) != 64 || read == worker || read == admin || worker == admin {
 		t.Fatal("wanted three distinct generated tokens")
 	}
-	sets, read, err = tapAuthSets([]string{"hub.apiToken=provided"}, false)
-	if err != nil || read != "" || len(sets) != 3 || sets[0] != "hub.apiToken=provided" {
+	sets, err = tapAuthSets([]string{"hub.apiToken=provided"}, false)
+	if err != nil || len(sets) != 3 || sets[0] != "hub.apiToken=provided" {
 		t.Fatal("explicit read token should be kept while generating missing credentials")
 	}
-	sets, _, err = tapAuthSets(nil, true)
+	sets, err = tapAuthSets(nil, true)
 	if err != nil || len(sets) != 0 {
 		t.Fatal("--no-auth should not generate credentials")
 	}

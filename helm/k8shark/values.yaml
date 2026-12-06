@@ -97,7 +97,7 @@ hub:
     # must cover k8shark-hub.<namespace>.svc. Required when enabled.
     secretName: ""
     # caFromSecret: project the secret's ca.crt (cert-manager includes it)
-    # into workers so they verify the hub cert against the issuing CA; only
+    # into the front and workers so they verify the hub cert against the issuing CA; only
     # the ca.crt key is mounted, never the private key. Disable when the
     # cert chains to a public/system root.
     caFromSecret: true
@@ -163,6 +163,15 @@ hub:
 
 front:
   port: 80
+  # List each DNS hostname an Ingress or load balancer sends in its Host header.
+  # Add the Service FQDN here if the cluster uses a custom DNS suffix.
+  allowedHosts: []
+  upstreamTLS:
+    # Front-only verification name. Defaults to the hub Service DNS name.
+    serverName: ""
+    # Optional CA Secret with ca.crt for the front. Defaults to the hub TLS
+    # Secret when hub.tls.caFromSecret is enabled and system roots otherwise.
+    caSecretName: ""
   service:
     type: ClusterIP
   resources:
