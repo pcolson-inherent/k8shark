@@ -725,6 +725,68 @@ func TestE2EReplayArrivesAsBatches(t *testing.T) {
 	}
 }
 
+func TestE2EHubStartStats(t *testing.T) {
+	first := New(discardLogger(), Options{})
+	first.ingest(httpEntry("replayed"))
+	firstServer := httptest.NewServer(first.handler())
+	defer firstServer.Close()
+
+	readStart := func(serverURL string, wantReplay bool) time.Time {
+		t.Helper()
+		front := dialWS(t, wsURL(serverURL, "/ws"), nil)
+		defer front.Close()
+		env := readEnvelope(t, front)
+		if env.Type != api.MsgStats || env.Stats == nil || env.Stats.HubStartedAt == nil || env.Stats.HubStartedAt.IsZero() {
+			t.Fatalf("first front frame did not identify this hub instance: %+v", env)
+		}
+		if wantReplay {
+			replay := readEnvelope(t, front)
+			if replay.Type != api.MsgEntryBatch || len(replay.Entries) != 1 || replay.Entries[0].ID != "replayed" {
+				t.Fatalf("expected the retained row after the startup boundary, got %+v", replay)
+			}
+		}
+		return *env.Stats.HubStartedAt
+	}
+
+	start := readStart(firstServer.URL, true)
+	if reconnect := readStart(firstServer.URL, true); !reconnect.Equal(start) {
+		t.Fatalf("same hub changed its start time from %s to %s", start, reconnect)
+	}
+	replacement := New(discardLogger(), Options{})
+	replacementServer := httptest.NewServer(replacement.handler())
+	defer replacementServer.Close()
+	if restarted := readStart(replacementServer.URL, false); restarted.Equal(start) {
+		t.Fatalf("different hub reused the start time %s", start)
+	}
+
+	w := httptest.NewRecorder()
+	first.handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/stats", nil))
+	var stats api.Stats
+	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil {
+		t.Fatalf("decode stats response: %v", err)
+	}
+	if w.Code != http.StatusOK || stats.HubStartedAt == nil || !stats.HubStartedAt.Equal(start) {
+		t.Fatalf("REST stats did not identify the same hub: HTTP %d, %s", w.Code, w.Body)
+	}
+}
+
+func TestE2EFrontRetriesWhenInitialStatsCannotBeQueued(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	s.ingest(httpEntry("replayed"))
+	s.frontBytes.Store(frontSharedQueueBytes)
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+
+	front := dialWS(t, wsURL(ts.URL, "/ws"), nil)
+	defer front.Close()
+	if err := front.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := front.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseTryAgainLater) {
+		t.Fatalf("expected retryable close instead of replay without initial stats, got %v", err)
+	}
+}
+
 // TestE2EWorkerEntryBatchIngest covers the worker->hub batching hop: a single
 // MsgEntryBatch frame must be indistinguishable from the same entries arriving
 // as individual MsgEntry frames — every entry enriched, stored, sequenced and

@@ -69,6 +69,13 @@ series (relay first, then workers by name). `moreSeries` and `moreSamples`
 indicate response truncation, not storage loss. Query one node or a narrower
 window to avoid truncation.
 
+The dashboard uses `hubStartedAt` from the existing stats feed to tell a hub
+restart from a WebSocket reconnect. A fixed range that reaches before the
+current hub started shows an observation-history warning, even after reloading
+the page. This is a hub lifetime boundary, not the exact interval of missing
+traffic or proof of coverage since startup. The dashboard does not need
+access to `/api/coverage` to show the warning.
+
 `entryBuffer` gives separately timestamped **current** ring occupancy (entry
 count, capacity, serialized bytes and byte budget), even for historical
 queries. It is not a count of evictions and says nothing about which node or

@@ -57,5 +57,5 @@ export function TrafficEmptyState({
       </div>
     );
   }
-  return <span role="status">{fixedRange ? "No traffic in this time range" : "Waiting for traffic…"}</span>;
+  return <span role="status">{fixedRange ? "No retained traffic in this time range" : "Waiting for traffic…"}</span>;
 }

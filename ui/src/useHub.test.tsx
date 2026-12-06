@@ -18,7 +18,7 @@ import { act } from "react-dom/test-utils";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushUpdater, MAX_ENTRIES, mergeEntries, retractEntries, useHub, type HubState } from "./useHub";
-import type { Entry, Envelope } from "./types";
+import type { Entry, Envelope, Stats } from "./types";
 
 class FakeWebSocket {
   static OPEN = 1;
@@ -68,13 +68,18 @@ function setVisibility(state: "visible" | "hidden") {
   });
 }
 
-describe("useHub background-tab flush", () => {
+describe("useHub", () => {
   let container: HTMLDivElement;
   let root: Root;
   let latest: HubState | null;
   let rafCallbacks: FrameRequestCallback[];
   let rafStub: ReturnType<typeof vi.fn>;
   let cafStub: ReturnType<typeof vi.fn>;
+
+  function Harness({ filter = "" }: { filter?: string }) {
+    latest = useHub(filter);
+    return null;
+  }
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -96,10 +101,6 @@ describe("useHub background-tab flush", () => {
     root = createRoot(container);
     latest = null;
 
-    function Harness() {
-      latest = useHub("");
-      return null;
-    }
     act(() => {
       root.render(<Harness />);
     });
@@ -154,6 +155,49 @@ describe("useHub background-tab flush", () => {
     expect(latest?.entries.map((e) => e.id)).toEqual(["e1"]);
   });
 
+  it("preserves live state on a browser reconnect and replaces it on a confirmed hub restart", () => {
+    const firstStart = "2026-01-01T10:00:00Z";
+    const stats = (hubStartedAt: string, totalEntries: number): Stats => ({
+      hubStartedAt, totalEntries, entriesPerSec: 0, workers: 1, byProtocol: {}, byStatus: {}, broadcastDropped: 0,
+    });
+    const ws = FakeWebSocket.instances[0];
+    act(() => {
+      ws.onopen?.();
+      ws.emit({ type: "stats", stats: stats(firstStart, 30) });
+    });
+    act(() => latest?.clear());
+    act(() => ws.emit({ type: "entry", entry: { ...fakeEntry("old"), seq: 31 } }));
+    act(() => rafCallbacks[0](0));
+
+    act(() => ws.onclose?.());
+    expect(latest?.hubRestarted).toBe(false);
+    act(() => vi.advanceTimersByTime(2_000));
+    const reconnect = FakeWebSocket.instances[1];
+    act(() => {
+      reconnect.onopen?.();
+      reconnect.emit({ type: "stats", stats: stats(firstStart, 31) });
+    });
+    expect(latest?.hubRestarted).toBe(false);
+    expect(latest?.stats?.totalEntries).toBe(1);
+    expect(latest?.entries.map((e) => e.id)).toEqual(["old"]);
+
+    act(() => reconnect.emit({ type: "entry", entry: { ...fakeEntry("old-buffered"), seq: 32 } }));
+    act(() => reconnect.onclose?.());
+    act(() => vi.advanceTimersByTime(2_000));
+    const restarted = FakeWebSocket.instances[2];
+    act(() => {
+      restarted.onopen?.();
+      restarted.emit({ type: "stats", stats: stats("2026-01-01T10:02:00Z", 1) });
+      restarted.emit({ type: "entry", entry: { ...fakeEntry("new-replay"), seq: 1 } });
+    });
+    expect(cafStub).toHaveBeenCalledWith(2);
+    act(() => rafCallbacks[2](0));
+    expect(latest?.hubRestarted).toBe(true);
+    expect(latest?.stats?.totalEntries).toBe(1);
+    expect(latest?.statsHistory.map((point) => point.totalEntries)).toEqual([1]);
+    expect(latest?.entries.map((e) => e.id)).toEqual(["new-replay"]);
+  });
+
   it("treats an entryBatch frame as its entries in order, through the same buffer path", () => {
     const ws = FakeWebSocket.instances[0];
 
@@ -173,6 +217,45 @@ describe("useHub background-tab flush", () => {
 
     // Newest first after flush, so the batch's oldest ends up last.
     expect(latest?.entries.map((e) => e.id)).toEqual(["b3", "b2", "b1"]);
+  });
+
+  it("applies the Clear cutoff to reconnects but not a new subscription", () => {
+    const stats: Stats = {
+      hubStartedAt: "2026-01-01T10:00:00Z", totalEntries: 1, entriesPerSec: 0,
+      workers: 1, byProtocol: {}, byStatus: {}, broadcastDropped: 0,
+    };
+    const original = { ...fakeEntry("row"), seq: 1 };
+    const corrected = { ...original, rev: 1 };
+    const flush = () => act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    const connect = (socket: FakeWebSocket) => {
+      socket.onopen?.();
+      socket.emit({ type: "stats", stats });
+    };
+    const first = FakeWebSocket.instances[0];
+    act(() => {
+      connect(first);
+      first.emit({ type: "entry", entry: original });
+    });
+    flush();
+    act(() => latest?.clear());
+    act(() => first.onclose?.());
+    act(() => vi.advanceTimersByTime(2_000));
+    const reconnect = FakeWebSocket.instances[1];
+    act(() => {
+      connect(reconnect);
+      reconnect.emit({ type: "entry", entry: corrected });
+    });
+    flush();
+    expect(latest?.entries).toEqual([]);
+
+    act(() => root.render(<Harness filter="protocol == http" />));
+    const newQuery = FakeWebSocket.instances[2];
+    act(() => {
+      connect(newQuery);
+      newQuery.emit({ type: "entry", entry: corrected });
+    });
+    flush();
+    expect(latest?.entries).toEqual([corrected]);
   });
 
   it("upserts a correction in place, retracts rows, and keeps cleared rows cleared", () => {

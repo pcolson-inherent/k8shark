@@ -191,6 +191,7 @@ body {
 }
 .saved-views-actions, .entry-link-status { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .entry-link-status { padding: 8px 18px; border-bottom: 1px solid var(--border); }
+.history-notice { padding: 8px 18px; border-bottom: 1px solid var(--border); border-left: 3px solid var(--warn); }
 .filter-actions { display: flex; align-items: center; gap: 10px; margin-top: 9px; }
 .count { color: var(--text-faint); font-family: var(--mono); font-size: 11px; margin-right: auto; }
 .toggle {

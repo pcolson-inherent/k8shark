@@ -348,6 +348,10 @@ export function App() {
     focusFilter();
   }, [closeSelection]);
 
+  const historyUnavailable = range
+    ? Date.parse(range.since) < Date.parse(hub.stats?.hubStartedAt ?? "")
+    : hub.hubRestarted;
+  const historyKey = hub.hubRestarted ? hub.stats?.hubStartedAt : undefined;
   const emptyState = hub.entries.length === 0 && (
     <TrafficEmptyState
       requestError={hub.requestError}
@@ -414,7 +418,15 @@ export function App() {
           label: range === comparison?.current ? "Switch to baseline window" : "Switch to current window",
           onClick: () => changeRange(otherComparisonRange),
         } : undefined} />
-      <Timeline filter={filter} onRangeSelect={selectRange} />
+      {historyUnavailable && (
+        <div className="history-notice" role="status">
+          <strong>{range ? "Observation history unavailable for part or all of this range." : "Hub restarted."}</strong>{" "}
+          {range ? "The selected range includes time before this hub instance started." :
+            "Pre-restart observation history is no longer available from the hub."}{" "}
+          Missing history does not mean there was no traffic.
+        </div>
+      )}
+      <Timeline key={historyKey} filter={filter} onRangeSelect={selectRange} />
       {entryError && (
         <div className="entry-link-status">
           <span role="status">{entryError === "missing" ? "Entry no longer retained." : "Could not load the linked entry."}</span>
@@ -441,20 +453,20 @@ export function App() {
         ) : view === "map" ? (
           !mapFocus && range && (hub.loadingRange || hub.requestError)
             ? <div className="map-empty">{emptyState}</div>
-            : <ServiceMap entries={hub.entries} filter={filter} range={range} focus={mapFocus}
+            : <ServiceMap key={historyKey} entries={hub.entries} filter={filter} range={range} focus={mapFocus}
                 onFocus={setMapFocus} onApply={openGraphCalls} />
         ) : view === "policies" ? (
-          <PoliciesView onApply={applyClauseAndShowList} />
+          <PoliciesView key={historyKey} onApply={applyClauseAndShowList} />
         ) : view === "compare" ? (
-          <TrafficDiffView filter={filter} range={range} onPivot={openComparisonEntries} />
+          <TrafficDiffView key={historyKey} filter={filter} range={range} onPivot={openComparisonEntries} />
         ) : view === "failures" ? (
-          <FailuresView filter={filter} range={range} onExamples={openFailureExamples} />
+          <FailuresView key={historyKey} filter={filter} range={range} onExamples={openFailureExamples} />
         ) : view === "dns" ? (
-          <DnsView filter={filter} range={range} onOpenEntry={openFailureExamples} />
+          <DnsView key={historyKey} filter={filter} range={range} onOpenEntry={openFailureExamples} />
         ) : view === "namespaces" ? (
-          <NamespacesView filter={filter} range={range} onApply={showNamespaceEntries} />
+          <NamespacesView key={historyKey} filter={filter} range={range} onApply={showNamespaceEntries} />
         ) : (
-          <TopView filter={filter} range={range} onApply={applyClauseAndShowList} onSlowestRequests={openSlowest} />
+          <TopView key={historyKey} filter={filter} range={range} onApply={applyClauseAndShowList} onSlowestRequests={openSlowest} />
         )}
         {selectedLive && (
           <EntryDetail entry={selectedLive} onClose={closeDetail} onApply={applyClauseAndShowList} onOpenTrace={openTrace}

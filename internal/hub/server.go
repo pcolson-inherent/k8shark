@@ -111,6 +111,7 @@ type Server struct {
 	aggCache      map[string]aggCacheEntry
 	aggCacheBytes int
 	store         *store
+	startedAt     time.Time
 	log           *slog.Logger
 	upgrader      websocket.Upgrader
 	apiToken      string
@@ -324,6 +325,7 @@ func New(log *slog.Logger, opts Options) *Server {
 	}
 	s := &Server{
 		store:        newStore(size, opts.BufferBytes),
+		startedAt:    time.Now().UTC(),
 		log:          log,
 		apiToken:     opts.APIToken,
 		workerToken:  opts.WorkerToken,
@@ -1231,6 +1233,15 @@ func (s *Server) handleFront(w http.ResponseWriter, r *http.Request) {
 
 	s.log.Debug("front client connected", "remote", r.RemoteAddr)
 
+	// Send the hub instance boundary before any replay so a reconnecting
+	// dashboard can discard old-instance state before accepting new rows.
+	if stats := s.statsBytes(); len(stats) == 0 || !c.trySend(stats) {
+		s.log.Debug("front closed before replay: initial stats unavailable", "remote", r.RemoteAddr)
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "initial stats unavailable"),
+			time.Now().Add(time.Second))
+		return
+	}
 	if filterErr != nil {
 		if b, err := json.Marshal(api.Envelope{Type: api.MsgFilterError, Error: filterErr.Error()}); err == nil {
 			c.trySend(b)
@@ -1246,7 +1257,6 @@ func (s *Server) handleFront(w http.ResponseWriter, r *http.Request) {
 	// that at the cost of a vanishingly rare single missed entry landing in
 	// this now much narrower gap, which is the better trade for a live feed.
 	s.replayHistory(c, pred)
-	c.trySend(s.statsBytes())
 
 	s.mu.Lock()
 	s.frontClients[c] = struct{}{}
@@ -1736,6 +1746,7 @@ func (s *Server) statsLoop(ctx context.Context) {
 // the store doesn't own (broadcastDropped is tracked on Server, see broadcast).
 func (s *Server) statsSnapshot() api.Stats {
 	st := s.store.stats(int(atomic.LoadInt32(&s.workerCount)))
+	st.HubStartedAt = &s.startedAt
 	st.BroadcastDropped = atomic.LoadInt64(&s.broadcastDropped)
 	return st
 }
