@@ -12,7 +12,9 @@ image=$(awk '$1 == "FROM" && $2 ~ /^nginx:/ {print $2}' build/front.Dockerfile)
 test -n "$image"
 docker run --rm --network none -v "$fixture:/test:ro" "$image" sh -eu -c '
     rm /etc/nginx/conf.d/default.conf
-    export FRONT_SERVICE_HOSTS="k8shark-front.observe.svc" FRONT_ALLOWED_HOSTS="observe.example.com"
+    long_service=k8shark-front.observability-infrastructure-team.svc.cluster.local
+    export FRONT_SERVICE_HOSTS="k8shark-front.observe.svc $long_service"
+    export FRONT_ALLOWED_HOSTS="observe.example.com network.example.com routes.example.com traffic.example.com default"
     export HUB_HOST=127.0.0.1 HUB_PORT=8443 HUB_SCHEME=https HUB_TLS_CA_FILE=/test/ca.pem HUB_TOKEN=fixture HUB_CAPTURE_TOKEN=fixture
     sh /test/front-hosts.sh
     cat > /etc/nginx/conf.d/backend.conf <<EOF_BACKEND
@@ -38,7 +40,8 @@ EOF_BACKEND
     }
     render hub.test
     nginx
-    for host in localhost:8899 "[::1]" k8shark-front.observe.svc observe.example.com; do
+    for host in localhost:8899 "[::1]" k8shark-front.observe.svc "$long_service" \
+        observe.example.com network.example.com routes.example.com traffic.example.com default; do
         test "$(request "$host" /api/explain-connection)" = hub
     done
     test "$(request localhost /api/entry/example/explanation)" = hub
