@@ -753,6 +753,7 @@ func TestE2EWorkerEntryBatchIngest(t *testing.T) {
 	}
 
 	batch := []*api.Entry{httpEntry("b1"), httpEntry("b2"), httpEntry("b3")}
+	batch[0].Node = "different-node"
 	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntryBatch, Entries: batch})
 
 	// All three must reach the front, oldest first.
@@ -778,6 +779,9 @@ func TestE2EWorkerEntryBatchIngest(t *testing.T) {
 	}
 	seqs := map[int64]bool{}
 	for _, e := range all {
+		if e.Node != "node-b" {
+			t.Errorf("entry %s attributed to %q, want node-b from hello", e.ID, e.Node)
+		}
 		if e.Seq == 0 {
 			t.Errorf("entry %s has no Seq assigned", e.ID)
 		}

@@ -359,8 +359,8 @@ func (x *isolation) writeMetrics(b *strings.Builder) {
 	fmt.Fprintf(b, "# HELP %s Namespace crossing observations since hub start.\n# TYPE %s counter\n", name, name)
 	for _, series := range []map[crossingKey]uint64{x.series, x.folded} {
 		for k, n := range series {
-			fmt.Fprintf(b, "%s{src_namespace=%q,dst_namespace=%q,via=%q,expected=%q} %d\n",
-				name, k.src, k.dst, k.via, strconv.FormatBool(k.expected), n)
+			fmt.Fprintf(b, "%s{src_namespace=%s,dst_namespace=%s,via=%s,expected=%q} %d\n",
+				name, metricLabel(k.src), metricLabel(k.dst), metricLabel(k.via), strconv.FormatBool(k.expected), n)
 		}
 	}
 	fmt.Fprintf(b, "# HELP k8shark_namespace_crossing_overflow_total Crossing observations folded into other.\n"+

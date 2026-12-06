@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -9,6 +10,47 @@ import (
 	"testing"
 	"time"
 )
+
+func TestCachedAggAdmissionAndCanceledBuild(t *testing.T) {
+	s := &Server{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan struct{}, maxAggBuilds)
+	results := make(chan error, maxAggBuilds)
+	for i := 0; i < maxAggBuilds; i++ {
+		go func() {
+			_, err := s.cachedAgg(ctx, fmt.Sprint(i), func() ([]byte, error) {
+				started <- struct{}{}
+				<-ctx.Done()
+				return []byte("stale"), nil
+			})
+			results <- err
+		}()
+	}
+	for i := 0; i < maxAggBuilds; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("distinct builds did not start concurrently")
+		}
+	}
+	build := func() ([]byte, error) { return []byte("fresh"), nil }
+	if _, err := s.cachedAgg(t.Context(), "overflow", build); !errors.Is(err, errQueryBusy) {
+		t.Errorf("overflow error=%v, want %v", err, errQueryBusy)
+	}
+	cancel()
+	for i := 0; i < maxAggBuilds; i++ {
+		if err := <-results; !errors.Is(err, context.Canceled) {
+			t.Errorf("build error=%v, want context cancellation", err)
+		}
+	}
+	for i := 0; i < maxAggBuilds; i++ {
+		got, err := s.cachedAgg(t.Context(), fmt.Sprint(i), build)
+		if err != nil || string(got) != "fresh" {
+			t.Errorf("retry body=%q error=%v", got, err)
+		}
+	}
+}
 
 func TestCachedAggCoalescesAndExpires(t *testing.T) {
 	s := &Server{}
@@ -21,7 +63,7 @@ func TestCachedAggCoalescesAndExpires(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			b, err := s.cachedAgg("same", build)
+			b, err := s.cachedAgg(t.Context(), "same", build)
 			if err != nil || string(b) != "ok" {
 				t.Errorf("body=%q error=%v", b, err)
 			}
@@ -36,7 +78,7 @@ func TestCachedAggCoalescesAndExpires(t *testing.T) {
 		entry := s.aggCache["same"]
 		entry.at = time.Now().Add(-2 * aggCacheTTL)
 		s.aggCache["same"] = entry
-		if _, err := s.cachedAgg("same", build); err != nil {
+		if _, err := s.cachedAgg(t.Context(), "same", build); err != nil {
 			t.Fatal(err)
 		}
 		if s.aggCacheBytes != 2 {
@@ -61,19 +103,19 @@ func TestCachedAggEntryAndByteBounds(t *testing.T) {
 		}
 	}
 	for i := 0; i < 40; i++ {
-		_, _ = s.cachedAgg(fmt.Sprint(i), func() ([]byte, error) { return []byte("x"), nil })
+		_, _ = s.cachedAgg(t.Context(), fmt.Sprint(i), func() ([]byte, error) { return []byte("x"), nil })
 		check()
 	}
 	for i := 0; i < 8; i++ {
-		_, _ = s.cachedAgg(fmt.Sprint("large", i), func() ([]byte, error) { return make([]byte, 1<<20), nil })
+		_, _ = s.cachedAgg(t.Context(), fmt.Sprint("large", i), func() ([]byte, error) { return make([]byte, 1<<20), nil })
 		check()
 	}
 	for i := 0; i < 2; i++ {
-		_, err := s.cachedAgg("error", func() ([]byte, error) { return nil, errors.New("bad") })
+		_, err := s.cachedAgg(t.Context(), "error", func() ([]byte, error) { return nil, errors.New("bad") })
 		if err == nil {
 			t.Fatal("missing error")
 		}
-		_, _ = s.cachedAgg("huge", func() ([]byte, error) { return make([]byte, (4<<20)+1), nil })
+		_, _ = s.cachedAgg(t.Context(), "huge", func() ([]byte, error) { return make([]byte, (4<<20)+1), nil })
 		if _, ok := s.aggCache["error"]; ok {
 			t.Fatal("error cached")
 		}
@@ -94,9 +136,6 @@ func TestAggregateCacheHandlerQueryIsolation(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatalf("query=%q code=%d body=%s", q, w.Code, w.Body.String())
 		}
-		if _, ok := s.aggCache["summary:"+r.URL.RequestURI()]; !ok {
-			t.Fatalf("missing key for %q", q)
-		}
 	}
 	for _, q := range []string{"", "?focus=foo", "?filter=protocol%20%3D%3D%20http"} {
 		r := httptest.NewRequest("GET", "/api/graph"+q, nil)
@@ -105,11 +144,21 @@ func TestAggregateCacheHandlerQueryIsolation(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatalf("graph query=%q code=%d", q, w.Code)
 		}
-		if _, ok := s.aggCache["graph:"+r.URL.RequestURI()]; !ok {
-			t.Fatalf("missing graph key for %q", q)
-		}
 	}
 	if len(s.aggCache) != len(queries)+3 {
 		t.Fatal("distinct queries shared keys")
+	}
+	for _, path := range []string{
+		"/api/summary?ignored=fixture",
+		"/api/graph?filter=protocol+%3D%3D+http&ignored=fixture",
+	} {
+		w := httptest.NewRecorder()
+		s.handler().ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 200 {
+			t.Fatalf("query=%q code=%d body=%s", path, w.Code, w.Body.String())
+		}
+	}
+	if len(s.aggCache) != len(queries)+3 {
+		t.Fatal("irrelevant query parameters or equivalent encoding split a cache key")
 	}
 }

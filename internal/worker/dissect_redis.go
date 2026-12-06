@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,12 +19,24 @@ import (
 )
 
 // Bounds so a garbled or TLS-encrypted stream misparsed as RESP can't drive a
-// huge allocation or a stack overflow.
+// huge allocation or a stack overflow. Wire limits (maxRESPBulk,
+// maxRESPElements, maxRESPWireElements, maxRESPDepth, line lengths) reject a
+// value; materialization budgets (maxRESPCapture, maxRESPValueBytes,
+// maxRESPKeep) only bound what is kept in memory, so an over-budget value is
+// still consumed in full and the stream stays in sync. The budgets are
+// cumulative over one top-level value, including nested aggregates and RESP3
+// attributes: a deep or wide reply cannot multiply a per-element cap.
 const (
-	maxRESPBulk     = 512 << 20 // wire-sanity cap per bulk string (redis' own proto-max-bulk-len default)
-	maxRESPCapture  = 1 << 20   // bulk bytes materialized in memory; the rest is discarded, not allocated
-	maxRESPElements = 1 << 20   // aggregate elements per array/map
-	maxRESPDepth    = 64        // nesting depth (guards unbounded recursion)
+	maxRESPBulk         = 512 << 20 // wire-sanity cap per bulk string (redis' own proto-max-bulk-len default)
+	maxRESPCapture      = 8 << 10   // bulk/line bytes materialized per element; display uses a short prefix
+	maxRESPValueBytes   = 1 << 20   // bytes materialized per top-level value, all elements together
+	maxRESPElements     = 1 << 20   // wire elements per aggregate
+	maxRESPWireElements = 1 << 24   // wire elements per top-level value, all aggregates together
+	maxRESPKeep         = 4096      // elements materialized per top-level value; the rest are parsed and dropped
+	maxRESPAttrs        = 32        // RESP3 attribute pairs kept per value
+	maxRESPLine         = 64 << 10  // inline command line (redis' PROTO_INLINE_MAX_SIZE)
+	maxRESPLenLine      = 24        // length/count header line
+	maxRESPDepth        = 64        // nesting depth, attribute prefixes included (guards unbounded recursion)
 )
 
 var errRESP = errors.New("redis: RESP value exceeds bounds")
@@ -284,7 +297,7 @@ type redisAck struct {
 }
 
 func redisSubscriptionAck(v respVal, tag string) (redisAck, bool) {
-	if len(v.arr) != 3 || v.arr[2].typ != ':' {
+	if v.count() != 3 || len(v.arr) != 3 || v.arr[2].typ != ':' {
 		return redisAck{}, false
 	}
 	switch tag {
@@ -366,35 +379,79 @@ type respVal struct {
 	arr   []respVal
 	null  bool
 	attrs map[string]string // RESP3 |attribute pairs preceding this value
+
+	// n is an aggregate's wire element count (2 per map pair) and size a bulk
+	// string's wire length; cut reports that str or arr holds less than that
+	// because a materialization budget ran out.
+	n, size int
+	cut     bool
+}
+
+// count is the aggregate's element count on the wire, which arr may fall
+// short of once the parser stops materializing elements.
+func (v respVal) count() int {
+	return max(v.n, len(v.arr))
 }
 
 // parseRESP reads one complete RESP value (RESP2 and the common RESP3 types).
 func parseRESP(br *bufio.Reader) (respVal, error) {
-	return parseRESPDepth(br, 0)
+	p := respParser{br: br, bytes: maxRESPValueBytes, keep: maxRESPKeep, wire: maxRESPWireElements}
+	return p.value(0, true)
 }
 
-func parseRESPDepth(br *bufio.Reader, depth int) (respVal, error) {
+// respParser carries the cumulative budgets of one top-level value.
+type respParser struct {
+	br    *bufio.Reader
+	bytes int // materialized bytes left
+	keep  int // materialized elements left
+	wire  int // wire elements left
+}
+
+// value parses one value at depth. With keep false the value is validated
+// and consumed but nothing is materialized (an element past maxRESPKeep).
+func (p *respParser) value(depth int, keep bool) (respVal, error) {
 	if depth > maxRESPDepth {
 		return respVal{}, errRESP
 	}
-	t, err := br.ReadByte()
+	t, err := p.br.ReadByte()
 	if err != nil {
 		return respVal{}, err
 	}
-	switch t {
-	case '+', '-', ':', ',', '(', '#':
-		// simple string / error / integer / RESP3 double / big number / boolean
-		line, err := readCRLF(br)
-		return respVal{typ: t, str: line}, err
-	case '_': // RESP3 null
-		_, err := readCRLF(br)
-		return respVal{typ: t, null: true}, err
-	case '$', '=', '!': // bulk string / RESP3 verbatim string or blob error
-		line, err := readCRLF(br)
+	// RESP3 attributes prefix the value they annotate. Consecutive prefixes
+	// are folded iteratively, each one counting as a nesting level.
+	var attrs map[string]string
+	for t == '|' {
+		attr, err := p.aggregate('|', depth, 2, keep)
 		if err != nil {
 			return respVal{}, err
 		}
-		n, err := strconv.Atoi(line)
+		attrs = mergeRESPAttrs(attrs, attr)
+		if depth++; depth > maxRESPDepth {
+			return respVal{}, errRESP
+		}
+		if t, err = p.br.ReadByte(); err != nil {
+			return respVal{}, err
+		}
+	}
+	v, err := p.typed(t, depth, keep)
+	if err != nil {
+		return respVal{}, err
+	}
+	v.attrs = attrs
+	return v, nil
+}
+
+func (p *respParser) typed(t byte, depth int, keep bool) (respVal, error) {
+	switch t {
+	case '+', '-', ':', ',', '(', '#':
+		// simple string / error / integer / RESP3 double / big number / boolean
+		line, cut, err := p.line(keep, maxRESPBulk)
+		return respVal{typ: t, str: line, cut: cut}, err
+	case '_': // RESP3 null
+		_, _, err := readRESPLine(p.br, 0, maxRESPLenLine)
+		return respVal{typ: t, null: true}, err
+	case '$', '=', '!': // bulk string / RESP3 verbatim string or blob error
+		n, err := respLength(p.br)
 		if err != nil {
 			return respVal{}, err
 		}
@@ -404,77 +461,151 @@ func parseRESPDepth(br *bufio.Reader, depth int) (respVal, error) {
 		if n > maxRESPBulk {
 			return respVal{}, errRESP
 		}
-		// Materialize at most maxRESPCapture bytes (display/filtering only
-		// ever uses a bounded prefix) and discard the rest plus the trailing
-		// CRLF, so a multi-MiB SET value can't drive a matching allocation.
-		take := n
-		if take > maxRESPCapture {
-			take = maxRESPCapture
+		// Materialize a bounded prefix (display/filtering only ever uses a
+		// short one) and discard the rest plus the trailing CRLF, so a
+		// multi-MiB SET value can't drive a matching allocation. The per-value
+		// budget is shared: a few large bulks can't starve the elements after
+		// them of more than their own capped share.
+		take := 0
+		if keep {
+			take = min(n, maxRESPCapture, p.bytes)
+			p.bytes -= take
 		}
-		buf := make([]byte, take)
-		if _, err := io.ReadFull(br, buf); err != nil {
-			return respVal{}, err
+		var sb strings.Builder
+		sb.Grow(take)
+		if _, err := io.CopyN(&sb, p.br, int64(take)); err != nil {
+			return respVal{}, unexpectedEOF(err)
 		}
-		if _, err := io.CopyN(io.Discard, br, int64(n-take)+2); err != nil {
-			return respVal{}, err
+		if _, err := p.br.Discard(n - take + 2); err != nil {
+			return respVal{}, unexpectedEOF(err)
 		}
-		return respVal{typ: t, str: string(buf)}, nil
+		return respVal{typ: t, str: sb.String(), size: n, cut: take < n}, nil
 	case '*', '~', '>': // array / RESP3 set / RESP3 push (n elements)
-		return parseRESPAgg(br, t, depth, 1)
+		return p.aggregate(t, depth, 1, keep)
 	case '%': // RESP3 map (n key/value pairs => 2n elements)
-		return parseRESPAgg(br, t, depth, 2)
-	case '|': // RESP3 attribute: 2n elements, then the actual value follows
-		attr, err := parseRESPAgg(br, '|', depth, 2)
-		if err != nil {
-			return respVal{}, err
-		}
-		v, err := parseRESPDepth(br, depth)
-		if err != nil {
-			return respVal{}, err
-		}
-		v.attrs = respAttrMap(attr)
-		return v, nil
+		return p.aggregate(t, depth, 2, keep)
 	default:
-		// Inline command, e.g. "PING\r\n" — t is the first char.
-		line, err := readCRLF(br)
-		return respVal{typ: 'i', str: string(t) + line}, err
+		// Inline command, e.g. "PING\r\n" — t is the first char. Redis itself
+		// rejects inline requests above PROTO_INLINE_MAX_SIZE.
+		line, cut, err := p.line(keep, maxRESPLine-1)
+		if err != nil {
+			return respVal{}, err
+		}
+		return respVal{typ: 'i', str: string(t) + line, cut: cut}, nil
 	}
 }
 
-// parseRESPAgg parses an aggregate (array/set/push/map). mult is 2 for maps.
-func parseRESPAgg(br *bufio.Reader, t byte, depth, mult int) (respVal, error) {
-	line, err := readCRLF(br)
-	if err != nil {
-		return respVal{}, err
+// line reads a CRLF line charged to the value budget; limit is the longest
+// line accepted on the wire.
+func (p *respParser) line(keep bool, limit int) (string, bool, error) {
+	want := 0
+	if keep {
+		want = min(maxRESPCapture, p.bytes)
 	}
-	n, err := strconv.Atoi(line)
+	line, cut, err := readRESPLine(p.br, want, limit)
+	p.bytes -= len(line)
+	return line, cut, err
+}
+
+// aggregate parses an aggregate (array/set/push/map/attribute). mult is 2 for
+// maps and attributes.
+func (p *respParser) aggregate(t byte, depth, mult int, keep bool) (respVal, error) {
+	n, err := respLength(p.br)
 	if err != nil {
 		return respVal{}, err
 	}
 	if n < 0 {
 		return respVal{typ: t, null: true}, nil
 	}
-	count := n * mult
-	if count < 0 || count > maxRESPElements {
+	if n > maxRESPElements/mult {
 		return respVal{}, errRESP
 	}
-	arr := make([]respVal, 0, min(count, 64)) // grow on demand; avoid huge prealloc
+	count := n * mult
+	if p.wire -= count; p.wire < 0 {
+		return respVal{}, errRESP
+	}
+	var arr []respVal
+	if keep && count > 0 {
+		arr = make([]respVal, 0, min(count, 64, max(p.keep, 1))) // grow on demand; avoid huge prealloc
+	}
 	for i := 0; i < count; i++ {
-		el, err := parseRESPDepth(br, depth+1)
+		keepEl := keep && p.keep > 0
+		if keepEl {
+			p.keep--
+		}
+		el, err := p.value(depth+1, keepEl)
 		if err != nil {
 			return respVal{}, err
 		}
-		arr = append(arr, el)
+		if keepEl {
+			arr = append(arr, el)
+		}
 	}
-	return respVal{typ: t, arr: arr}, nil
+	return respVal{typ: t, arr: arr, n: count, cut: len(arr) < count}, nil
 }
 
-func readCRLF(br *bufio.Reader) (string, error) {
-	line, err := br.ReadString('\n')
+// respLength reads a length/count header line.
+func respLength(br *bufio.Reader) (int, error) {
+	line, _, err := readRESPLine(br, maxRESPLenLine, maxRESPLenLine)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
-	return strings.TrimRight(line, "\r\n"), nil
+	return strconv.Atoi(line)
+}
+
+// readRESPLine reads one LF-terminated line, returning at most keep bytes of
+// it without the trailing CR/LF and whether more was dropped. A line longer
+// than limit is an error. Only the kept prefix is ever buffered beyond
+// bufio's own buffer, so an endless line costs no memory.
+func readRESPLine(br *bufio.Reader, keep, limit int) (string, bool, error) {
+	var kept []byte
+	total, cut := 0, false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if err != nil && err != bufio.ErrBufferFull {
+			return "", false, unexpectedEOF(err)
+		}
+		done := err == nil
+		total += len(frag)
+		if total > limit+2 { // + CRLF
+			return "", false, errRESP
+		}
+		// Keep one spare byte so a CR right at the boundary isn't counted as a cut.
+		if room := keep + 1 - len(kept); room > 0 {
+			kept = append(kept, frag[:min(len(frag), room)]...)
+		}
+		if done {
+			break
+		}
+	}
+	kept = bytes.TrimRight(kept, "\r\n")
+	if len(kept) > keep {
+		kept, cut = kept[:keep], true
+	} else if total-len(kept) > 2 {
+		cut = true
+	}
+	return string(kept), cut, nil
+}
+
+// unexpectedEOF turns a clean EOF in the middle of a value into
+// io.ErrUnexpectedEOF; other errors pass through.
+func unexpectedEOF(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// mergeRESPAttrs folds one attribute aggregate into m, keeping at most
+// maxRESPAttrs pairs.
+func mergeRESPAttrs(m map[string]string, attr respVal) map[string]string {
+	for i := 0; i+1 < len(attr.arr) && len(m) < maxRESPAttrs; i += 2 {
+		if m == nil {
+			m = make(map[string]string, min(len(attr.arr)/2, maxRESPAttrs))
+		}
+		m[redisScalar(attr.arr[i])] = redisScalar(attr.arr[i+1])
+	}
+	return m
 }
 
 // renderRedisCommand flattens a RESP command value to a printable line.
@@ -502,9 +633,45 @@ func redisScalar(v respVal) string {
 		for _, el := range v.arr {
 			parts = append(parts, redisScalar(el))
 		}
+		if v.count() > len(v.arr) {
+			parts = append(parts, redisMoreMarker(v.count()-len(v.arr)))
+		}
 		return "[" + strings.Join(parts, " ") + "]"
 	}
-	return redisDisplay(v.str)
+	return redisValueDisplay(v)
+}
+
+// redisValueDisplay is redisDisplay for a parsed value, which may hold only a
+// prefix of its bulk string (respVal.cut). A cut value always reads as cut and
+// a binary one reports its true wire length.
+func redisValueDisplay(v respVal) string {
+	if !v.cut {
+		return redisDisplay(v.str)
+	}
+	s := v.str
+	// Drop a rune split by the materialization cut, so a printable value
+	// isn't misread as binary.
+	for i := len(s) - 1; i >= 0 && i >= len(s)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(s[i]) {
+			if !utf8.FullRuneInString(s[i:]) {
+				s = s[:i]
+			}
+			break
+		}
+	}
+	size := max(v.size, len(v.str))
+	if s != "" && isRedisPrintable(s) {
+		if len(s) > redisMaxValueDisplay {
+			cut := redisMaxValueDisplay
+			for cut > 0 && !utf8.RuneStart(s[cut]) {
+				cut--
+			}
+			s = s[:cut]
+		}
+		return s + "…"
+	}
+	const hexPreview = 32
+	return fmt.Sprintf("\\x%x… (%d bytes)", v.str[:min(len(v.str), hexPreview)], size)
 }
 
 // redisMaxValueDisplay bounds how much of a printable Redis value we render,
@@ -566,8 +733,10 @@ func redisArgs(v respVal) ([]string, bool) {
 		for _, el := range v.arr[:n] {
 			out = append(out, redisScalar(el))
 		}
-		if len(v.arr) > n {
-			return append(out, redisMoreMarker(len(v.arr)-n)), true
+		if v.count() > n {
+			// The marker carries the wire count: redisPendingCommand pairs
+			// subscription confirmations against it.
+			return append(out, redisMoreMarker(v.count()-n)), true
 		}
 		return out, false
 	case 'i':
@@ -704,19 +873,6 @@ func respTypeName(t byte) string {
 	}
 }
 
-// respAttrMap flattens a RESP3 attribute aggregate (alternating key/value) into
-// a string map.
-func respAttrMap(attr respVal) map[string]string {
-	if len(attr.arr) < 2 {
-		return nil
-	}
-	m := make(map[string]string, len(attr.arr)/2)
-	for i := 0; i+1 < len(attr.arr); i += 2 {
-		m[redisScalar(attr.arr[i])] = redisScalar(attr.arr[i+1])
-	}
-	return m
-}
-
 // renderRedisReply describes a RESP reply and reports whether it is an error.
 func renderRedisReply(v respVal) (summary, body string, isErr bool) {
 	switch v.typ {
@@ -739,7 +895,7 @@ func renderRedisReply(v respVal) (summary, body string, isErr bool) {
 		if v.null {
 			return "(nil)", "", false
 		}
-		disp := redisDisplay(v.str)
+		disp := redisValueDisplay(v)
 		return truncate(disp, 120), disp, false
 	case '_':
 		return "(nil)", "", false
@@ -747,13 +903,13 @@ func renderRedisReply(v respVal) (summary, body string, isErr bool) {
 		if v.null {
 			return "(nil)", "", false
 		}
-		return "(array, " + strconv.Itoa(len(v.arr)) + " elements)", "", false
+		return "(array, " + strconv.Itoa(v.count()) + " elements)", "", false
 	case '~':
-		return "(set, " + strconv.Itoa(len(v.arr)) + " elements)", "", false
+		return "(set, " + strconv.Itoa(v.count()) + " elements)", "", false
 	case '%':
-		return "(map, " + strconv.Itoa(len(v.arr)/2) + " pairs)", "", false
+		return "(map, " + strconv.Itoa(v.count()/2) + " pairs)", "", false
 	case '>':
-		return "(push, " + strconv.Itoa(len(v.arr)) + " elements)", "", false
+		return "(push, " + strconv.Itoa(v.count()) + " elements)", "", false
 	case 'i':
 		return v.str, v.str, false
 	}
@@ -770,9 +926,9 @@ func redisPubSubTag(v respVal) string {
 func redisMessage(v respVal, tag string) bool {
 	switch tag {
 	case "message", "smessage":
-		return len(v.arr) == 3
+		return v.count() == 3
 	case "pmessage":
-		return len(v.arr) == 4
+		return v.count() == 4
 	default:
 		return false
 	}

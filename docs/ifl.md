@@ -22,7 +22,7 @@ comparison := field operator value
 ```
 
 - **Booleans:** `and`, `or`, `not`, with parentheses. `and` binds tighter than `or`.
-- **Bare token:** a value with no `field operator` around it is a full-text
+- **Bare token (at most 16 per expression):** a value with no `field operator` around it is a full-text
   substring match across the entry (e.g. `checkout`, or `"GET /api"`).
 - **Quoting:** string values may be quoted (`"kube-system"`) or bare when
   unambiguous (`dns`, `500`). Quote anything with spaces or special chars.

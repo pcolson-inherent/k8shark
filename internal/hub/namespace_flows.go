@@ -195,12 +195,14 @@ func (s *Server) handleNamespaceFlows(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	body, err := s.cachedAgg("namespace-flows:"+r.URL.RequestURI(), func() ([]byte, error) {
+	ctx := r.Context()
+	key := aggregateKey(r, "filter", "since", "until", "unexpectedOnly")
+	body, err := s.cachedAgg(ctx, key, func() ([]byte, error) {
 		var entries []*api.Entry
 		if s.isolation != nil {
 			entries = s.store.snapshotEntries(s.store.capacity)
 		}
-		res := summarizeNamespaceFlows(entries, pred, scoped, unexpectedOnly, window)
+		res := summarizeNamespaceFlows(entries, whileActive(ctx, pred), scoped, unexpectedOnly, window)
 		res.Inventory.Errors = []string{}
 		if s.isolation != nil {
 			i := s.isolation.inv.Load()
@@ -216,7 +218,7 @@ func (s *Server) handleNamespaceFlows(w http.ResponseWriter, r *http.Request) {
 		return json.Marshal(res)
 	})
 	if err != nil {
-		http.Error(w, "encode namespace flows: "+err.Error(), http.StatusInternalServerError)
+		writeAggregateError(w, r, "namespace flows", err)
 		return
 	}
 	writeCachedJSON(w, body)

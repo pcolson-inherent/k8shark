@@ -55,7 +55,18 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 			limit = clampInt(n, 1, s.store.capacity)
 		}
 	}
-	entries := s.store.recent(limit, pred) // newest first
+	if s.pcapInFlight.Add(1) > 2 {
+		s.pcapInFlight.Add(-1)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many concurrent PCAP exports", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.pcapInFlight.Add(-1)
+	ctx := r.Context()
+	entries := s.store.recent(limit, whileActive(ctx, pred)) // newest first
+	if ctx.Err() != nil {
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
 	w.Header().Set("Content-Disposition", `attachment; filename="k8shark.pcap"`)
@@ -71,6 +82,9 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 	// regardless of the newest-first order recent() returns.
 	var ipID uint16
 	for i := len(entries) - 1; i >= 0; i-- {
+		if ctx.Err() != nil {
+			return
+		}
 		s.writeEntryPackets(pw, entries[i], &ipID)
 	}
 }

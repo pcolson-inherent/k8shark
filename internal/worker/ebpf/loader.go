@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cebpf "github.com/cilium/ebpf"
@@ -41,8 +42,9 @@ const (
 // Linux AF_* constants (bits/socket.h) — matches AF_INET/AF_INET6 in
 // bpf/tls.bpf.c's struct event.family.
 const (
-	afInet  = 2
-	afInet6 = 10
+	afInet       = 2
+	afInet6      = 10
+	maxEventData = 16 << 10 // MAX_DATA in bpf/tls.bpf.c
 )
 
 func decodeEvent(raw []byte) (TLSRecord, error) {
@@ -52,16 +54,13 @@ func decodeEvent(raw []byte) (TLSRecord, error) {
 	dataLen := binary.LittleEndian.Uint32(raw[eventOffDataLen:])
 	lagged := dataLen&eventFlagLagged != 0
 	dataLen &= eventDataMask
-	end := eventOffData + int(dataLen)
-	if end > len(raw) {
-		end = len(raw) // defensive: never index past what the kernel actually gave us
-	}
+	invalidSize := dataLen > maxEventData || dataLen != uint32(len(raw)-eventOffData)
 	rec := TLSRecord{
 		PID:       binary.LittleEndian.Uint32(raw[eventOffPID:]),
 		TID:       binary.LittleEndian.Uint32(raw[eventOffTID:]),
 		ConnID:    binary.LittleEndian.Uint64(raw[eventOffSSLCtx:]),
 		Direction: TLSDirection(raw[eventOffDirection]),
-		Lagged:    lagged,
+		Lagged:    lagged || invalidSize,
 		SrcPort:   binary.LittleEndian.Uint16(raw[eventOffSPort:]),
 		DstPort:   binary.LittleEndian.Uint16(raw[eventOffDPort:]),
 	}
@@ -86,8 +85,8 @@ func decodeEvent(raw []byte) (TLSRecord, error) {
 			rec.DstIP = ipv6String(da)
 		}
 	}
-	if end > eventOffData && !lagged {
-		rec.Data = append([]byte(nil), raw[eventOffData:end]...)
+	if !rec.Lagged && dataLen != 0 {
+		rec.Data = append([]byte(nil), raw[eventOffData:]...)
 	}
 	return rec, nil
 }
@@ -139,12 +138,12 @@ type linuxSource struct {
 		Close() error
 	}
 
-	out chan TLSRecord
+	out  chan TLSRecord
+	lost atomic.Bool
 
-	mu          sync.Mutex
-	attached    map[string]*attachment // devIno -> owned dynamic uprobes
-	staticLinks []link.Link
-	grace       time.Duration
+	mu       sync.Mutex
+	attached map[string]*attachment // devIno -> owned dynamic uprobes
+	grace    time.Duration
 
 	closeOnce sync.Once
 	stop      chan struct{}
@@ -186,36 +185,52 @@ func newSource(cfg Config) (Source, error) {
 }
 
 func (s *linuxSource) Records() <-chan TLSRecord { return s.out }
+func (s *linuxSource) LossDetected() bool        { return s.lost.Load() }
 
 // Attach starts the ring-buffer-drain goroutine and the periodic
 // discoverTargets/attach scan. It never returns an error for "no targets
 // found yet" (pods matching TLS libraries may not exist at startup) — only
 // for conditions that make capture structurally impossible.
 func (s *linuxSource) Attach() error {
-	// Global kprobes for 4-tuple resolution (Phase 2b): attached once, not
-	// per-pid. A failure here is non-fatal — the SSL uprobes still work, the
-	// records just keep their synthetic pid:<n> endpoints.
-	for fn, prog := range map[string]*cebpf.Program{
-		"tcp_sendmsg": s.objs.KprobeTcpSendmsg,
-		"tcp_recvmsg": s.objs.KprobeTcpRecvmsg,
-	} {
-		if prog == nil {
-			continue
-		}
-		l, err := link.Kprobe(fn, prog, nil)
-		if err != nil {
-			s.cfg.Log.Warn("ebpf: kprobe attach failed (endpoints stay synthetic)", "fn", fn, "err", err)
-			continue
-		}
-		s.mu.Lock()
-		s.staticLinks = append(s.staticLinks, l)
-		s.mu.Unlock()
-	}
-
-	s.wg.Add(2)
+	// Do not attach the tuple kprobes: a cached tuple keyed only by thread
+	// can belong to a different socket, especially on SSL_write entry.
+	s.wg.Add(3)
 	go s.drainLoop()
 	go s.scanLoop()
+	go s.watchKernelLoss()
 	return nil
+}
+
+func (s *linuxSource) watchKernelLoss() {
+	defer s.wg.Done()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-tick.C:
+			if s.checkKernelLoss() {
+				go s.Close() // Close joins this goroutine
+				return
+			}
+		}
+	}
+}
+
+func (s *linuxSource) checkKernelLoss() bool {
+	if s.objs.CaptureLoss == nil {
+		return false
+	}
+	var losses uint64
+	err := s.objs.CaptureLoss.Lookup(uint32(0), &losses)
+	if err == nil && losses == 0 {
+		return false
+	}
+	if s.lost.CompareAndSwap(false, true) {
+		s.cfg.Log.Error("ebpf: TLS capture loss cannot be attributed; stopping until restart", "losses", losses, "err", err)
+	}
+	return true
 }
 
 // maxLaggedConns bounds drainLoop's loss ledger. Without connection-close
@@ -239,6 +254,7 @@ func forwardLoss(out chan TLSRecord, lagged map[TLSConnKey]bool, ev TLSRecord) {
 }
 
 func (s *linuxSource) stopOnLedgerOverflow(size int) {
+	s.lost.Store(true)
 	s.cfg.Log.Error("ebpf: lagged-connection ledger saturated; stopping TLS source until restart", "size", size)
 	// Close waits for drainLoop's WaitGroup; never call it inline from there.
 	go s.Close()
@@ -254,19 +270,31 @@ func (s *linuxSource) drainLoop() {
 	// whether their tombstone has been delivered yet. Owned exclusively by
 	// this goroutine — no locking.
 	lagged := map[TLSConnKey]bool{}
+	defer func() {
+		for _, sent := range lagged {
+			if !sent {
+				s.lost.Store(true) // a full output queue prevented delivery of a loss marker
+				break
+			}
+		}
+	}()
 	for {
 		rec, err := s.rd.Read()
 		if err != nil {
 			if errors.Is(err, ringbuf.ErrClosed) {
 				return
 			}
-			s.cfg.Log.Warn("ebpf: ring buffer read error", "err", err)
-			continue
+			s.lost.Store(true)
+			s.cfg.Log.Error("ebpf: ring buffer read failed; stopping TLS capture until restart", "err", err)
+			go s.Close()
+			return
 		}
 		ev, err := decodeEvent(rec.RawSample)
 		if err != nil {
-			s.cfg.Log.Debug("ebpf: drop malformed record", "err", err)
-			continue
+			s.lost.Store(true)
+			s.cfg.Log.Error("ebpf: TLS record has no usable identity; stopping TLS capture until restart", "err", err)
+			go s.Close()
+			return
 		}
 		key := ev.ConnectionKey()
 		if ev.Lagged {
@@ -331,6 +359,11 @@ func (s *linuxSource) rescan() {
 	prog := probeNames(&s.objs)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	select {
+	case <-s.stop:
+		return
+	default:
+	}
 	s.reconcileAttachments(targets, complete, time.Now(), func(t libTarget) ([]link.Link, error) {
 		return attachTarget(prog, t, s.cfg.Log)
 	})
@@ -339,6 +372,7 @@ func (s *linuxSource) rescan() {
 // Caller owns mu; keeping discovery and attachment injection separate allows
 // lifecycle checks without installing real kernel probes.
 func (s *linuxSource) reconcileAttachments(targets []libTarget, complete bool, now time.Time, attach func(libTarget) ([]link.Link, error)) {
+	wasActive := len(s.attached) != 0
 	for _, t := range targets {
 		if a := s.attached[t.devIno]; a != nil {
 			a.lastSeen = now
@@ -349,6 +383,9 @@ func (s *linuxSource) reconcileAttachments(targets []libTarget, complete bool, n
 			s.cfg.Log.Debug("ebpf: attach failed", "lib", t.pathname, "pid", t.pid, "err", err)
 			// Not marked attached: retry on the next rescan (the process
 			// might still be starting up, e.g. its libssl mapping raced us).
+			continue
+		}
+		if len(links) == 0 {
 			continue
 		}
 		s.attached[t.devIno] = &attachment{links: links, lastSeen: now}
@@ -365,31 +402,34 @@ func (s *linuxSource) reconcileAttachments(targets []libTarget, complete bool, n
 			delete(s.attached, key)
 		}
 	}
+	if active := len(s.attached) != 0; active != wasActive && s.cfg.OnActive != nil {
+		s.cfg.OnActive(active)
+	}
 }
 
 func (s *linuxSource) closeAttachments() {
-	for _, l := range s.staticLinks {
-		_ = l.Close()
-	}
-	s.staticLinks = nil
+	wasActive := len(s.attached) != 0
 	for key, a := range s.attached {
 		for _, l := range a.links {
 			_ = l.Close()
 		}
 		delete(s.attached, key)
 	}
+	if wasActive && s.cfg.OnActive != nil {
+		s.cfg.OnActive(false)
+	}
 }
 
 func (s *linuxSource) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.stop)
-		_ = s.rd.Close() // unblocks drainLoop's Read()
-		s.wg.Wait()
-
 		s.mu.Lock()
 		s.closeAttachments()
 		s.mu.Unlock()
 
+		_ = s.rd.Close() // unblocks drainLoop's Read() after kernel production stopped
+		s.wg.Wait()
+		s.checkKernelLoss()
 		s.objs.Close()
 		close(s.out)
 	})

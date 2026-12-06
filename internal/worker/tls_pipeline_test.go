@@ -3,7 +3,7 @@ package worker
 import (
 	"bufio"
 	"context"
-	"io"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -49,6 +49,7 @@ func BenchmarkTLSStreamFeed(b *testing.B) {
 }
 
 func (f *fakeTLSSource) Records() <-chan ebpf.TLSRecord { return f.ch }
+func (f *fakeTLSSource) LossDetected() bool             { return false }
 func (f *fakeTLSSource) Attach() error                  { return nil }
 func (f *fakeTLSSource) Close() error {
 	select {
@@ -323,7 +324,7 @@ func TestChanPipeTruncatesOnLag(t *testing.T) {
 	for {
 		n, err := c.Read(buf)
 		got = append(got, buf[:n]...)
-		if err == io.EOF {
+		if errors.Is(err, errTLSCaptureGap) {
 			break
 		}
 		if err != nil {
@@ -331,7 +332,7 @@ func TestChanPipeTruncatesOnLag(t *testing.T) {
 		}
 	}
 	if string(got) != "ab" {
-		t.Errorf("got %q, want %q (buffered prefix then clean EOF on lag, no interior drop)", got, "ab")
+		t.Errorf("got %q, want %q (buffered prefix then a gap error, no interior drop)", got, "ab")
 	}
 }
 
@@ -347,8 +348,7 @@ func TestChanPipeCloseUnblocksRead(t *testing.T) {
 // TestConsumeTLSLaggedTombstone: a Lagged record (backpressure dropped one of
 // the connection's interior chunks upstream — see the ebpf loader's
 // drainLoop) must close the stream with a clean truncation and count the
-// drop, and a fresh record for the same ConnID afterward must start a NEW
-// stream rather than resume the truncated one past a hole.
+// drop. Later records for that SSL object must never be treated as a fresh stream.
 func TestConsumeTLSLaggedTombstone(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
@@ -356,7 +356,11 @@ func TestConsumeTLSLaggedTombstone(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go p.consumeTLS(ctx, src)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.consumeTLS(ctx, src)
+	}()
 
 	// Half a request, then the tombstone: no entry may be emitted from the
 	// truncated stream, and the lag counter must tick.
@@ -368,6 +372,7 @@ func TestConsumeTLSLaggedTombstone(t *testing.T) {
 	for time.Now().Before(deadline) && s.tlsLagDrops.Load() == 0 {
 		time.Sleep(5 * time.Millisecond)
 	}
+
 	if got := s.tlsLagDrops.Load(); got != 1 {
 		t.Fatalf("tlsLagDrops = %d, want 1", got)
 	}
@@ -375,21 +380,33 @@ func TestConsumeTLSLaggedTombstone(t *testing.T) {
 		t.Fatalf("truncated stream emitted %d entries, want 0", len(got))
 	}
 
-	// Same ConnID again: a complete exchange must pair normally on a new stream.
+	// A slice that looks like a complete exchange doesn't prove a new SSL object.
 	src.ch <- ebpf.TLSRecord{PID: 1, TID: 7, ConnID: 42, Direction: ebpf.TLSDirWrite,
 		Data: []byte("GET /fresh HTTP/1.1\r\nHost: example.com\r\n\r\n")}
 	src.ch <- ebpf.TLSRecord{PID: 1, TID: 7, ConnID: 42, Direction: ebpf.TLSDirRead,
 		Data: []byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")}
+	_ = src.Close()
 
-	var entries []*api.Entry
-	for time.Now().Before(deadline) {
-		entries = drain(s)
-		if len(entries) > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("TLS readers did not finish on source shutdown")
 	}
-	if len(entries) != 1 || entries[0].Request.Path != "/fresh" {
-		t.Fatalf("post-tombstone entries = %+v, want one /fresh pairing", entries)
+	if entries := drain(s); len(entries) != 0 {
+		t.Fatalf("post-tombstone entries = %+v, want none from the quarantined stream", entries)
+	}
+}
+
+func TestConsumeTLSLossDoesNotCompleteCloseDelimitedBody(t *testing.T) {
+	p, src := startTLSIdentityPipeline(t, 4)
+	rec := ebpf.TLSRecord{PID: 1, ConnID: 42, TID: 7}
+	sendTLSIdentityRecord(src, rec, ebpf.TLSDirWrite, "GET /status HTTP/1.1\r\nHost: test\r\n\r\n")
+	waitTLSIdentity(t, "request parsed", func() bool { return tlsIdentityPending(p) == 1 })
+	sendTLSIdentityRecord(src, rec, ebpf.TLSDirRead, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial")
+	rec.Lagged = true
+	src.ch <- rec
+	e := nextTLSIdentityEntry(t, p.sink)
+	if e.Response.HTTP == nil || e.Response.HTTP.BodyState != api.HTTPBodyIncomplete {
+		t.Fatalf("known capture gap looked like clean HTTP EOF: %+v", e.Response.HTTP)
 	}
 }

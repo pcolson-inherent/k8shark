@@ -33,6 +33,7 @@ typedef __u32 __wsum;
 typedef unsigned long size_t;
 
 #define BPF_MAP_TYPE_HASH 1
+#define BPF_MAP_TYPE_ARRAY 2
 #define BPF_MAP_TYPE_RINGBUF 27
 #define BPF_MAP_TYPE_PERCPU_ARRAY 6
 #define BPF_ANY 0
@@ -142,6 +143,23 @@ struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	__uint(max_entries, 16 * 1024 * 1024);
 } events SEC(".maps");
+
+// A failed ring write has no record to identify the affected SSL object.
+// Stop subsequent output instead of handing userspace an undetectable hole.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} capture_loss SEC(".maps");
+
+static __always_inline void note_capture_loss(void)
+{
+	__u32 key = 0;
+	__u64 *loss = bpf_map_lookup_elem(&capture_loss, &key);
+	if (loss)
+		__sync_fetch_and_add(loss, 1);
+}
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -255,9 +273,14 @@ static __always_inline void fill_event(struct event *e, __u64 ssl, __u8 dir)
 static __always_inline int emit_chunk(__u64 ssl, __u8 dir, const void *buf, __u32 len, __u32 terminal)
 {
 	__u32 key = 0;
-	struct event *e = bpf_map_lookup_elem(&scratch, &key);
-	if (!e)
+	__u64 *loss = bpf_map_lookup_elem(&capture_loss, &key);
+	if (!loss || *(volatile __u64 *)loss)
 		return 0;
+	struct event *e = bpf_map_lookup_elem(&scratch, &key);
+	if (!e) {
+		__sync_fetch_and_add(loss, 1);
+		return 0;
+	}
 	fill_event(e, ssl, dir);
 
 	// Keep a verifier-visible upper bound without the old exact-power-of-two
@@ -268,10 +291,12 @@ static __always_inline int emit_chunk(__u64 ssl, __u8 dir, const void *buf, __u3
 	e->data_len = rlen | terminal;
 	if (bpf_probe_read_user(e->data, rlen, buf) < 0) {
 		e->data_len = EVENT_FLAG_LAGGED;
-		bpf_ringbuf_output(&events, e, 58, 0);
+		if (bpf_ringbuf_output(&events, e, 58, 0) < 0)
+			__sync_fetch_and_add(loss, 1);
 		return -1;
 	}
-	bpf_ringbuf_output(&events, e, 58 + rlen, 0);
+	if (bpf_ringbuf_output(&events, e, 58 + rlen, 0) < 0)
+		__sync_fetch_and_add(loss, 1);
 	return 1;
 }
 
@@ -313,7 +338,8 @@ int uprobe_ssl_write_ex(struct pt_regs *ctx)
 		.buf = (__u64)PT_REGS_PARM2(ctx),
 		.written_ptr = (__u64)PT_REGS_PARM4(ctx),
 	};
-	bpf_map_update_elem(&active_reads, &id, &rc, BPF_ANY);
+	if (bpf_map_update_elem(&active_reads, &id, &rc, BPF_ANY) < 0)
+		note_capture_loss();
 	return 0;
 }
 
@@ -327,7 +353,9 @@ int uretprobe_ssl_write_ex(struct pt_regs *ctx)
 	int ok = (int)PT_REGS_RC(ctx);
 	if (ok == 1 && rc->written_ptr) {
 		size_t written = 0;
-		if (bpf_probe_read_user(&written, sizeof(written), (void *)rc->written_ptr) == 0 && written > 0)
+		if (bpf_probe_read_user(&written, sizeof(written), (void *)rc->written_ptr) < 0)
+			note_capture_loss();
+		else if (written > 0)
 			emit(rc->ssl_ctx, DIR_WRITE, (void *)rc->buf, (__u32)written);
 	}
 	bpf_map_delete_elem(&active_reads, &id);
@@ -345,7 +373,8 @@ int uprobe_ssl_read(struct pt_regs *ctx)
 		.buf = (__u64)PT_REGS_PARM2(ctx),
 		.written_ptr = 0,
 	};
-	bpf_map_update_elem(&active_reads, &id, &rc, BPF_ANY);
+	if (bpf_map_update_elem(&active_reads, &id, &rc, BPF_ANY) < 0)
+		note_capture_loss();
 	return 0;
 }
 
@@ -374,7 +403,8 @@ int uprobe_ssl_read_ex(struct pt_regs *ctx)
 		.buf = (__u64)PT_REGS_PARM2(ctx),
 		.written_ptr = (__u64)PT_REGS_PARM4(ctx),
 	};
-	bpf_map_update_elem(&active_reads, &id, &rc, BPF_ANY);
+	if (bpf_map_update_elem(&active_reads, &id, &rc, BPF_ANY) < 0)
+		note_capture_loss();
 	return 0;
 }
 
@@ -388,7 +418,9 @@ int uretprobe_ssl_read_ex(struct pt_regs *ctx)
 	int ok = (int)PT_REGS_RC(ctx);
 	if (ok == 1 && rc->written_ptr) {
 		size_t n = 0;
-		if (bpf_probe_read_user(&n, sizeof(n), (void *)rc->written_ptr) == 0 && n > 0)
+		if (bpf_probe_read_user(&n, sizeof(n), (void *)rc->written_ptr) < 0)
+			note_capture_loss();
+		else if (n > 0)
 			emit(rc->ssl_ctx, DIR_READ, (void *)rc->buf, (__u32)n);
 	}
 	bpf_map_delete_elem(&active_reads, &id);

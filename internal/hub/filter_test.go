@@ -20,6 +20,16 @@ func sample() *api.Entry {
 	}
 }
 
+func TestFilterFulltextTermBudget(t *testing.T) {
+	filter := strings.Repeat(`"checkout" or `, maxFulltextTerms-1) + `"inventory"`
+	if pred, err := CompileFilter(filter); err != nil || !pred(sample()) {
+		t.Fatalf("at limit: predicate did not match checkout, error=%v", err)
+	}
+	if _, err := CompileFilter(filter + ` or "other"`); err == nil || !strings.Contains(err.Error(), "too many full-text terms") {
+		t.Fatalf("over limit: error=%v", err)
+	}
+}
+
 func TestCompileFilter(t *testing.T) {
 	e := sample()
 	cases := []struct {

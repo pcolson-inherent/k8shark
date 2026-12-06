@@ -20,10 +20,13 @@ package hub
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"sync/atomic"
 	"time"
@@ -40,7 +43,7 @@ const (
 	// The oldest is deleted on each rotation, so disk use stays bounded.
 	exportFileRotations = 5
 	// exportFilePerm is the mode for a freshly created JSONL file.
-	exportFilePerm os.FileMode = 0o644
+	exportFilePerm os.FileMode = 0o600
 	// defaultWebhookInterval flushes a partial batch this often when unset.
 	defaultWebhookInterval = 2 * time.Second
 	// exportWebhookMaxBatch flushes early once this many entries accumulate,
@@ -98,6 +101,26 @@ type exporter struct {
 	batch           [][]byte
 }
 
+func validateExportWebhook(rawURL string) error {
+	if rawURL == "" {
+		return nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return errors.New("export webhook must be an absolute URL without user info or fragment")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		ip, err := netip.ParseAddr(u.Hostname())
+		if err == nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return errors.New("export webhook requires HTTPS except on a literal loopback address")
+}
+
 // newExporter builds an exporter, or returns nil when no backend is configured
 // (so the whole feature is a no-op cost on an unconfigured hub — export, drops
 // and stopExporter are all nil-safe).
@@ -123,7 +146,10 @@ func newExporter(log *slog.Logger, opts ExportOptions) *exporter {
 		if e.webhookInterval <= 0 {
 			e.webhookInterval = defaultWebhookInterval
 		}
-		e.client = &http.Client{Timeout: exportWebhookTimeout}
+		e.client = &http.Client{
+			Timeout:       exportWebhookTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	return e
 }
@@ -213,6 +239,12 @@ func (e *exporter) openFile() error {
 		return err
 	}
 	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("export path must be a regular file")
+	}
+	if err == nil && info.Mode().Perm()&^exportFilePerm != 0 {
+		err = f.Chmod(exportFilePerm)
+	}
 	if err != nil {
 		_ = f.Close()
 		return err
@@ -288,6 +320,7 @@ func (e *exporter) flushWebhook() {
 	}
 	body := assembleEntryArray(e.batch)
 	n := len(e.batch)
+	clear(e.batch)
 	e.batch = e.batch[:0]
 
 	req, err := http.NewRequest(http.MethodPost, e.webhookURL, bytes.NewReader(body))
@@ -299,12 +332,16 @@ func (e *exporter) flushWebhook() {
 	resp, err := e.client.Do(req)
 	if err != nil {
 		e.countDrops(n)
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			err = requestErr.Err // do not log the configured URL
+		}
 		e.log.Warn("export webhook POST failed; dropping batch", "entries", n, "err", err)
 		return
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.CopyN(io.Discard, resp.Body, 4096)
 	_ = resp.Body.Close()
-	if resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		e.countDrops(n)
 		e.log.Warn("export webhook non-2xx; dropping batch", "status", resp.StatusCode, "entries", n)
 	}

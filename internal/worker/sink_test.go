@@ -308,7 +308,7 @@ func TestSinkShutdownInterruptsBlockedWrite(t *testing.T) {
 	defer close(release)
 	conn := connectSinkForLargeWrite(t, s)
 	defer conn.Close()
-	s.emit(batchEntry("in-flight", 8<<20))
+	s.emit(batchEntry("in-flight", 2<<20))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	pumpDone := make(chan struct{})
@@ -332,6 +332,10 @@ func TestSinkShutdownInterruptsBlockedWrite(t *testing.T) {
 
 func readSinkEntryStart(t *testing.T, conn *websocket.Conn) bool {
 	t.Helper()
+	if err := conn.UnderlyingConn().(*net.TCPConn).SetReadBuffer(1024); err != nil {
+		t.Errorf("set receive buffer: %v", err)
+		return false
+	}
 	if _, _, err := conn.ReadMessage(); err != nil { // hello
 		t.Errorf("read hello: %v", err)
 		return false
@@ -393,7 +397,7 @@ func TestSinkPumpRequeuesEntryAfterWriteFailure(t *testing.T) {
 	})
 	conn := connectSinkForLargeWrite(t, s)
 	defer conn.Close()
-	entry := batchEntry("retry", 8<<20)
+	entry := batchEntry("retry", 2<<20)
 	s.emit(entry)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -560,12 +564,7 @@ func TestRunWaitsForWebSocketShutdown(t *testing.T) {
 
 // --- WRK-BATCH: worker -> hub entry batching --------------------------------
 
-// workerReadLimitMirror is a hand-kept copy of hub.workerReadLimit
-// (internal/hub/server.go). The worker package deliberately does not import the
-// hub — that would drag gopacket's dependency tree into the hub binary — so the
-// coupling is enforced by this mirror plus the cross-referencing comments on
-// both constants. If the hub lowers its read limit, this test starts failing,
-// which is the point.
+// Keep this test fixture in sync with workerReadLimit in internal/hub/server.go.
 const workerReadLimitMirror = 4 << 20
 
 // batchEntry builds an entry whose marshaled size is roughly padBytes, so the
@@ -714,5 +713,89 @@ func TestAssembleBatchAlwaysIncludesFirst(t *testing.T) {
 	}
 	if env := decodeFrame(t, frame); env.Entry == nil || env.Entry.ID != "huge" {
 		t.Errorf("frame did not carry the oversized entry")
+	}
+}
+
+func TestAssembleBatchSplitsAtWireLimitAndKeepsGeneration(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	s.scope = &workerScope{}
+	gen := strings.Repeat("<", 20) // JSON escaping counts against the actual frame limit.
+	s.installScope(&scopeLease{generation: gen, expires: time.Now().Add(time.Minute)})
+	first := batchEntry("small", 2<<10)
+	large := batchEntry("large", workerReadLimitMirror-512)
+	large.HTTPStreamFinal = true
+	first.CaptureEpoch = s.scope.lease.Load().epoch
+	large.CaptureEpoch = first.CaptureEpoch
+	s.emit(large)
+
+	frame, entries := s.assembleBatch(first)
+	if env := decodeFrame(t, frame); len(entries) != 1 || env.Entry.ID != first.ID || env.CaptureGeneration != gen {
+		t.Fatalf("first frame has wrong order or generation: %v", env.Type)
+	}
+	if s.queuedBytes.Load() != entryBytes(large) || s.takeCarry() != large {
+		t.Fatal("wire limit lost or uncharged the following entry")
+	}
+	s.dequeued(large)
+	frame, entries = s.assembleBatch(large)
+	if len(frame) > workerReadLimitMirror || len(entries) != 1 {
+		t.Fatalf("large completion should fit alone: %d bytes, %d entries", len(frame), len(entries))
+	}
+	if env := decodeFrame(t, frame); len(env.HTTPUpdates) != 1 || env.HTTPUpdates[0].ID != large.ID || env.CaptureGeneration != gen {
+		t.Fatal("completion and generation did not survive the split")
+	}
+}
+
+func TestOversizedEntryDoesNotCloseWorkerConnection(t *testing.T) {
+	received := make(chan api.Envelope, 1)
+	s := sinkTestHub(t, func(conn *websocket.Conn) {
+		conn.SetReadLimit(workerReadLimitMirror)
+		if _, _, err := conn.ReadMessage(); err != nil {
+			t.Errorf("read hello: %v", err)
+			return
+		}
+		var env api.Envelope
+		if err := conn.ReadJSON(&env); err != nil {
+			t.Errorf("read worker frame: %v", err)
+			return
+		}
+		received <- env
+	})
+	conn, err := s.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	s.emit(batchEntry("over-limit", workerReadLimitMirror))
+	s.emit(batchEntry("normal", 0))
+	s.pump(t.Context(), conn)
+	select {
+	case env := <-received:
+		if env.Entry == nil || env.Entry.ID != "normal" || s.dropped.Load() != 1 {
+			t.Fatalf("wanted only the normal frame and one reported drop, got type %v and %d drops", env.Type, s.dropped.Load())
+		}
+	default:
+		t.Fatal("hub received no valid frame")
+	}
+}
+
+func TestSinkRejectsOversizedHubCommand(t *testing.T) {
+	s := sinkTestHub(t, func(conn *websocket.Conn) {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			t.Errorf("read hello: %v", err)
+			return
+		}
+		payload := `{"type":"workerCommand","workerCommand":{"paused":true}}` + strings.Repeat(" ", sinkCommandLimit)
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(payload)); err != nil {
+			t.Errorf("write hub command: %v", err)
+		}
+	})
+	conn, err := s.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	s.reader(conn)
+	if s.paused() {
+		t.Fatal("oversized control message reached command handling")
 	}
 }
