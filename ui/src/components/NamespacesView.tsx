@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import type { HistoricalRange } from "../query";
+import { InvestigationStatus } from "./InvestigationStatus";
+import { EmptyState } from "./ui/EmptyState";
+import { LoadingState } from "./ui/LoadingState";
+import { Notice } from "./ui/Notice";
 
 type Edge = {
   src: string;
@@ -59,6 +63,7 @@ export function NamespacesView({ filter, range, onApply }: {
   const [unexpectedOnly, setUnexpectedOnly] = useState(false);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
   const [sort, setSort] = useState({ column: 4, descending: true });
 
   useEffect(() => {
@@ -92,7 +97,7 @@ export function NamespacesView({ filter, range, onApply }: {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [filter, range, unexpectedOnly]);
+  }, [filter, range, unexpectedOnly, attempt]);
 
   const data = snapshot?.data;
   const matrix = useMemo(() => {
@@ -142,9 +147,12 @@ export function NamespacesView({ filter, range, onApply }: {
           </span>
         )}
       </div>
-      {error && <p className="capture-error" role="alert">{error}</p>}
-      {!data && !error && <p className="top-empty">Loading namespace flows…</p>}
-      {data && !data.coverage.enabled && <p>Namespace isolation detection is disabled. Enable <code>isolation.enabled</code> in Helm.</p>}
+      <InvestigationStatus error={!!error} message={error} retry={() => setAttempt((previous) => previous + 1)} />
+      {!data && !error && <LoadingState label="Loading namespace flows…" />}
+      {data && !data.coverage.enabled && (
+        <EmptyState title="Namespace isolation is off"
+          description={<>Namespace isolation detection is disabled. Enable <code>isolation.enabled</code> in Helm.</>} />
+      )}
       {data?.coverage.enabled && coverage && (
         <>
           <section aria-label="Policy readiness" className="namespace-readiness">
@@ -158,14 +166,16 @@ export function NamespacesView({ filter, range, onApply }: {
               {!coverage.captureActive && "No active capture reported; hairpin detection requires capture. "}
               {coverage.ambiguousIngressEntries > 0 && `${coverage.ambiguousIngressEntries} observations had no unambiguous ingress target. `}
             </p>
-            {coverage.hubble.error && <p className="capture-error">{coverage.hubble.error}</p>}
+            {coverage.hubble.error && <Notice tone="warn">{coverage.hubble.error}</Notice>}
             <details>
               <summary>Ingress inventory · {data.inventory.hosts} host rules{data.inventory.errors.length > 0 ? ` · ${data.inventory.errors.length} notices` : ""}</summary>
               {!data.inventory.ready && <p>Ingress inventory is not ready.</p>}
               {data.inventory.errors.length > 0 && <ul>{data.inventory.errors.map((message) => <li key={message}>{message}</li>)}</ul>}
             </details>
           </section>
-          {edges.length === 0 ? <p className="top-empty">No crossings match this selection.</p> : (
+          {edges.length === 0 ? (
+            <EmptyState title="No observed crossings" description="No crossings match this selection." />
+          ) : (
             <>
               <div className="namespace-matrix">
                 <table className="top-table">
@@ -201,7 +211,9 @@ export function NamespacesView({ filter, range, onApply }: {
                     <tr key={edgeKey(e)} className={e.expected ? "" : "namespace-unexpected"}>
                       <td><button type="button" className="toggle" onClick={() => pivot(e)} aria-label={`Show ${viaLabel(e)} entries from ${e.src} to ${e.dst}`}>{e.src}</button></td>
                       <td>{e.dst}</td><td>{viaLabel(e)}</td><td>{e.expected ? "Expected" : "Unexpected"}</td>
-                      <td>{e.count}</td><td>{e.ciliumVerdicts.forwarded}</td><td>{e.ciliumVerdicts.dropped}</td><td>{e.ciliumVerdicts.audit}</td>
+                      <td>{e.count}</td><td>{e.ciliumVerdicts.forwarded}</td>
+                      <td className={e.ciliumVerdicts.dropped > 0 ? "has-err" : undefined}>{e.ciliumVerdicts.dropped}</td>
+                      <td>{e.ciliumVerdicts.audit}</td>
                       <td>{new Date(e.lastSeen).toLocaleString()}</td><td>{e.signals.join(", ")}</td>
                     </tr>
                   ))}</tbody>

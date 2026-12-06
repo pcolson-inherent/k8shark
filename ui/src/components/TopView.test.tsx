@@ -133,10 +133,10 @@ it("keeps the previous groups visible with an age and stale indicator after a fa
   await act(async () => vi.advanceTimersByTimeAsync(5000));
   expect(screen.getByText("checkout")).toBeInTheDocument();
   expect(screen.getByText("Updated 5s ago")).toBeInTheDocument();
-  expect(screen.getByText(/stale/)).toBeInTheDocument();
+  expect(screen.getByRole("alert")).toHaveTextContent("Stale results · refresh failed.");
 
   await act(async () => vi.advanceTimersByTimeAsync(5000));
-  expect(screen.queryByText(/stale/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(screen.getByText("Updated 0s ago")).toBeInTheDocument();
 });
 

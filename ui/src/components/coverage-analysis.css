@@ -1,0 +1,31 @@
+.analysis-loading {
+  display: grid;
+  gap: 4px;
+  margin-block: 8px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.analysis-notice-content {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.top-view .top-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.top-view .top-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+}
+
+.top-view .top-table td.has-err {
+  color: var(--status-err);
+}

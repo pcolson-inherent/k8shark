@@ -71,4 +71,17 @@ describe("NamespacesView", () => {
     expect(q.has("since")).toBe(false);
     expect(q.has("until")).toBe(false);
   });
+
+  it("reports a request failure and retries the same scope", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response("namespace request unavailable", { status: 503 }))
+      .mockResolvedValueOnce(Response.json(data));
+    vi.stubGlobal("fetch", fetcher);
+    render(<NamespacesView filter="protocol == http" range={range} onApply={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("namespace request unavailable");
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("table", { name: /Namespace edges/ })).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(fetcher.mock.calls[0][0]).toBe(fetcher.mock.calls[1][0]);
+  });
 });

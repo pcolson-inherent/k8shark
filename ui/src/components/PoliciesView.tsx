@@ -1,5 +1,9 @@
 import { useMemo, useState } from "react";
 import { usePolicies, type PolicyRow } from "../policy";
+import { InvestigationStatus } from "./InvestigationStatus";
+import { EmptyState } from "./ui/EmptyState";
+import { LoadingState } from "./ui/LoadingState";
+import { Notice } from "./ui/Notice";
 
 // PoliciesView: every policy Cilium enforces (CiliumNetworkPolicy,
 // CiliumClusterwideNetworkPolicy, NetworkPolicy — listed by the hub from the
@@ -33,7 +37,7 @@ function ago(iso?: string): string {
 }
 
 export function PoliciesView({ onApply }: { onApply: (clause: string) => void }) {
-  const { data, error } = usePolicies();
+  const { data, error, updatedAt, retry } = usePolicies();
   const [show, setShow] = useState<Show>("all");
 
   const rows = useMemo(() => {
@@ -67,18 +71,18 @@ export function PoliciesView({ onApply }: { onApply: (clause: string) => void })
           {rows.length} policies
           {hubble?.enabled ? ` · ${hubble.flows} live verdicts` : ""}
         </span>
-        <span
-          className={`hubble-state ${!hubble?.enabled ? "off" : hubble.connected ? "on" : "err"}`}
-          title={hubble?.error || hubble?.relay || ""}
+        {hubble && <span
+          className={`hubble-state ${!hubble.enabled ? "off" : hubble.connected ? "on" : "err"}`}
+          title={hubble.error || hubble.relay || ""}
         >
-          {!hubble?.enabled
+          {!hubble.enabled
             ? "hubble not configured (cilium.hubble.enabled)"
             : hubble.connected
               ? `hubble live · ${hubble.relay}`
               : hubble.streaming
                 ? `hubble disconnected${hubble.error ? `: ${hubble.error}` : ""}`
                 : "hubble idle"}
-        </span>
+        </span>}
         <button
           type="button"
           className="toggle"
@@ -88,8 +92,12 @@ export function PoliciesView({ onApply }: { onApply: (clause: string) => void })
           show drops
         </button>
       </div>
-      {(error || data?.inventoryError) && (
-        <div className="capture-error policies-error">{error || data?.inventoryError}</div>
+      <InvestigationStatus error={!!error} updatedAt={updatedAt} retry={retry}
+        message={data ? `Stale results · refresh failed. ${error}` : error} />
+      {data?.inventoryError && <Notice tone="warn">{data.inventoryError}</Notice>}
+      {!data && !error && <LoadingState label="Loading policies…" />}
+      {data && rows.length === 0 && (
+        <EmptyState title="No matching policies" description="No policy matches this view." />
       )}
       <table className="top-table">
         <thead>
@@ -105,43 +113,35 @@ export function PoliciesView({ onApply }: { onApply: (clause: string) => void })
           </tr>
         </thead>
         <tbody>
-          {rows.length === 0 ? (
-            <tr>
-              <td colSpan={8} className="top-empty">
-                {data ? "no policy matches this view" : "loading…"}
+          {rows.map((p) => (
+            <tr
+              key={p.kind + "|" + p.key}
+              tabIndex={0}
+              className={"top-row" + (p.denied > 0 ? " policy-denied" : "")}
+              onClick={() => pivot(p)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  pivot(p);
+                }
+              }}
+              title={`show the flows ${p.key} decided`}
+            >
+              <td title={p.kind}>{KIND_SHORT[p.kind] ?? p.kind}</td>
+              <td className="top-key">
+                {p.key}
+                {!p.inInventory && p.kind !== "implicit" && (
+                  <span className="policy-kind" title="reported by Hubble but not found in the k8s API"> (not listed)</span>
+                )}
               </td>
+              <td className="mono policy-selector">{p.selector || "—"}</td>
+              <td>{p.inInventory ? rules(p) : "—"}</td>
+              <td className="num">{p.allowed}</td>
+              <td className={"num" + (p.denied > 0 ? " has-err" : "")}>{p.denied}</td>
+              <td className="num">{p.audit}</td>
+              <td>{ago(p.lastSeen)}</td>
             </tr>
-          ) : (
-            rows.map((p) => (
-              <tr
-                key={p.kind + "|" + p.key}
-                tabIndex={0}
-                className={"top-row" + (p.denied > 0 ? " policy-denied" : "")}
-                onClick={() => pivot(p)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    pivot(p);
-                  }
-                }}
-                title={`show the flows ${p.key} decided`}
-              >
-                <td title={p.kind}>{KIND_SHORT[p.kind] ?? p.kind}</td>
-                <td className="top-key">
-                  {p.key}
-                  {!p.inInventory && p.kind !== "implicit" && (
-                    <span className="policy-kind" title="reported by Hubble but not found in the k8s API"> (not listed)</span>
-                  )}
-                </td>
-                <td className="mono policy-selector">{p.selector || "—"}</td>
-                <td>{p.inInventory ? rules(p) : "—"}</td>
-                <td className="num">{p.allowed}</td>
-                <td className={"num" + (p.denied > 0 ? " has-err" : "")}>{p.denied}</td>
-                <td className="num">{p.audit}</td>
-                <td>{ago(p.lastSeen)}</td>
-              </tr>
-            ))
-          )}
+          ))}
         </tbody>
       </table>
     </div>

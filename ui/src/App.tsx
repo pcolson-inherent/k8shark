@@ -12,6 +12,8 @@ import { TrafficTable } from "./components/TrafficTable";
 import { TrafficEmptyState } from "./components/TrafficEmptyState";
 import { EntryDetail } from "./components/EntryDetail";
 import { ServiceMap } from "./components/ServiceMap";
+import { InvestigationStatus } from "./components/InvestigationStatus";
+import { LoadingState } from "./components/ui/LoadingState";
 import { FailuresView } from "./components/FailuresView";
 import { DnsView } from "./components/DnsView";
 import { TrafficDiffView } from "./components/TrafficDiffView";
@@ -458,7 +460,11 @@ export function App() {
             />
           ) : view === "map" ? (
             !mapFocus && range && (hub.loadingRange || hub.requestError)
-              ? <div className="map-empty">{emptyState}</div>
+              ? <div className="map-empty">
+                  {hub.requestError
+                    ? <InvestigationStatus error message={`Request failed. ${hub.requestError}`} retry={hub.refreshSnapshot} />
+                    : <LoadingState label="Loading entries…" />}
+                </div>
               : <ServiceMap key={historyKey} entries={hub.entries} filter={filter} range={range} focus={mapFocus}
                   onFocus={setMapFocus} onApply={openGraphCalls} />
           ) : view === "policies" ? (

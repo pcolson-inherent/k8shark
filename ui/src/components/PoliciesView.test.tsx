@@ -35,6 +35,18 @@ describe("PoliciesView", () => {
     expect(screen.getByText("legacy")).toBeTruthy();
     expect(screen.queryByText("shop/allow-frontend")).toBeNull();
   });
+
+  it("reports a request failure and recovers on retry", async () => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(new Response("inventory request unavailable", { status: 503 }))
+      .mockResolvedValueOnce(Response.json(policies)));
+    render(<PoliciesView onApply={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("inventory request unavailable");
+    expect(screen.queryByText("Loading policies…")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("shop/allow-frontend")).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 });
 
 describe("EntryDetail cilium verdict", () => {
