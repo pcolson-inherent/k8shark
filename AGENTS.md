@@ -190,6 +190,8 @@ user-visible capability.
   `docs/namespace-isolation.md`.
 
 ### Dashboard (`ui/`)
+- **Capture coverage** overlay on the timeline shows observed loss, pauses, and disconnections.
+- **Follow IPs and ports** pivots from an entry to both directions of its endpoint pair.
 - **Live corrections** are merged by `(id, seq)`, keeping the highest `rev`: rows update in place, newly
   matching entries are inserted by `seq`, entries that stopped matching are removed. Paused and cleared views
   stay as they are.
