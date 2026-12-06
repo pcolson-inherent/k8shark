@@ -1,4 +1,3 @@
-import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 import { ExplainError } from "./ExplainError";
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -12,6 +11,8 @@ import { rawBytes, renderHexDump } from "../rawView";
 import { useEntryDetail } from "../useEntryDetail";
 import type { Entry, KafkaDetail, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
 import { policyKey } from "../policy";
+import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
+import "./traffic-detail.css";
 
 type TabId = "overview" | "request" | "response" | "headers" | "body" | "raw" | "l4";
 
@@ -141,25 +142,41 @@ export function EntryDetail({
         title="drag to resize · double-click to reset"
       />
       <div className="detail-head">
-        <span className={`proto-badge big st-${entry.status}`}
-          style={{ background: PROTO_COLORS[entry.protocol] ?? UNKNOWN_PROTO_COLOR }}>{entry.protocol}</span>
+        <span
+          className="proto-badge big"
+          style={{ background: PROTO_COLORS[entry.protocol] ?? UNKNOWN_PROTO_COLOR }}
+        >
+          {entry.protocol}
+        </span>
         {entry.pairing && (
           <span className="pairing-badge" title={entry.pairingReason}>
             {entry.pairing === "unpaired-request" ? "unpaired request" : "unpaired response"}
           </span>
         )}
+        {/* Status + latency live in the head as chips (was two .detail-meta
+            rows); the amqp broker events carry no meaningful latency. */}
+        <span className={`code st-${entry.status}`}>
+          {entry.statusCode || entry.status || (entry.protocol === "kafka" ? "unknown" : "—")}
+        </span>
+        {entry.protocol !== "amqp" && (
+          <span className="detail-lat">
+            {entry.latencyUnknown || entry.pairing || entry.response.http?.bodyState === "open" ? "—" : `${entry.elapsedMs} ms`}
+          </span>
+        )}
         <span className="detail-title mono">
           {entry.pairing === "unpaired-response" ? entry.response.summary : entry.request.summary}
         </span>
-        {entry.protocol === "http" && !entry.http2 && entry.pairing !== "unpaired-response" && (
-          <CurlButton entry={entry} disabled={!!entry.compact} />
-        )}
-        <button type="button" className="toggle" disabled={state === "loading"} onClick={() => setFindingId(entry.id)}>
-          Copy finding
-        </button>
-        <button ref={closeRef} type="button" className="icon-btn" onClick={onClose} title="close" aria-label="close">
-          ✕
-        </button>
+        <div className="detail-actions">
+          {entry.protocol === "http" && !entry.http2 && entry.pairing !== "unpaired-response" && (
+            <CurlButton entry={entry} disabled={!!entry.compact} />
+          )}
+          <button type="button" className="toggle" disabled={state === "loading"} onClick={() => setFindingId(entry.id)}>
+            Copy finding
+          </button>
+          <button ref={closeRef} type="button" className="icon-btn" onClick={onClose} title="close" aria-label="close">
+            ✕
+          </button>
+        </div>
       </div>
 
       {state !== "full" && (
@@ -193,8 +210,6 @@ export function EntryDetail({
       )}
 
       <div className="detail-meta">
-        <Meta k="status" v={String(entry.statusCode || entry.status || (entry.protocol === "kafka" ? "unknown" : "—"))} />
-        {entry.protocol !== "amqp" && <Meta k="latency" v={entry.latencyUnknown || entry.pairing || entry.response.http?.bodyState === "open" ? "—" : `${entry.elapsedMs} ms`} />}
         <Meta k="node" v={entry.node} sub={entry.nodeIp} />
         <Meta k="time" v={new Date(entry.timestamp).toLocaleString([], { hour12: false })} />
         {entry.appsec && (
