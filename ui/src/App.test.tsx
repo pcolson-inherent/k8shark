@@ -4,6 +4,15 @@ import userEvent from "@testing-library/user-event";
 import { App } from "./App";
 import type { Entry, Stats } from "./types";
 
+// The per-view error boundary test (L9) needs a view that throws on render.
+// No other test in this file visits the policies view, so the file-wide mock
+// is contained.
+vi.mock("./components/PoliciesView", () => ({
+  PoliciesView: () => {
+    throw new Error("policy inventory exploded");
+  },
+}));
+
 const entry: Entry = {
   id: "demo/1",
   protocol: "http",
@@ -525,4 +534,47 @@ it("restores compare focus by entry id, then falls back to List when that row sc
   await waitFor(() => expect(first).not.toBeInTheDocument());
   await user.keyboard("{Escape}");
   expect(list).toHaveFocus();
+});
+
+it("switches views from the nav landmark and keeps every tab's pressed state in sync", () => {
+  history.replaceState(null, "", `?${new URLSearchParams(range)}`);
+  render(<App />);
+  const nav = screen.getByRole("navigation", { name: "Views" });
+  const tabs = within(nav).getAllByRole("button");
+  expect(tabs).toHaveLength(8);
+  expect(tabs.every((t) => t.hasAttribute("aria-pressed"))).toBe(true);
+
+  fireEvent.click(within(nav).getByRole("button", { name: "Top" }));
+  expect(within(nav).getByRole("button", { name: "Top" })).toHaveAttribute("aria-pressed", "true");
+  expect(within(nav).getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "false");
+  expect(new URLSearchParams(location.search).get("view")).toBe("top");
+
+  fireEvent.click(within(nav).getByRole("button", { name: "List" }));
+  expect(within(nav).getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
+  expect(new URLSearchParams(location.search).has("view")).toBe(false);
+});
+
+it("contains a crashing view behind the per-view error boundary", async () => {
+  // React logs the caught exception (and the boundary logs it again); keep
+  // the test output clean.
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    render(<App />);
+    fireEvent.click(within(screen.getByRole("navigation", { name: "Views" })).getByRole("button", { name: "Policies" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The policies view failed to render.");
+    expect(alert).toHaveTextContent("policy inventory exploded");
+    // The rest of the page survives the crash (L9): header, filter bar and
+    // view nav are all still there.
+    expect(screen.getByRole("combobox", { name: "IFL filter expression" })).toBeVisible();
+    expect(screen.getByRole("navigation", { name: "Views" })).toBeVisible();
+
+    // Reloading re-renders the view — which still throws — so the notice
+    // stays instead of the page blanking.
+    fireEvent.click(screen.getByRole("button", { name: "Reload view" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("The policies view failed to render.");
+  } finally {
+    errorSpy.mockRestore();
+  }
 });

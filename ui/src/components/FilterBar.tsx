@@ -22,6 +22,21 @@ const EXAMPLES = [
   'dst.ip == "10.0.0.0/8"',
 ];
 
+// The eight dashboard views, in tab order. "compare" is labelled "Window
+// diff" so it no longer collides with the pinned-entry "compare pinned"
+// dialog (audit plan L4). Every tab renders with aria-pressed, not just
+// three of them, and the group is a real <nav> landmark.
+const VIEW_TABS: { view: Props["view"]; label: string; title?: string }[] = [
+  { view: "list", label: "List" },
+  { view: "map", label: "Map" },
+  { view: "top", label: "Top" },
+  { view: "compare", label: "Window diff", title: "Compare traffic windows" },
+  { view: "failures", label: "Failures" },
+  { view: "dns", label: "DNS", title: "DNS queries and replies with inferred retry sequences" },
+  { view: "policies", label: "Policies", title: "Cilium network policies with live allowed/denied counts (Hubble)" },
+  { view: "namespaces", label: "Namespaces", title: "Namespace crossings and suspected ingress hairpins" },
+];
+
 const RECENT_FILTERS_CAP = 10;
 
 function rememberFilter(filters: string[], f: string): string[] {
@@ -106,16 +121,18 @@ export function FilterBar({
   const ctx = useMemo(() => contextAt(draft, caret), [draft, caret]);
   const { items, hint } = useSuggestItems(ctx, fields, byName, lazyValues);
 
-  // An empty, focused input offers recent filter history instead of the full
-  // (and, empty, unfiltered) field-name list — much more likely to be what's
-  // wanted at that exact moment. Falls back to the normal suggestions once
-  // there's no history yet (first run) or the user starts typing.
-  const showingRecent = draft === "" && recentFilters.length > 0;
-  const activeCount = showingRecent ? recentFilters.length : items.length;
+  // An empty, focused input opens the dropdown with the recent filter history
+  // plus the static EXAMPLES (audit plan L4 moved them out of a permanent
+  // chip row under the filter bar) instead of the full (and, empty,
+  // unfiltered) field-name list. Typing switches back to the normal
+  // suggestions for whatever is being typed.
+  const examplesMode = draft === "";
+  const showingRecent = examplesMode && recentFilters.length > 0;
+  const activeCount = examplesMode ? recentFilters.length : items.length;
 
   // Applies f (a full IFL expression, not a token) and records it as the most
   // recently used filter — shared by the recent-history list, Enter/Tab on a
-  // highlighted history item, and the static EXAMPLES chips below.
+  // highlighted history item, and the EXAMPLES list in the dropdown.
   const applyAndRecord = (f: string) => {
     setRecentFilters((prev) => rememberFilter(prev, f));
     onApply(f);
@@ -124,10 +141,12 @@ export function FilterBar({
   // Reset the highlight whenever the candidate list changes shape, and open
   // the dropdown only while the input is actually focused (avoids it
   // reappearing after a filter is applied and focus has moved elsewhere).
+  // Examples mode always has something to offer, so an empty focused input
+  // opens it even before the field list has loaded.
   useEffect(() => {
     setHighlightIndex(-1);
-    setOpen(focused && (activeCount > 0 || !!hint));
-  }, [focused, activeCount, hint]);
+    setOpen(focused && (examplesMode || activeCount > 0 || !!hint));
+  }, [focused, examplesMode, activeCount, hint]);
 
   const updateCaretFrom = (el: HTMLInputElement) => setCaret(el.selectionStart ?? el.value.length);
 
@@ -229,7 +248,7 @@ export function FilterBar({
           role="combobox"
           aria-autocomplete="list"
           aria-expanded={open}
-          aria-controls="filter-suggest-listbox"
+          aria-controls={open ? "filter-suggest-listbox" : undefined}
           aria-activedescendant={
             open && (showingRecent ? recentFilters[highlightIndex] : items[highlightIndex])
               ? `filter-suggest-opt-${highlightIndex}`
@@ -248,10 +267,20 @@ export function FilterBar({
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
         />
-        {open &&
-          (showingRecent ? (
-            <div className="suggest" role="listbox" id="filter-suggest-listbox" aria-label="recent filters">
-              {recentFilters.map((f, i) => (
+        {open && examplesMode && (
+          // Empty-input dropdown (audit plan L4): recent filter history on top,
+          // then the static examples that used to live in a permanent chip row
+          // under the filter bar. The examples are plain buttons, not listbox
+          // options — they aren't keyboard-navigated candidates, and the
+          // recent-history options keep the option list uncluttered.
+          <div
+            className="suggest"
+            role="listbox"
+            id="filter-suggest-listbox"
+            aria-label={showingRecent ? "recent filters and examples" : "examples"}
+          >
+            {showingRecent &&
+              recentFilters.map((f, i) => (
                 <div
                   key={f}
                   id={`filter-suggest-opt-${i}`}
@@ -261,24 +290,41 @@ export function FilterBar({
                   onMouseDown={(e) => {
                     // mousedown (not click) fires before the input's blur handler.
                     e.preventDefault();
-                    setOpen(false);
                     applyAndRecord(f);
                   }}
                 >
                   <span className="suggest-label mono">{f}</span>
                 </div>
               ))}
-            </div>
-          ) : (
-            <FilterSuggest
-              ctx={ctx}
-              byName={byName}
-              items={items}
-              hint={hint}
-              highlightIndex={highlightIndex}
-              onPick={handlePick}
-            />
-          ))}
+            <div className="suggest-heading">Examples</div>
+            {EXAMPLES.map((ex) => (
+              <button
+                type="button"
+                key={ex}
+                className="suggest-item suggest-example"
+                onMouseDown={(e) => {
+                  // preventDefault keeps the input focused so the dropdown stays
+                  // open for the next pick; applying is otherwise identical to
+                  // picking a recent filter.
+                  e.preventDefault();
+                  applyAndRecord(ex);
+                }}
+              >
+                {ex}
+              </button>
+            ))}
+          </div>
+        )}
+        {open && !examplesMode && (
+          <FilterSuggest
+            ctx={ctx}
+            byName={byName}
+            items={items}
+            hint={hint}
+            highlightIndex={highlightIndex}
+            onPick={handlePick}
+          />
+        )}
         {(draft || chips.length > 0) && (
           <button type="button" className="icon-btn" title="clear filter" aria-label="clear filter" onClick={() => {
             setDraft("");
@@ -316,65 +362,41 @@ export function FilterBar({
       )}
 
       <div className="filter-actions">
-        <span className="count" aria-live="polite">
-          {count} shown{truncated ? ` · showing latest ${MAX_ENTRIES}` : ""}
-        </span>
-        {!historicalRange && !ranked && (
-          <button className={`toggle ${paused ? "active" : ""}`} onClick={onTogglePause}>
-            {paused ? `▶ Resume${pausedCount > 0 ? ` (${pausedCount} new)` : ""}` : "⏸ Pause"}
-          </button>
-        )}
-        <button className="toggle" onClick={onClear}>
-          Clear
-        </button>
-        <div className="view-switch">
-          <button className={view === "list" ? "active" : ""} onClick={() => onViewChange("list")}>
-            List
-          </button>
-          <button className={view === "map" ? "active" : ""} onClick={() => onViewChange("map")}>
-            Map
-          </button>
-          <button className={view === "top" ? "active" : ""} onClick={() => onViewChange("top")}>
-            Top
-          </button>
-          <button type="button" className={view === "compare" ? "active" : ""} aria-pressed={view === "compare"}
-            onClick={() => onViewChange("compare")} title="Compare traffic windows">
-            Compare
-          </button>
-          <button type="button" className={view === "failures" ? "active" : ""} aria-pressed={view === "failures"}
-            onClick={() => onViewChange("failures")}>
-            Failures
-          </button>
-          <button type="button" className={view === "dns" ? "active" : ""} aria-pressed={view === "dns"}
-            onClick={() => onViewChange("dns")} title="DNS queries and replies with inferred retry sequences">
-            DNS
-          </button>
-          <button
-            className={view === "policies" ? "active" : ""}
-            onClick={() => onViewChange("policies")}
-            title="Cilium network policies with live allowed/denied counts (Hubble)"
-          >
-            Policies
-          </button>
-          <button
-            className={view === "namespaces" ? "active" : ""}
-            onClick={() => onViewChange("namespaces")}
-            title="Namespace crossings and suspected ingress hairpins"
-          >
-            Namespaces
+        <div className="actions-left">
+          <span className="count" aria-live="polite">
+            {count} shown{truncated ? ` · showing latest ${MAX_ENTRIES}` : ""}
+          </span>
+          {!historicalRange && !ranked && (
+            <button className={`toggle ${paused ? "active" : ""}`} onClick={onTogglePause}>
+              {paused ? `▶ Resume${pausedCount > 0 ? ` (${pausedCount} new)` : ""}` : "⏸ Pause"}
+            </button>
+          )}
+          <button className="toggle" onClick={onClear}>
+            Clear
           </button>
         </div>
-        {savedScope !== undefined && onApplySavedView && <SavedViews search={savedScope} onApply={onApplySavedView} />}
-        {permalink && <ClipboardButton label="Copy link" text={permalink} />}
-        <ExportMenu entries={entries} filter={effectiveFilter} historicalRange={historicalRange} />
-      </div>
-
-      <div className="examples">
-        {EXAMPLES.map((ex) => (
-          <button key={ex} className="chip" onClick={() => applyAndRecord(ex)}>
-            {ex}
-          </button>
-        ))}
+        {/* View navigation is a real nav landmark (audit plan L4): every tab
+            carries aria-pressed, so the current view is exposed to assistive
+            tech like any other toggle, not just styled as "active". */}
+        <nav className="view-switch view-nav" aria-label="Views">
+          {VIEW_TABS.map((t) => (
+            <button
+              key={t.view}
+              type="button"
+              className={view === t.view ? "active" : ""}
+              aria-pressed={view === t.view}
+              onClick={() => onViewChange(t.view)}
+              title={t.title}
+            >
+              {t.label}
+            </button>
+          ))}
+        </nav>
+        <div className="actions-right">
+          {savedScope !== undefined && onApplySavedView && <SavedViews search={savedScope} onApply={onApplySavedView} />}
+          {permalink && <ClipboardButton label="Copy link" text={permalink} />}
+          <ExportMenu entries={entries} filter={effectiveFilter} historicalRange={historicalRange} />
+        </div>
       </div>
     </div>
   );

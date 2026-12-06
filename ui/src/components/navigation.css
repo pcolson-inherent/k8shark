@@ -1,0 +1,107 @@
+/* Dedicated styles for the view-navigation / header regrouping (audit plan
+   lots L4, L6, L9, L10). Kept out of styles.css so parallel batches editing
+   the global sheet don't collide; rules that must win over styles.css carry
+   higher specificity on purpose (component CSS is bundled before the global
+   sheet, so equal specificity would lose). */
+
+/* ---------- view navigation (L4, L10) ---------- */
+/* styles.css gives .view-switch overflow:hidden; the nav must scroll
+   horizontally instead when 8 tabs don't fit (L10). It sits inside
+   .filter-actions (which already carries the row's margin-top). */
+.filterbar .view-switch.view-nav {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.filterbar .view-nav button { white-space: nowrap; flex: 0 0 auto; }
+
+/* ---------- action bar (L4) ---------- */
+/* Pause/Clear (live context) left, Saved/Copy link/Export right. Overrides
+   styles.css' .count { margin-right: auto } so the right group owns the push. */
+.filterbar .filter-actions .count { margin-right: 0; }
+.filterbar .filter-actions .actions-left { display: flex; align-items: center; gap: 10px; }
+.filterbar .filter-actions .actions-right { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+
+/* ---------- suggestions dropdown: examples section (L4) ---------- */
+.suggest-heading {
+  padding: 5px 10px 3px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-faint);
+}
+/* Examples are <button>s styled to sit flush with the option rows above
+   them (.suggest-item supplies the row layout); reset the UA button chrome. */
+.filterbar .suggest-example {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: var(--text-dim);
+}
+.filterbar .suggest-example:hover { color: var(--text); }
+
+/* ---------- header groups (L6) ---------- */
+.app > .header .header-health {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  flex: 1;
+  min-width: 0;
+}
+.app > .header .header-capture { display: flex; align-items: center; gap: 8px; }
+
+/* Capture session popover: mutations (start/stop worker pods) live behind a
+   deliberate click, away from the filter-level controls. */
+.capture-pop { position: relative; }
+.capture-pop-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 30;
+  min-width: 280px;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-2);
+}
+.capture-pop-row { display: flex; align-items: center; gap: 8px; }
+.capture-pop-menu .capture-detail { white-space: normal; }
+.capture-pop-menu select {
+  background: var(--bg-3); color: var(--text);
+  border: 1px solid var(--border); border-radius: 5px; padding: 4px;
+}
+.confirm-stop { color: var(--err); border-color: var(--err); }
+
+/* Theme icon button (SVG instead of the emoji). */
+.theme-toggle svg { display: block; }
+
+/* ---------- per-view error boundary (L9) ---------- */
+.view-error {
+  flex: 1;
+  align-self: stretch;
+  margin: 18px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--err);
+  border-radius: 8px;
+  background: var(--bg-2);
+  color: var(--text-dim);
+  font-size: 13px;
+}
+.view-error strong { display: block; color: var(--text); margin-bottom: 6px; }
+.view-error p { margin: 0 0 10px; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+
+/* ---------- responsive (L10) ---------- */
+@media (max-width: 860px) {
+  .app > .header { flex-wrap: wrap; row-gap: 8px; }
+  .app > .header .header-health { gap: 14px; }
+  /* The action row wraps: live controls and saved/export stay on the first
+     line, the 8-tab nav drops to its own scrollable line underneath. */
+  .filterbar .filter-actions { flex-wrap: wrap; row-gap: 8px; }
+  .filterbar .view-switch.view-nav { order: 3; flex: 1 1 100%; }
+}

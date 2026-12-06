@@ -6,6 +6,7 @@ import { useCaptureSession } from "./useCaptureSession";
 import { fetchDetail } from "./entryDetail";
 import { StatsHeader } from "./components/StatsHeader";
 import { FilterBar } from "./components/FilterBar";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Timeline } from "./components/Timeline";
 import { TrafficTable } from "./components/TrafficTable";
 import { TrafficEmptyState } from "./components/TrafficEmptyState";
@@ -434,40 +435,46 @@ export function App() {
         </div>
       )}
       <div className="main split">
-        {view === "list" ? (
-          <TrafficTable
-            entries={hub.entries}
-            selectedId={selectedLive?.id ?? null}
-            onSelect={selectEntry}
-            onLoadOlder={hub.loadOlder}
-            loadingOlder={hub.loadingOlder}
-            noMoreHistory={hub.noMoreHistory}
-            pinnedIds={pinnedIds}
-            onTogglePin={togglePin}
-            onCompare={openCompare}
-            onReturnToRecent={ranked ? returnToRecent : undefined}
-            onRefreshRanking={ranked ? hub.refreshSnapshot : undefined}
-            emptyState={emptyState}
-            olderError={hub.olderError}
-          />
-        ) : view === "map" ? (
-          !mapFocus && range && (hub.loadingRange || hub.requestError)
-            ? <div className="map-empty">{emptyState}</div>
-            : <ServiceMap key={historyKey} entries={hub.entries} filter={filter} range={range} focus={mapFocus}
-                onFocus={setMapFocus} onApply={openGraphCalls} />
-        ) : view === "policies" ? (
-          <PoliciesView key={historyKey} onApply={applyClauseAndShowList} />
-        ) : view === "compare" ? (
-          <TrafficDiffView key={historyKey} filter={filter} range={range} onPivot={openComparisonEntries} />
-        ) : view === "failures" ? (
-          <FailuresView key={historyKey} filter={filter} range={range} onExamples={openFailureExamples} />
-        ) : view === "dns" ? (
-          <DnsView key={historyKey} filter={filter} range={range} onOpenEntry={openFailureExamples} />
-        ) : view === "namespaces" ? (
-          <NamespacesView key={historyKey} filter={filter} range={range} onApply={showNamespaceEntries} />
-        ) : (
-          <TopView key={historyKey} filter={filter} range={range} onApply={applyClauseAndShowList} onSlowestRequests={openSlowest} />
-        )}
+        {/* Per-view error boundary (L9): a render exception inside one view
+            shows a notice with a reload action instead of blanking the whole
+            page. Keyed by view, so switching views remounts it and clears a
+            previous error. */}
+        <ErrorBoundary key={view} label={view}>
+          {view === "list" ? (
+            <TrafficTable
+              entries={hub.entries}
+              selectedId={selectedLive?.id ?? null}
+              onSelect={selectEntry}
+              onLoadOlder={hub.loadOlder}
+              loadingOlder={hub.loadingOlder}
+              noMoreHistory={hub.noMoreHistory}
+              pinnedIds={pinnedIds}
+              onTogglePin={togglePin}
+              onCompare={openCompare}
+              onReturnToRecent={ranked ? returnToRecent : undefined}
+              onRefreshRanking={ranked ? hub.refreshSnapshot : undefined}
+              emptyState={emptyState}
+              olderError={hub.olderError}
+            />
+          ) : view === "map" ? (
+            !mapFocus && range && (hub.loadingRange || hub.requestError)
+              ? <div className="map-empty">{emptyState}</div>
+              : <ServiceMap key={historyKey} entries={hub.entries} filter={filter} range={range} focus={mapFocus}
+                  onFocus={setMapFocus} onApply={openGraphCalls} />
+          ) : view === "policies" ? (
+            <PoliciesView key={historyKey} onApply={applyClauseAndShowList} />
+          ) : view === "compare" ? (
+            <TrafficDiffView key={historyKey} filter={filter} range={range} onPivot={openComparisonEntries} />
+          ) : view === "failures" ? (
+            <FailuresView key={historyKey} filter={filter} range={range} onExamples={openFailureExamples} />
+          ) : view === "dns" ? (
+            <DnsView key={historyKey} filter={filter} range={range} onOpenEntry={openFailureExamples} />
+          ) : view === "namespaces" ? (
+            <NamespacesView key={historyKey} filter={filter} range={range} onApply={showNamespaceEntries} />
+          ) : (
+            <TopView key={historyKey} filter={filter} range={range} onApply={applyClauseAndShowList} onSlowestRequests={openSlowest} />
+          )}
+        </ErrorBoundary>
         {selectedLive && (
           <EntryDetail entry={selectedLive} onClose={closeDetail} onApply={applyClauseAndShowList} onOpenTrace={openTrace}
             focusOnOpen={!keepListFocus} />

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { FilterBar } from "./FilterBar";
 import type { Entry } from "../types";
@@ -79,12 +79,15 @@ describe("FilterBar", () => {
     expect(onApply).toHaveBeenCalledWith('protocol == "http"');
   });
 
-  it("applies an example chip verbatim", async () => {
+  it("applies an example verbatim from the suggestions dropdown", async () => {
     const user = userEvent.setup();
     const onApply = vi.fn();
     render(<FilterBar {...baseProps} onApply={onApply} />);
 
-    await user.click(screen.getByRole("button", { name: 'response.status >= 500' }));
+    // Examples live in the dropdown that an empty focused input opens
+    // (audit plan L4), not in a permanent chip row under the filter bar.
+    await user.click(screen.getByRole("combobox", { name: /ifl filter/i }));
+    await user.click(await screen.findByRole("button", { name: 'response.status >= 500' }));
     expect(onApply).toHaveBeenCalledWith("response.status >= 500");
   });
 
@@ -93,12 +96,14 @@ describe("FilterBar", () => {
     const onApply = vi.fn();
     render(<FilterBar {...baseProps} onApply={onApply} />);
 
-    await user.click(screen.getByRole("button", { name: 'dst.namespace == "shop"' }));
+    await user.click(screen.getByRole("combobox", { name: /ifl filter/i }));
+    await user.click(await screen.findByRole("button", { name: 'dst.namespace == "shop"' }));
     onApply.mockClear();
 
     // value stays "" in this isolated test (nothing re-flows the applied
     // filter back down as the parent normally would), so the input is still
-    // empty -- focusing it should now offer the just-used filter as history.
+    // empty -- focusing it should now offer the just-used filter as history
+    // (alongside the examples again).
     await user.click(screen.getByRole("combobox", { name: /ifl filter/i }));
     const option = await screen.findByRole("option", { name: 'dst.namespace == "shop"' });
 
@@ -110,12 +115,30 @@ describe("FilterBar", () => {
     const user = userEvent.setup();
     render(<FilterBar {...baseProps} />);
 
-    const chip = screen.getByRole("button", { name: 'response.status >= 500' });
+    await user.click(screen.getByRole("combobox", { name: /ifl filter/i }));
+    const chip = await screen.findByRole("button", { name: 'response.status >= 500' });
     await user.click(chip);
     await user.click(chip);
 
     await user.click(screen.getByRole("combobox", { name: /ifl filter/i }));
     expect(await screen.findAllByRole("option", { name: "response.status >= 500" })).toHaveLength(1);
+  });
+
+  it("renders the eight views as a nav landmark with a pressed state on every tab", () => {
+    const { rerender } = render(<FilterBar {...baseProps} />);
+    const nav = screen.getByRole("navigation", { name: "Views" });
+    const tabs = within(nav).getAllByRole("button");
+    expect(tabs).toHaveLength(8);
+    expect(tabs.map((t) => t.textContent)).toEqual([
+      "List", "Map", "Top", "Window diff", "Failures", "DNS", "Policies", "Namespaces",
+    ]);
+    // Every tab exposes its selection state, not just the styled ones (L4).
+    expect(tabs.every((t) => t.hasAttribute("aria-pressed"))).toBe(true);
+    expect(within(nav).getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
+
+    rerender(<FilterBar {...baseProps} view="compare" />);
+    expect(within(nav).getByRole("button", { name: "Window diff" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(nav).getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "false");
   });
 
   it("shows Resume with the paused count once paused, and Pause otherwise", () => {
