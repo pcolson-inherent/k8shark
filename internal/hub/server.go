@@ -2108,7 +2108,8 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	if since.IsZero() {
 		since = until.Add(-15 * time.Minute)
 	}
-	if until.Before(since) || since.Year() < 0 || until.Year() > 9999 {
+	endExclusive := r.URL.Query().Get("endExclusive") == "true"
+	if until.Before(since) || (endExclusive && until.Equal(since)) || since.Year() < 0 || until.Year() > 9999 {
 		http.Error(w, "invalid timeline range", http.StatusBadRequest)
 		return
 	}
@@ -2118,16 +2119,18 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	endExclusive := r.URL.Query().Get("endExclusive") == "true"
+	lastIncluded := until
+	if endExclusive {
+		lastIncluded = until.Add(-time.Nanosecond)
+	}
 	body, err := s.cachedAgg(ctx, aggregateKey(r, "bucket", "filter", "since", "until", "endExclusive"), func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, whileActive(ctx, func(e *api.Entry) bool {
-			withinEnd := e.Timestamp.Before(until) || (!endExclusive && e.Timestamp.Equal(until))
-			return !e.Timestamp.Before(since) && withinEnd && pred(e)
+			return !e.Timestamp.Before(since) && !e.Timestamp.After(lastIncluded) && pred(e)
 		}))
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		buckets, seconds := timeline(entries, since, until, bucket)
+		buckets, seconds := timeline(entries, since, lastIncluded, bucket)
 		return json.Marshal(map[string]any{"bucketSeconds": seconds, "buckets": buckets})
 	})
 	if err != nil {
