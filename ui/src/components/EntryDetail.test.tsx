@@ -56,6 +56,15 @@ describe("EntryDetail", () => {
     expect(screen.getByText("/api/cart")).toBeInTheDocument();
   });
 
+  it("pivots on gRPC status zero", async () => {
+    const onApply = vi.fn();
+    render(<EntryDetail entry={{ ...httpEntry, http2: {
+      streamId: 3, outcome: "complete", grpc: { service: "demo.Users", method: "Get", status: 0 },
+    } }} onClose={vi.fn()} onApply={onApply} />);
+    await userEvent.click(screen.getByRole("button", { name: "Filter gRPC status 0" }));
+    expect(onApply).toHaveBeenCalledWith("grpc.status == 0");
+  });
+
   it("shows upload and download timing with a zero wait when they overlap", () => {
     render(<EntryDetail entry={{
       ...httpEntry,

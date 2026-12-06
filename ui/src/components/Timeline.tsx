@@ -1,4 +1,5 @@
 import { memo, useRef, useState } from "react";
+import type { HistoricalRange } from "../query";
 import { useTimeline } from "../useTimeline";
 import { useTimelineCoverage } from "../useTimelineCoverage";
 import type { TimelineBucket } from "../types";
@@ -15,6 +16,7 @@ interface Tooltip {
 
 interface Props {
   filter: string;
+  range?: HistoricalRange | null;
   onRangeSelect: (since: string, until: string) => void;
 }
 
@@ -30,8 +32,8 @@ interface Props {
 // draws come from its own polling hook and change every few seconds at most,
 // so without the memo the whole histogram was reconciled ~60 times a second
 // for nothing.
-export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props) {
-  const { buckets, bucketSeconds } = useTimeline(filter);
+export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }: Props) {
+  const { buckets, bucketSeconds } = useTimeline(filter, range);
   const svgRef = useRef<SVGSVGElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const rangeTrigger = useRef<HTMLButtonElement>(null);
@@ -41,7 +43,8 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
 
   const [showCoverage, setShowCoverage] = useState(false);
   const firstBucket = buckets[0]?.start;
-  const coverage = useTimelineCoverage(showCoverage ? firstBucket : undefined);
+  const coverageWindowTooLong = !!range && Date.parse(range.until) - Date.parse(range.since) > 30 * 60_000;
+  const coverage = useTimelineCoverage(showCoverage && !coverageWindowTooLong ? range?.since ?? firstBucket : undefined, range?.until);
   const chartStart = Date.parse(firstBucket ?? "");
   const chartDuration = buckets.length * bucketSeconds * 1000;
   const report = coverage?.kind === "loaded" ? coverage.report : undefined;
@@ -49,7 +52,7 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
     ...sample, source: node ?? source, key: `${source}/${node ?? ""}/${sample.at}/${sample.state}`,
     offset: (Date.parse(sample.at) - chartStart) / chartDuration,
   }))).filter(({ offset }) => offset >= 0 && offset < 1).sort((a, b) => a.offset - b.offset);
-  const signals = points.filter(({ state }) => state === "degraded" || state === "disconnected" || state === "paused");
+  const signals = points.filter(({ state }) => state === "degraded" || state === "disconnected" || state === "paused" || state === "not_reported_active");
 
   const barW = buckets.length > 0 ? VB_W / buckets.length : 0;
   const maxEntries = Math.max(1, ...buckets.map((b) => b.entries));
@@ -73,8 +76,10 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
   const applyBuckets = (first: string | undefined, last: string | undefined, seconds: number) => {
     if (first && last) {
       const [since, end] = first <= last ? [first, last] : [last, first];
-      const until = new Date(Date.parse(end) + seconds * 1000).toISOString();
-      onRangeSelect(since, until);
+      const start = range ? Math.max(Date.parse(since), Date.parse(range.since)) : Date.parse(since);
+      const bucketEnd = Date.parse(end) + seconds * 1000;
+      const until = range ? Math.min(bucketEnd, Date.parse(range.until)) : bucketEnd;
+      if (start < until) onRangeSelect(new Date(start).toISOString(), new Date(until).toISOString());
     }
   };
   const endDrag = () => {
@@ -193,14 +198,26 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
           onClick={() => setShowCoverage(!showCoverage)}>Capture coverage</button>
         {showCoverage && (
           <div>
-            {!coverage && <p role="status">Loading capture coverage…</p>}
+            {coverageWindowTooLong && <p>Capture coverage is available for windows of up to 30 minutes.</p>}
+            {!coverage && !coverageWindowTooLong && <p role="status">Loading capture coverage…</p>}
             {coverage?.kind === "unconfigured" && <p>Capture coverage requires a configured hub API token.</p>}
             {coverage?.kind === "error" && <p role="status">Capture coverage could not be loaded.</p>}
             {report && (
               <>
                 <p>Cluster-wide samples over the timeline. Samples do not establish continuous coverage.</p>
+                {range && report.retentionCutoff && Date.parse(range.since) < Date.parse(report.retentionCutoff) &&
+                  <p>Part of this window is older than the retained capture telemetry.</p>}
+                {report.series.some(({ source, latest }) => source === "worker" && latest) && (
+                  <ul aria-label="Worker capture state">
+                    {report.series.filter(({ source, latest }) => source === "worker" && latest).map(({ node, latest }) => (
+                      <li key={node}>{node} · {latest?.state.replace(/_/g, " ")}
+                        {latest?.observedAt && <> · <time dateTime={latest.observedAt}>{new Date(latest.observedAt).toLocaleTimeString()}</time></>}
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 {points.length === 0 && <p>No capture evidence retained in this window.</p>}
-                {points.length > 0 && signals.length === 0 && <p>No loss, disconnect or pause samples in the returned evidence.</p>}
+                {points.length > 0 && signals.length === 0 && <p>No loss, disconnection, pause, or inactive capture in the returned samples.</p>}
                 {(report.moreSeries || report.workerSeriesCapped || report.series.some((series) => series.moreSamples)) &&
                   <p>Coverage history is limited to the retained series and samples returned by the hub.</p>}
                 {signals.length > 0 && (

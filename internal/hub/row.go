@@ -53,6 +53,13 @@ func compactEntry(e *api.Entry) *api.Entry {
 		IngressAmbiguous:   e.IngressAmbiguous,
 		Compact:            true,
 	}
+	if h := e.HTTP2; h != nil && h.GRPC != nil {
+		row.HTTP2 = &api.HTTP2Detail{
+			StreamID: h.StreamID,
+			Outcome:  h.Outcome,
+			GRPC:     &api.GRPCDetail{Status: h.GRPC.Status},
+		}
+	}
 	if p := e.Policy; p != nil {
 		// The verdict summary; the deciding policy lists are detail.
 		row.Policy = &api.PolicyVerdict{

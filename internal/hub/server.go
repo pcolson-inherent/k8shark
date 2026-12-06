@@ -998,9 +998,10 @@ func (s *Server) handleCaptureSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// Keep a structured state even when the ServiceAccount/API is broken so
 		// the UI can explain why its session controls cannot act.
-		writeJSONStatus(w, CaptureSession{Enabled: true, State: "stopped", Error: err.Error(), DefaultDuration: s.capture.defaultDuration.String(), MaxDuration: s.capture.maxDuration.String()}, http.StatusServiceUnavailable)
+		writeJSONStatus(w, CaptureSession{Target: s.scope.preview(), Enabled: true, State: "stopped", Error: err.Error(), DefaultDuration: s.capture.defaultDuration.String(), MaxDuration: s.capture.maxDuration.String()}, http.StatusServiceUnavailable)
 		return
 	}
+	session.Target = s.scope.preview()
 	writeJSON(w, session)
 }
 
@@ -2117,9 +2118,11 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	body, err := s.cachedAgg(ctx, aggregateKey(r, "bucket", "filter", "since", "until"), func() ([]byte, error) {
+	endExclusive := r.URL.Query().Get("endExclusive") == "true"
+	body, err := s.cachedAgg(ctx, aggregateKey(r, "bucket", "filter", "since", "until", "endExclusive"), func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, whileActive(ctx, func(e *api.Entry) bool {
-			return !e.Timestamp.Before(since) && !e.Timestamp.After(until) && pred(e)
+			withinEnd := e.Timestamp.Before(until) || (!endExclusive && e.Timestamp.Equal(until))
+			return !e.Timestamp.Before(since) && withinEnd && pred(e)
 		}))
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

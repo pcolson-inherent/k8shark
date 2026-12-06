@@ -127,6 +127,7 @@ export function EntryDetail({
   };
 
   const socketPair = socketPairClause(entry.src, entry.dst);
+  const grpc = entry.http2?.grpc;
   return (
     <aside className="detail" style={{ width }}>
       <div
@@ -231,6 +232,17 @@ export function EntryDetail({
           <button type="button" className="toggle" onClick={() => onApply(endpointSideClause("dst", entry.dst))}>Filter to destination</button>
           <button type="button" className="toggle" onClick={() => onApply(conversationClause(entry.src, entry.dst))}>Follow this pair</button>
           {socketPair && <button type="button" className="toggle" onClick={() => onApply(socketPair)}>Follow IPs and ports</button>}
+        </div>
+      )}
+
+      {grpc && onApply && (
+        <div className="detail-pivots" role="group" aria-label="Filter gRPC calls">
+          {grpc.service && <button type="button" className="toggle"
+            onClick={() => onApply(`grpc.service == ${iflString(grpc.service!)}`)}>Filter gRPC service</button>}
+          {grpc.method && <button type="button" className="toggle"
+            onClick={() => onApply(`grpc.method == ${iflString(grpc.method!)}`)}>Filter gRPC method</button>}
+          {grpc.status !== undefined && <button type="button" className="toggle"
+            onClick={() => onApply(`grpc.status == ${grpc.status}`)}>Filter gRPC status {grpc.status}</button>}
         </div>
       )}
 

@@ -195,3 +195,23 @@ it("explains why coverage is unavailable when the API token is disabled", async 
   fireEvent.click(await screen.findByRole("button", { name: "Capture coverage" }));
   expect(await screen.findByText("Capture coverage requires a configured hub API token.")).toBeVisible();
 });
+
+
+it("requests fixed bounds for both traffic and worker capture evidence", async () => {
+  const since = bucket(0, 0).start;
+  const until = bucket(2, 0).start;
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
+    ok: true,
+    json: async () => url.startsWith("/api/coverage?")
+      ? { series: [{ source: "worker", node: "node-a", latest: { state: "stale" },
+          samples: [{ at: since, state: "not_reported_active" }] }] }
+      : { bucketSeconds: 60, buckets: [bucket(0, 1), bucket(1, 0)] },
+  })));
+  render(<Timeline filter="" range={{ since, until }} onRangeSelect={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Capture coverage" }));
+  expect(await screen.findByRole("list", { name: "Worker capture state" })).toHaveTextContent("node-a · stale");
+  expect(screen.getByRole("list", { name: "Capture coverage signals" })).toHaveTextContent("not_reported_active");
+  const query = new URLSearchParams({ since, until });
+  expect(fetch).toHaveBeenCalledWith(`/api/timeline?${query}&endExclusive=true`);
+  expect(fetch).toHaveBeenCalledWith(`/api/coverage?${query}`, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+});

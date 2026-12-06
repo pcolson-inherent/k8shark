@@ -294,6 +294,8 @@ table.traffic thead th[aria-sort] { color: var(--accent); }
 .row td { padding: 6px 12px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .col-proto { width: 62px; }
 .col-status { width: 66px; }
+.row td.col-status:has(.grpc-status) { padding-block: 2px; }
+.grpc-status { display: block; font-size: 10px; line-height: 11px; }
 .col-src, .col-dst { color: var(--text-dim); }
 .col-lat { width: 74px; color: var(--text-dim); text-align: right; }
 .col-time { width: 118px; color: var(--text-faint); }

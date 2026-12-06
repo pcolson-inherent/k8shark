@@ -1,6 +1,9 @@
 # Targeted packet capture
 
 The target is configured at deployment time and applies to every capture session.
+The dashboard start controls show the configured target and the number of pods
+with eligible addresses in the hub's current inventory. The count is unavailable
+until the hub has a valid inventory.
 
 Set at least one field under `capture.target` in the Helm values to enable targeting.
 

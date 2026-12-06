@@ -190,6 +190,9 @@ user-visible capability.
   `docs/namespace-isolation.md`.
 
 ### Dashboard (`ui/`)
+- **Incident capture coverage**: fixed-range timeline and coverage share the selected window, with
+  worker states and expandable evidence in Top and Diff. Capture controls preview deployment targets.
+- **gRPC pivots**: filter by service, method, or terminal status from entry detail.
 - **Capture coverage** overlay on the timeline shows observed loss, pauses, and disconnections.
 - **Follow IPs and ports** pivots from an entry to both directions of its endpoint pair.
 - **Live corrections** are merged by `(id, seq)`, keeping the highest `rev`: rows update in place, newly

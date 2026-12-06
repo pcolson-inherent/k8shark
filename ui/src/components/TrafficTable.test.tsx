@@ -56,6 +56,16 @@ describe("TrafficTable", () => {
     expect(screen.getByText(/waiting for traffic/i)).toBeInTheDocument();
   });
 
+  it("shows a gRPC error beside its HTTP 200 status", () => {
+    render(<TrafficTable {...baseProps} entries={[
+      entry({ id: "grpc", compact: true, status: "error", http2: {
+        streamId: 3, outcome: "complete", grpc: { status: 14 },
+      } }),
+    ]} />);
+    expect(screen.getByText("200")).toBeInTheDocument();
+    expect(screen.getByText("gRPC 14")).toBeInTheDocument();
+  });
+
   it("does not label a status-neutral Kafka exchange as ok", () => {
     render(<TrafficTable {...baseProps} entries={[
       entry({ id: "fetch", protocol: "kafka", status: "", statusCode: 0 }),

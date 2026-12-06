@@ -1,3 +1,4 @@
+import { CaptureCoverageSummary } from "./CaptureCoverageSummary";
 import { useEffect, useMemo, useState } from "react";
 import type { HistoricalRange } from "../query";
 import type { GroupSummary } from "../types";
@@ -66,6 +67,7 @@ export function TopView({
 
   return (
     <div className="top-view">
+      <CaptureCoverageSummary range={range} label={range ? "Capture coverage for this window" : "Capture coverage for the last 15 minutes"} />
       <div className="top-controls">
         <label>
           Group by{" "}

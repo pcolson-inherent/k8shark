@@ -76,16 +76,17 @@ the page. This is a hub lifetime boundary, not the exact interval of missing
 traffic or proof of coverage since startup. The dashboard does not need
 access to `/api/coverage` to show the warning.
 
-Expand **Capture coverage** below the traffic timeline to request the
-cluster-wide coverage samples for the traffic histogram. The histogram shows
-the latest 15 minutes, including when you select a fixed time range for the
-traffic list. Markers show when the hub observed a loss counter increase, a
-disconnect, or a pause. A connected worker that reports neither capture source
-as active can appear without a marker. The
-details list the most recent signals and their source. The traffic filter
-does not narrow the coverage data. A gap between markers does not establish
-continuous capture, and the panel reports when no evidence was retained or
-the response was limited.
+Expand **Capture coverage** below the traffic timeline for cluster-wide
+samples. In Live mode the histogram shows the latest 15 minutes. A fixed
+incident range sets both the histogram bounds and the coverage request. The
+dashboard passes `endExclusive=true` to `/api/timeline` so records at the
+ending timestamp are excluded, matching the traffic list.
+Coverage requests support windows up to 30 minutes. Markers show when
+the hub observed loss, a disconnect, a pause, or an inactive worker.
+The worker list shows the latest reported state relative to the window end,
+including stale or unavailable evidence. The traffic filter does not narrow
+the coverage data. Top and Diff offer expandable capture coverage alongside
+their results. Samples do not establish continuous capture.
 
 `entryBuffer` gives separately timestamped **current** ring occupancy (entry
 count, capacity, serialized bytes and byte budget), even for historical

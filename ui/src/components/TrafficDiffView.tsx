@@ -1,3 +1,4 @@
+import { CaptureCoverageSummary } from "./CaptureCoverageSummary";
 import { Fragment, useCallback, useState } from "react";
 import { groupClause } from "../iflClause";
 import { DEFAULT_LIVE_MINUTES, precedingRange, rangeLabel, trafficParams, trailingRange, type HistoricalRange } from "../query";
@@ -109,6 +110,12 @@ export function TrafficDiffView({ filter, range, onPivot }: {
           <span>Baseline · {rangeLabel(data.windows.baseline)} · <span className="investigation-badge">{data.coverage.baseline} coverage</span></span>
           <span>Current · {rangeLabel(data.windows.current)} · <span className="investigation-badge">{data.coverage.current} coverage</span></span>
         </div>
+      )}
+      {data && (
+        <>
+          <CaptureCoverageSummary range={data.windows.baseline} label="Baseline capture coverage" />
+          <CaptureCoverageSummary range={data.windows.current} label="Current capture coverage" />
+        </>
       )}
       {!result && <p role="status">Loading traffic comparison…</p>}
       {data && data.groups.length === 0 && <p role="status">No groups meet the current filter and sample minimum.</p>}

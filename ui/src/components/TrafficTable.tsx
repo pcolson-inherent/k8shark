@@ -639,7 +639,11 @@ const Row = memo(function Row({
 
 function StatusBadge({ entry }: { entry: Entry }) {
   if (entry.protocol === "http") {
-    return <span className={`code st-${entry.status}`}>{entry.statusCode || "—"}</span>;
+    const grpc = entry.http2?.grpc;
+    return <span className={`code st-${entry.status}`}>
+      {entry.statusCode || "—"}
+      {grpc && <small className="grpc-status" title={`gRPC status: ${grpc.status ?? "unknown"}`}>gRPC {grpc.status ?? "?"}</small>}
+    </span>;
   }
   if (entry.protocol === "memcached" && entry.request.memcached?.outcome === "noreply") {
     return <span className="code">no reply requested</span>;

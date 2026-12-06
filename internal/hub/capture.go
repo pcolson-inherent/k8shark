@@ -33,14 +33,15 @@ const (
 // CaptureSession is the observed state of the worker lifecycle. It is kept in
 // the DaemonSet annotations so a restarted hub resumes the same session.
 type CaptureSession struct {
-	Enabled         bool      `json:"enabled"`
-	State           string    `json:"state"`
-	ExpiresAt       time.Time `json:"expiresAt,omitempty"`
-	DesiredWorkers  int32     `json:"desiredWorkers"`
-	ReadyWorkers    int32     `json:"readyWorkers"`
-	Error           string    `json:"error,omitempty"`
-	DefaultDuration string    `json:"defaultDuration,omitempty"`
-	MaxDuration     string    `json:"maxDuration,omitempty"`
+	Target          *captureTargetPreview `json:"target,omitempty"`
+	Enabled         bool                  `json:"enabled"`
+	State           string                `json:"state"`
+	ExpiresAt       time.Time             `json:"expiresAt,omitempty"`
+	DesiredWorkers  int32                 `json:"desiredWorkers"`
+	ReadyWorkers    int32                 `json:"readyWorkers"`
+	Error           string                `json:"error,omitempty"`
+	DefaultDuration string                `json:"defaultDuration,omitempty"`
+	MaxDuration     string                `json:"maxDuration,omitempty"`
 	// IdleTimeout is how long a session survives with nobody watching
 	// before the hub stops it ("" = only at expiry).
 	IdleTimeout string `json:"idleTimeout,omitempty"`

@@ -1,3 +1,4 @@
+import { CaptureTarget } from "./CaptureTarget";
 import { memo, useEffect, useState } from "react";
 import type { Stats, StatsPoint } from "../types";
 import { PROTO_COLORS } from "../constants";
@@ -113,6 +114,7 @@ export const StatsHeader = memo(function StatsHeader({
             title={session.state === "stopped" ? "capture is off: no worker pod is scheduled on any node, and the hub stops re-listing cluster pods" : undefined}
           >{session.state === "stopped" ? "capture off" : session.state}</span>
           {session.state === "stopped" ? <>
+            <CaptureTarget target={session.target} />
             <select aria-label="capture duration" value={duration} onChange={(e) => setDuration(e.target.value)}>
               <option value={session.defaultDuration}>{session.defaultDuration}</option>
               <option value="30m">30m</option>

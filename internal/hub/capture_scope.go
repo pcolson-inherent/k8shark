@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -29,6 +30,34 @@ type captureScope struct {
 	namespaces  map[string]bool
 	podName     string
 	podSelector labels.Selector
+}
+
+type captureTargetPreview struct {
+	Namespaces   []string `json:"namespaces,omitempty"`
+	PodName      string   `json:"podName,omitempty"`
+	PodSelector  string   `json:"podSelector,omitempty"`
+	EligiblePods *int     `json:"eligiblePods,omitempty"`
+}
+
+func (c *captureScope) preview() *captureTargetPreview {
+	if c == nil {
+		return nil
+	}
+	t := &captureTargetPreview{Namespaces: slices.Sorted(maps.Keys(c.namespaces)), PodName: c.podName}
+	if c.podSelector != nil {
+		t.PodSelector = c.podSelector.String()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if time.Now().Before(c.expires) {
+		pods := make(map[string]struct{})
+		for _, uid := range c.owners {
+			pods[uid] = struct{}{}
+		}
+		count := len(pods)
+		t.EligiblePods = &count
+	}
+	return t
 }
 
 type scopePod struct {

@@ -426,7 +426,7 @@ export function App() {
           Missing history does not mean there was no traffic.
         </div>
       )}
-      <Timeline key={historyKey} filter={filter} onRangeSelect={selectRange} />
+      <Timeline key={JSON.stringify([historyKey, range?.since, range?.until])} filter={filter} range={range} onRangeSelect={selectRange} />
       {entryError && (
         <div className="entry-link-status">
           <span role="status">{entryError === "missing" ? "Entry no longer retained." : "Could not load the linked entry."}</span>
