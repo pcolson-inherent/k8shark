@@ -1,4 +1,5 @@
 import { memo, useMemo } from "react";
+import { useI18n } from "../i18n";
 import type { StatsPoint } from "../types";
 
 const WIDTH = 90;
@@ -15,6 +16,7 @@ const PAD = 2;
 // entry stream. Rebuilding the polyline is two toFixed() calls per point —
 // trivial once a second, ~36k string formats a second at 60fps.
 export const Sparkline = memo(function Sparkline({ points }: { points: StatsPoint[] }) {
+  const { locale, t, fmt } = useI18n();
   const geometry = useMemo(() => {
     if (points.length < 2) return null;
     const rates = points.map((p) => p.entriesPerSec);
@@ -40,7 +42,7 @@ export const Sparkline = memo(function Sparkline({ points }: { points: StatsPoin
       height={HEIGHT}
       viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
       role="img"
-      aria-label={`entries per second trend over the last ${points.length} samples, most recent ${geometry.last.toFixed(1)}/s`}
+      aria-label={t.header.rateTrend(fmt.number(points.length), locale === "en" ? geometry.last.toFixed(1) : fmt.number(geometry.last, 1))}
     >
       <polyline points={geometry.coords} fill="none" stroke="var(--accent)" strokeWidth={1.5} strokeLinejoin="round" />
       <circle cx={WIDTH} cy={geometry.lastY} r={2.2} fill="var(--accent)" />

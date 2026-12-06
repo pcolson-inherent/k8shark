@@ -1,4 +1,6 @@
 import { useRef, useState } from "react";
+import { useI18n } from "../i18n";
+import { savedViewsMessages } from "../i18n/messages/savedViews";
 
 const STORAGE_KEY = "k8shark.savedViews";
 
@@ -21,11 +23,13 @@ function readSavedViews(): SavedView[] {
 }
 
 export function SavedViews({ search, onApply }: { search: string; onApply: (search: string) => void }) {
+  const { locale } = useI18n();
+  const messages = savedViewsMessages[locale];
   const [views, setViews] = useState(readSavedViews);
   const [selected, setSelected] = useState("");
   const [editing, setEditing] = useState<"save" | "rename" | null>(null);
   const [name, setName] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState<"missingName" | "duplicateName" | null>(null);
   const [storageFailed, setStorageFailed] = useState(false);
   const summaryRef = useRef<HTMLElement>(null);
   const saveRef = useRef<HTMLButtonElement>(null);
@@ -44,7 +48,7 @@ export function SavedViews({ search, onApply }: { search: string; onApply: (sear
 
   const startEditing = (mode: "save" | "rename") => {
     setName(mode === "rename" ? selected : "");
-    setError("");
+    setError(null);
     setEditing(mode);
   };
 
@@ -56,12 +60,12 @@ export function SavedViews({ search, onApply }: { search: string; onApply: (sear
   const submit = () => {
     const label = name.trim();
     if (!label) {
-      setError("Enter a view name.");
+      setError("missingName");
       return;
     }
     const rename = editing === "rename" && current;
     if (views.some((view) => view.name === label && view !== rename)) {
-      setError("A view with that name already exists.");
+      setError("duplicateName");
       return;
     }
     updateViews(rename
@@ -81,21 +85,21 @@ export function SavedViews({ search, onApply }: { search: string; onApply: (sear
         summaryRef.current?.focus();
       }
     }}>
-      <summary ref={summaryRef} className="toggle">Saved views</summary>
+      <summary ref={summaryRef} className="toggle">{messages.title}</summary>
       <div className="saved-views-menu">
-        <p>Saving a view stores its filters on this device. Avoid saving secrets.</p>
+        <p>{messages.storageHint}</p>
         <label>
-          Saved view{" "}
+          {messages.selectLabel}{" "}
           <select value={selected} onChange={(event) => {
             setSelected(event.target.value);
             setEditing(null);
           }}>
-            <option value="">Select a view</option>
+            <option value="">{messages.selectPlaceholder}</option>
             {views.map((view) => <option key={view.name}>{view.name}</option>)}
           </select>
         </label>
         <div className="saved-views-actions">
-          <button ref={saveRef} type="button" className="toggle" onClick={() => startEditing("save")}>Save view</button>
+          <button ref={saveRef} type="button" className="toggle" onClick={() => startEditing("save")}>{messages.saveView}</button>
           <button type="button" className="toggle" disabled={!current} onClick={(event) => {
             if (!current) return;
             onApply(current.search);
@@ -103,26 +107,26 @@ export function SavedViews({ search, onApply }: { search: string; onApply: (sear
             if (details) details.open = false;
             setEditing(null);
             summaryRef.current?.focus();
-          }}>Apply view</button>
-          <button ref={renameRef} type="button" className="toggle" disabled={!current} onClick={() => startEditing("rename")}>Rename view</button>
+          }}>{messages.applyView}</button>
+          <button ref={renameRef} type="button" className="toggle" disabled={!current} onClick={() => startEditing("rename")}>{messages.renameView}</button>
           <button type="button" className="toggle" disabled={!current} onClick={() => {
             updateViews(views.filter((view) => view !== current));
             setSelected("");
             setEditing(null);
             saveRef.current?.focus();
-          }}>Delete view</button>
+          }}>{messages.deleteView}</button>
         </div>
         {editing && (
           <form onSubmit={(event) => { event.preventDefault(); submit(); }}>
-            <label>View name <input autoFocus value={name} onChange={(event) => setName(event.target.value)} /></label>
+            <label>{messages.nameLabel} <input autoFocus value={name} onChange={(event) => setName(event.target.value)} /></label>
             <div className="saved-views-actions">
-              <button type="submit" className="toggle">{editing === "save" ? "Save" : "Rename"}</button>
-              <button type="button" className="toggle" onClick={finishEditing}>Cancel</button>
+              <button type="submit" className="toggle">{editing === "save" ? messages.save : messages.rename}</button>
+              <button type="button" className="toggle" onClick={finishEditing}>{messages.cancel}</button>
             </div>
-            {error && <span role="alert">{error}</span>}
+            {error && <span role="alert">{messages[error]}</span>}
           </form>
         )}
-        {storageFailed && <span role="status">Saved views are available until this page is reloaded.</span>}
+        {storageFailed && <span role="status">{messages.temporaryStorage}</span>}
       </div>
     </details>
   );
