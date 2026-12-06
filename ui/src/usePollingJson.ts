@@ -10,7 +10,7 @@ interface PollResult<T> {
 }
 
 // A stable request factory can resolve moving window bounds at poll time.
-export function usePollingJson<T>(request: string | (() => string)) {
+export function usePollingJson<T>(request: string | (() => string), intervalMs = POLL_MS) {
   const [result, setResult] = useState<PollResult<T> | null>(null);
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((previous) => previous + 1), []);
@@ -35,13 +35,18 @@ export function usePollingJson<T>(request: string | (() => string)) {
         pending = false;
       }
     };
-    void load();
-    const id = setInterval(load, POLL_MS);
+    const loadIfVisible = () => {
+      if (document.visibilityState !== "hidden") void load();
+    };
+    loadIfVisible();
+    const id = setInterval(loadIfVisible, intervalMs);
+    document.addEventListener("visibilitychange", loadIfVisible);
     return () => {
       controller.abort();
       clearInterval(id);
+      document.removeEventListener("visibilitychange", loadIfVisible);
     };
-  }, [request, attempt]);
+  }, [request, attempt, intervalMs]);
 
   return { result: result?.request === request ? result : null, retry };
 }

@@ -22,32 +22,11 @@ const EXAMPLES = [
   'dst.ip == "10.0.0.0/8"',
 ];
 
-// Recently-applied filters, persisted client-side so a returning session (or
-// a typo-prone IFL expression) doesn't have to be retyped from scratch.
-const RECENT_FILTERS_KEY = "k8shark.recentFilters";
 const RECENT_FILTERS_CAP = 10;
 
-function loadRecentFilters(): string[] {
-  try {
-    const raw = localStorage.getItem(RECENT_FILTERS_KEY);
-    if (raw) return JSON.parse(raw);
-  } catch {
-    // corrupt/inaccessible storage — start fresh
-  }
-  return [];
-}
-
-// Records f as the most recent filter (deduplicated, capped), persisting the
-// result. A blank filter (cleared, not "applied") is a no-op.
-function saveRecentFilter(filters: string[], f: string): string[] {
+function rememberFilter(filters: string[], f: string): string[] {
   if (!f) return filters;
-  const next = [f, ...filters.filter((x) => x !== f)].slice(0, RECENT_FILTERS_CAP);
-  try {
-    localStorage.setItem(RECENT_FILTERS_KEY, JSON.stringify(next));
-  } catch {
-    // storage full/disabled — history just won't survive a reload
-  }
-  return next;
+  return [f, ...filters.filter((x) => x !== f)].slice(0, RECENT_FILTERS_CAP);
 }
 
 interface Props {
@@ -108,7 +87,14 @@ export function FilterBar({
   // Enter case below — auto-highlighting index 0 made Enter silently pick a
   // suggestion instead of applying an already-complete, valid filter).
   const [highlightIndex, setHighlightIndex] = useState(-1);
-  const [recentFilters, setRecentFilters] = useState<string[]>(() => loadRecentFilters());
+  const [recentFilters, setRecentFilters] = useState<string[]>([]);
+  useEffect(() => {
+    try {
+      localStorage.removeItem("k8shark.recentFilters");
+    } catch {
+      // Storage may be disabled; recent filters are kept only in memory.
+    }
+  }, []);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -131,7 +117,7 @@ export function FilterBar({
   // recently used filter — shared by the recent-history list, Enter/Tab on a
   // highlighted history item, and the static EXAMPLES chips below.
   const applyAndRecord = (f: string) => {
-    setRecentFilters((prev) => saveRecentFilter(prev, f));
+    setRecentFilters((prev) => rememberFilter(prev, f));
     onApply(f);
   };
 

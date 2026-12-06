@@ -17,7 +17,7 @@
 import { act } from "react-dom/test-utils";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { flushUpdater, mergeEntries, retractEntries, useHub, type HubState } from "./useHub";
+import { flushUpdater, MAX_ENTRIES, mergeEntries, retractEntries, useHub, type HubState } from "./useHub";
 import type { Entry, Envelope } from "./types";
 
 class FakeWebSocket {
@@ -215,6 +215,25 @@ describe("useHub background-tab flush", () => {
     act(() => latest?.setPaused(true));
     act(() => ws.emit({ type: "entryBatch", entries: [fakeEntry("a"), { ...fakeEntry("b"), rev: 1 }] }));
     expect(latest?.pausedCount).toBe(1);
+  });
+
+  it("trims a burst before flush while retaining the latest revision", () => {
+    const ws = FakeWebSocket.instances[0];
+    const entries = Array.from({ length: MAX_ENTRIES + 2 }, (_, index) => ({
+      ...fakeEntry(`burst-${index}`), seq: index + 1,
+    }));
+    const last = entries[entries.length - 1];
+    act(() => {
+      ws.emit({ type: "entryBatch", entries });
+      ws.emit({ type: "entryBatch", entries: [{ ...last, rev: 2 }, { ...last, rev: 1 }] });
+      ws.emit({ type: "entryBatch", retracted: [{ id: last.id, seq: last.seq, rev: 1 }] });
+    });
+    expect(rafStub).toHaveBeenCalledTimes(1);
+    act(() => rafCallbacks[0](0));
+    expect(latest?.entries).toHaveLength(MAX_ENTRIES);
+    expect(latest?.entries[0]).toMatchObject({ id: last.id, rev: 2 });
+    expect(latest?.entries[MAX_ENTRIES - 1]?.id).toBe("burst-2");
+    expect(latest?.truncated).toBe(true);
   });
 
   it("migrates a rAF flush already pending when the tab goes hidden to the timeout fallback, instead of leaving it stuck", () => {

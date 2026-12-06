@@ -83,6 +83,7 @@ export function SavedViews({ search, onApply }: { search: string; onApply: (sear
     }}>
       <summary ref={summaryRef} className="toggle">Saved views</summary>
       <div className="saved-views-menu">
+        <p>Saving a view stores its filters on this device. Avoid saving secrets.</p>
         <label>
           Saved view{" "}
           <select value={selected} onChange={(event) => {
