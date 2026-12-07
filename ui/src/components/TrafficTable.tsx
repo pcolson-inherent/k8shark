@@ -8,7 +8,7 @@ import "./traffic-detail.css";
 
 // Matches the row height content-visibility used to assume before real
 // virtualization replaced it (styles.css .row). Pinned by --row-h in
-// traffic-detail.css (.row td / .skeleton-row) — change both together.
+// traffic-detail.css (.row td) — change both together.
 const ROW_HEIGHT = 29;
 
 // Canonical gRPC status codes (grpc/grpc "Status Code" section). Used only
@@ -31,7 +31,7 @@ const GRPC_STATUS_NAMES: Record<number, string> = {
   13: "INTERNAL",
   14: "UNAVAILABLE",
   15: "DATA_LOSS",
-  16: "UNKNOWN",
+  16: "UNAUTHENTICATED",
 };
 
 type SortKey = "proto" | "status" | "latency" | "time" | "node" | "bytes" | "packets";
@@ -619,6 +619,14 @@ function ColumnPicker({ visible, onToggle }: { visible: Set<string>; onToggle: (
       ev.preventDefault();
       setOpen(false);
       triggerRef.current?.focus();
+    } else if (ev.key === "Tab") {
+      // APG menu: Tab closes the menu and lets focus move on. Park focus on
+      // the trigger first (with every item out of the tab order) and let the
+      // default action run from there, so Tab / Shift+Tab continue from the
+      // picker instead of from a node the close is about to remove.
+      for (const it of items) it.tabIndex = -1;
+      triggerRef.current?.focus();
+      setOpen(false);
     } else if (ev.key === "Enter" || ev.key === " ") {
       const item = items[cur];
       if (!item) return;

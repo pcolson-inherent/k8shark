@@ -7,9 +7,14 @@ import type { Entry, Stats } from "./types";
 // The per-view error boundary test (L9) needs a view that throws on render.
 // No other test in this file visits the policies view, so the file-wide mock
 // is contained.
+// It throws while `policiesView.crash` is set, so the test can let "Reload
+// view" actually recover (React retries a failed render once on its own, so a
+// throw-once counter would never reach the boundary).
+const policiesView = vi.hoisted(() => ({ crash: true }));
 vi.mock("./components/PoliciesView", () => ({
   PoliciesView: () => {
-    throw new Error("policy inventory exploded");
+    if (policiesView.crash) throw new Error("policy inventory exploded");
+    return <div>policies recovered</div>;
   },
 }));
 
@@ -570,11 +575,18 @@ it("contains a crashing view behind the per-view error boundary", async () => {
     expect(screen.getByRole("combobox", { name: "IFL filter expression" })).toBeVisible();
     expect(screen.getByRole("navigation", { name: "Views" })).toBeVisible();
 
-    // Reloading re-renders the view — which still throws — so the notice
-    // stays instead of the page blanking.
+    // Reloading while the view still throws keeps the notice instead of
+    // blanking the page…
     fireEvent.click(screen.getByRole("button", { name: "Reload view" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("The policies view failed to render.");
+
+    // …and once the fault clears, Reload view brings the view back.
+    policiesView.crash = false;
+    fireEvent.click(screen.getByRole("button", { name: "Reload view" }));
+    expect(await screen.findByText("policies recovered")).toBeVisible();
+    expect(screen.queryByText("The policies view failed to render.")).toBeNull();
   } finally {
+    policiesView.crash = true;
     errorSpy.mockRestore();
   }
 });

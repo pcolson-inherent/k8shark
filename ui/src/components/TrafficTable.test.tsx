@@ -76,6 +76,15 @@ describe("TrafficTable", () => {
     expect(screen.getByText("gRPC 14").getAttribute("title")).toMatch(/UNAVAILABLE/);
   });
 
+  it("names gRPC status 16 UNAUTHENTICATED, not UNKNOWN (which is 2)", () => {
+    render(<TrafficTable {...baseProps} entries={[
+      entry({ id: "grpc", compact: true, status: "error", http2: {
+        streamId: 3, outcome: "complete", grpc: { status: 16 },
+      } }),
+    ]} />);
+    expect(screen.getByText("gRPC 16").getAttribute("title")).toMatch(/· UNAUTHENTICATED$/);
+  });
+
   it("does not label a status-neutral Kafka exchange as ok", () => {
     render(<TrafficTable {...baseProps} entries={[
       entry({ id: "fetch", protocol: "kafka", status: "", statusCode: 0 }),
@@ -187,6 +196,22 @@ describe("TrafficTable", () => {
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
+  });
+
+  it("closes the column picker on Tab and keeps focus in the page's tab order", async () => {
+    const user = userEvent.setup();
+    render(<TrafficTable {...baseProps} entries={[entry({ id: "a" })]} />);
+
+    const trigger = screen.getByRole("button", { name: /columns/i });
+    await user.click(trigger);
+    expect(within(screen.getByRole("menu")).getByRole("menuitemcheckbox", { name: "summary" })).toHaveFocus();
+
+    await user.tab();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).not.toBe(trigger);
+    // Tab moved forward from the picker, not back to before it.
+    expect(trigger.compareDocumentPosition(document.activeElement!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("shows a compare trigger once two entries are pinned, and it fires onCompare", async () => {
@@ -694,6 +719,15 @@ describe("TrafficTable", () => {
     it("keeps the CSS row height in lockstep with the virtualizer's 29px", () => {
       expect(detailStyles).toMatch(/--row-h:\s*29px/);
       expect(detailStyles).toMatch(/\.row td\s*\{[^}]*height:\s*var\(--row-h/);
+    });
+
+    // traffic-detail.css is bundled before styles.css, so the phone overlay
+    // must out-specify styles.css's `.detail` (position: relative) and its
+    // ≤860px `.detail` (max-height: 50vh, border-top) — a bare `.detail`
+    // selector would silently lose both.
+    it("gives the ≤600px full-screen detail overlay enough specificity to win", () => {
+      const phone = /@media \(max-width: 600px\)\s*\{([\s\S]*?)\n\}/.exec(detailStyles)?.[1] ?? "";
+      expect(phone).toMatch(/\.main\.split > \.detail\s*\{[^}]*position:\s*fixed[^}]*max-height:\s*none[^}]*border:\s*none/);
     });
   });
 

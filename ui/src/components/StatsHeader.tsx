@@ -46,12 +46,23 @@ export const StatsHeader = memo(function StatsHeader({
   const [popOpen, setPopOpen] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
   const popRef = useRef<HTMLDivElement>(null);
+  const popTriggerRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!popOpen) return;
     const onDocMouseDown = (ev: MouseEvent) => {
       if (popRef.current && !popRef.current.contains(ev.target as Node)) setPopOpen(false);
     };
-    const onKeyDown = (ev: KeyboardEvent) => { if (ev.key === "Escape") setPopOpen(false); };
+    // preventDefault marks the Escape as consumed: App's window-level
+    // shortcut handler skips defaultPrevented keys, so closing the popover
+    // doesn't also close the entry detail panel. Focus inside the popover
+    // would otherwise fall to <body> once it unmounts — hand it back to the
+    // trigger.
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      ev.preventDefault();
+      if (popRef.current?.contains(document.activeElement)) popTriggerRef.current?.focus();
+      setPopOpen(false);
+    };
     document.addEventListener("mousedown", onDocMouseDown);
     document.addEventListener("keydown", onKeyDown);
     return () => {
@@ -63,14 +74,15 @@ export const StatsHeader = memo(function StatsHeader({
   useEffect(() => { setConfirmStop(false); }, [popOpen, session?.state]);
 
   // The popover countdown is computed from expiresAt at render time; re-render
-  // every second while one is set so it actually counts down (the hub only
-  // restates the session on its ~5s poll).
+  // every second while it is on screen so it actually counts down (the hub
+  // only restates the session on its ~5s poll). A closed popover shows no
+  // countdown, so it doesn't tick the whole header every second.
   const [, setClock] = useState(0);
   useEffect(() => {
-    if (!session?.expiresAt) return;
+    if (!popOpen || !session?.expiresAt) return;
     const id = setInterval(() => setClock((c) => c + 1), 1_000);
     return () => clearInterval(id);
-  }, [session?.expiresAt]);
+  }, [popOpen, session?.expiresAt]);
 
   const connectedWorkers = workers.filter((w) => w.connected);
   const capturePaused = connectedWorkers.length > 0 && connectedWorkers.every((w) => w.capturePaused);
@@ -154,11 +166,13 @@ export const StatsHeader = memo(function StatsHeader({
           <>
             <div className="capture-pop" ref={popRef}>
               <button
+                ref={popTriggerRef}
                 type="button"
                 className={`toggle${session.state !== "stopped" ? " active" : ""}`}
                 onClick={() => setPopOpen((o) => !o)}
                 aria-expanded={popOpen}
-                aria-haspopup="true"
+                aria-haspopup="dialog"
+                aria-controls={popOpen ? "capture-session-popover" : undefined}
                 title={
                   session.state === "stopped"
                     ? "capture is off: no worker pod is scheduled on any node, and the hub stops re-listing cluster pods — open to start one"
@@ -171,7 +185,7 @@ export const StatsHeader = memo(function StatsHeader({
                 <span aria-hidden="true">▾</span>
               </button>
               {popOpen && (
-                <div className="capture-pop-menu">
+                <div className="capture-pop-menu" id="capture-session-popover" role="dialog" aria-label="capture session">
                   {session.state === "stopped" ? (
                     <>
                       <div className="capture-pop-row">
