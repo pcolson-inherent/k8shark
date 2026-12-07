@@ -32,6 +32,22 @@ afterEach(() => {
 });
 
 describe("TopView", () => {
+  it("renders no header-only table while loading or when no group qualifies", async () => {
+    let answer!: (groups: GroupSummary[]) => void;
+    vi.stubGlobal("fetch", vi.fn((url: string) => url.startsWith("/api/summary")
+      ? new Promise((resolve) => {
+        answer = (groups) => resolve({ ok: true, json: () => Promise.resolve({ groupBy: "workload", total: 0, groups }) });
+      })
+      : new Promise(() => {})));
+    render(<TopView filter="" onApply={vi.fn()} />);
+    expect(screen.getByText("Loading groups…")).toBeVisible();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+
+    await act(async () => answer([]));
+    expect(screen.getByText("No ranked groups")).toBeVisible();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
   it("renders one row per group from /api/summary", async () => {
     stubSummary([group("shop/checkout", 30), group("shop/frontend", 12)]);
     const { container } = render(<TopView filter="" onApply={vi.fn()} />);
@@ -114,7 +130,7 @@ it("requests server ranking, directions, a time range and a sample minimum", asy
 
   fireEvent.change(screen.getByRole("combobox", { name: /group by/i }), { target: { value: "src.workload" } });
   expect(lastQuery().get("groupBy")).toBe("src.workload");
-  fireEvent.click(screen.getByRole("button", { name: /^Errors/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Errors/ }));
   expect(lastQuery().get("sort")).toBe("errors");
 });
 

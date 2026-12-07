@@ -88,7 +88,7 @@ export function TopView({
         )}
         <InvestigationStatus error={result?.error} updatedAt={result?.updatedAt} retry={retry} />
       </div>
-      <table className="top-table">
+      {rows.length > 0 && <table className="top-table">
         <thead>
           <tr>
             <th scope="col">{GROUPS.find(({ key }) => key === groupBy)?.label}</th>
@@ -125,7 +125,7 @@ export function TopView({
             );
           })}
         </tbody>
-      </table>
+      </table>}
       {!result && <LoadingState label="Loading groups…" />}
       {summary && rows.length === 0 && (
         <EmptyState title="No ranked groups" description="No groups meet the current filter and sample minimum." />

@@ -13,13 +13,15 @@
   gap: 8px;
 }
 
-:is(.top-view, .map-edges) .top-table {
+/* Sticky headers only where .top-view itself scrolls the table: inside
+   .namespace-matrix (an overflow-x scroller) or .map-edges they would not stick. */
+.top-view > .top-table {
   border-collapse: separate;
   border-spacing: 0;
   font-variant-numeric: tabular-nums;
 }
 
-:is(.top-view, .map-edges) .top-table thead {
+.top-view > .top-table thead {
   position: sticky;
   top: 0;
   z-index: 1;

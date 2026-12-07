@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../App";
-import { localInput, readRange } from "../query";
+import { localInput, rangeLabel, readRange } from "../query";
 import type { TrafficDiffResponse } from "../types";
 import { TrafficDiffView } from "./TrafficDiffView";
 
@@ -42,10 +42,13 @@ it("renders server metrics with signed deltas and sends Live lookback, grouping,
     "8", "12", "+4", "25%", "50%", "+25 pp", "25 ms", "130 ms", "+105 ms", "Seen in both",
   ]);
   const coverage = screen.getByRole("group", { name: "Window coverage" });
-  expect(coverage).toHaveTextContent(/Baseline .* full coverage/);
-  expect(coverage).toHaveTextContent("Retained entry coverage");
-  expect(coverage).toHaveTextContent(/Current .* partial coverage/);
-  expect(coverage).toHaveTextContent("1 of 24 groups");
+  // Each window is reported with the hub's exact bounds and its own coverage verdict.
+  expect([...coverage.children].map((child) => child.textContent)).toEqual([
+    "1 of 24 groups",
+    "Retained entry coverage",
+    `Baseline · ${rangeLabel(baseline)} · full coverage`,
+    `Current · ${rangeLabel(current)} · partial coverage`,
+  ]);
   expect(Object.fromEntries(params())).toEqual({
     lookback: "15m", groupBy: "workload", rank: "errorRateDelta", minCount: "1", filter: "status == error",
   });

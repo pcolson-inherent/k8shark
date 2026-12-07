@@ -101,7 +101,7 @@ export function PoliciesView({ onApply }: { onApply: (clause: string) => void })
       {data && rows.length === 0 && (
         <EmptyState title="No matching policies" description="No policy matches this view." />
       )}
-      <table className="top-table">
+      {rows.length > 0 && <table className="top-table">
         <thead>
           <tr>
             <th scope="col">kind</th>
@@ -145,7 +145,7 @@ export function PoliciesView({ onApply }: { onApply: (clause: string) => void })
             </tr>
           ))}
         </tbody>
-      </table>
+      </table>}
     </div>
   );
 }

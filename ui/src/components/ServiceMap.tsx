@@ -265,8 +265,8 @@ export function ServiceMap({
   const hideTooltip = useCallback(() => setHover(null), []);
 
   if (!hasNodes && !focus) {
-    return <EmptyState title="No services to map"
-      description={fixedRange ? "No retained traffic in this range." : "No traffic yet — the service map builds itself from live flows."} />;
+    return <div className="map-empty"><EmptyState title="No services to map"
+      description={fixedRange ? "No retained traffic in this range." : "No traffic yet — the service map builds itself from live flows."} /></div>;
   }
 
   return (

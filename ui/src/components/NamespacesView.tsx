@@ -147,7 +147,11 @@ export function NamespacesView({ filter, range, onApply }: {
           </span>
         )}
       </div>
-      <InvestigationStatus error={!!error} updatedAt={updatedAt} retry={() => setAttempt((previous) => previous + 1)}
+      <InvestigationStatus error={!!error} updatedAt={updatedAt} retry={() => {
+        // Never loaded: drop the error so the retry shows loading feedback; stale data stays.
+        setSnapshot((previous) => previous?.data ? previous : null);
+        setAttempt((previous) => previous + 1);
+      }}
         message={data && error ? `Stale results · refresh failed. ${error}` : error} />
       {!data && !error && <LoadingState label="Loading namespace flows…" />}
       {data && !data.coverage.enabled && (
