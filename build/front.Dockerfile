@@ -12,7 +12,7 @@ RUN --mount=type=cache,target=/root/.npm \
 COPY ui/ .
 RUN npm run build
 
-FROM nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+FROM nginx:1.31.0-alpine@sha256:2f07d83bf561b506400dc183b1b2003803e39efbd22451f848adaba14d28c7c7
 # The official nginx image envsubst's /etc/nginx/templates/*.template at startup
 # using env vars set by the chart. Tokens default to empty so the entrypoint
 # substitutes them even in unauthenticated deployments.
