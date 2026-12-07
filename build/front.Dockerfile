@@ -1,6 +1,6 @@
 # k8shark front image — builds the React dashboard and serves it via nginx,
 # which reverse-proxies /api and /ws to the hub service.
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS build
+FROM node:25-alpine@sha256:bdf2cca6fe3dabd014ea60163eca3f0f7015fbd5c7ee1b0e9ccb4ced6eb02ef4 AS build
 WORKDIR /ui
 COPY ui/package.json ui/package-lock.json* ./
 # The npm cache mount needs BuildKit (default builder since Docker 23, always
