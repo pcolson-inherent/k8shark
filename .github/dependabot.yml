@@ -39,3 +39,8 @@ updates:
     directory: /build
     schedule:
       interval: weekly
+    ignore:
+      # Odd Node majors never become LTS and leave support within months;
+      # stay on even (LTS) lines and bump them deliberately.
+      - dependency-name: node
+        versions: [">=27 <28", ">=29 <30"]
