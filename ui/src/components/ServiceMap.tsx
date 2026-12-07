@@ -3,6 +3,9 @@ import type { Entry, Endpoint } from "../types";
 import type { HistoricalRange } from "../query";
 import { useGraph, type GraphRank } from "../useGraph";
 import { GraphEdges } from "./GraphEdges";
+import { EmptyState } from "./ui/EmptyState";
+import { LoadingState } from "./ui/LoadingState";
+import { Notice } from "./ui/Notice";
 
 interface Node {
   id: string;
@@ -158,7 +161,7 @@ export function ServiceMap({
   const fixedRange = range !== null;
   const [windowSize, setWindowSize] = useState<number>(800);
   const [rank, setRank] = useState<GraphRank>("volume");
-  const result = useGraph(focus, filter, range, rank);
+  const { result, retry } = useGraph(focus, filter, range, rank);
 
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
@@ -262,7 +265,8 @@ export function ServiceMap({
   const hideTooltip = useCallback(() => setHover(null), []);
 
   if (!hasNodes && !focus) {
-    return <div className="map-empty">{fixedRange ? "No retained traffic in this range." : "No traffic yet — the service map builds itself from live flows."}</div>;
+    return <div className="map-empty"><EmptyState title="No services to map"
+      description={fixedRange ? "No retained traffic in this range." : "No traffic yet — the service map builds itself from live flows."} /></div>;
   }
 
   return (
@@ -301,13 +305,19 @@ export function ServiceMap({
         </button>
       </div>
 
-      {focus && (
+      {focus && result?.data && (
         <div className="map-coverage" role="status">
-          {result?.data
-            ? `Showing ${edges.length} of ${result.data.totalEdges} edges${result.data.truncated ? " (truncated)" : ""}.`
-            : result?.error ? "" : "Loading dependencies…"}
-          {result?.error && (result.data ? " Graph refresh failed." : "Could not load dependencies.")}
+          {`Showing ${edges.length} of ${result.data.totalEdges} edges${result.data.truncated ? " (truncated)" : ""}.`}
         </div>
+      )}
+      {focus && !result && <LoadingState label="Loading dependencies…" />}
+      {focus && result?.error && (
+        <Notice tone={result.data ? "warn" : "err"} role="alert">
+          <div className="analysis-notice-content">
+            <span>{result.data ? "Graph refresh failed." : "Could not load dependencies."}</span>
+            <button type="button" className="toggle" onClick={retry}>Retry</button>
+          </div>
+        </Notice>
       )}
       <div className={focus ? "map-content focused" : "map-content"}>
         {hasNodes && <div className="map-svg-area" ref={wrapRef}>

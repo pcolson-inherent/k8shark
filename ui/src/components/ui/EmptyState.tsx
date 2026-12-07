@@ -15,7 +15,7 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="empty-state">
+    <div className="empty-state" role="status">
       <p className="empty-state-title">{title}</p>
       <p className="empty-state-description">{description}</p>
       {action && <div className="empty-state-action">{action}</div>}

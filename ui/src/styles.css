@@ -333,12 +333,6 @@ body {
 .empty-state-title { margin: 0; color: var(--text); font-size: 13px; font-weight: 600; }
 .empty-state-description { margin: 0; max-width: 52ch; font-size: 12px; }
 .empty-state-action { margin-top: 6px; }
-.skeleton-row {
-  height: var(--row-h, 29px); border-bottom: 1px solid var(--row-border);
-  background: linear-gradient(90deg, var(--bg-2), var(--row-hover-bg), var(--bg-2));
-}
-.capture-session { display: flex; align-items: center; gap: 6px; font-size: 11px; white-space: nowrap; }
-.capture-session select { background: var(--bg-3); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 4px; }
 .capture-state { text-transform: capitalize; color: var(--text-dim); }
 .capture-state.running { color: var(--ok); }.capture-state.starting,.capture-state.stopping { color: var(--warn); }
 .capture-detail,.capture-error { color: var(--text-faint); }.capture-error { color: var(--err); }
@@ -355,7 +349,6 @@ body {
 .segmented button.active,
 .view-switch button.active { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 
-.examples { display: flex; gap: 7px; margin-top: 9px; flex-wrap: wrap; }
 .chip {
   background: var(--chip-bg); border: 1px solid var(--border); color: var(--text-dim);
   border-radius: 5px; padding: 3px 9px; font-family: var(--mono); font-size: 11px; cursor: pointer;
@@ -437,7 +430,6 @@ table.traffic thead th[aria-sort] { color: var(--accent); }
 .row td { padding: 6px 12px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .col-proto { width: 62px; }
 .col-status { width: 66px; }
-.row td.col-status:has(.grpc-status) { padding-block: 2px; }
 .grpc-status { display: block; font-size: 10px; line-height: 11px; }
 .col-src, .col-dst { color: var(--text-dim); }
 .col-lat { width: 74px; color: var(--text-dim); text-align: right; }
@@ -625,8 +617,8 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 .map-node { cursor: pointer; }
 .map-node circle { transition: stroke-width 0.15s; }
 .map-node:hover circle { stroke-width: 4; }
-.map-empty, .map-wrap:empty { margin: auto; color: var(--text-faint); font-style: italic; }
-.map-empty { display: flex; align-items: center; justify-content: center; width: 100%; }
+.map-wrap:empty { margin: auto; color: var(--text-faint); font-style: italic; }
+.map-empty { margin: auto; display: flex; align-items: center; justify-content: center; width: 100%; }
 .map-tooltip {
   position: absolute; pointer-events: none; z-index: 10; max-width: 240px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
@@ -713,7 +705,9 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 }
 
 /* Top view (UI-7): top-talkers table over /api/summary. */
-.top-view { flex: 1; overflow: auto; padding: 12px 16px; }
+.top-view { flex: 1; overflow: auto; padding: 0 16px 12px; }
+/* Top spacing scrolls away with content so sticky table headers meet the scrollport edge. */
+.top-view::before { content: ""; display: block; height: 12px; }
 .top-controls { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
 .top-total { color: var(--text-dim); font-size: 12px; }
 .top-table { width: 100%; border-collapse: collapse; font-size: 13px; }

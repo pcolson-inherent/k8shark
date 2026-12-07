@@ -1,13 +1,38 @@
-import type { CSSProperties, ReactNode } from "react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { isTypingTarget } from "../dom";
 import type { Entry } from "../types";
 import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
+import "./traffic-detail.css";
 
 // Matches the row height content-visibility used to assume before real
-// virtualization replaced it (styles.css .row).
+// virtualization replaced it (styles.css .row). Pinned by --row-h in
+// traffic-detail.css (.row td) — change both together.
 const ROW_HEIGHT = 29;
+
+// Canonical gRPC status codes (grpc/grpc "Status Code" section). Used only
+// for the status badge's title tooltip — the visible text stays "gRPC {code}"
+// so the row's accessible name (computed from its text content) is unchanged.
+const GRPC_STATUS_NAMES: Record<number, string> = {
+  0: "OK",
+  1: "CANCELLED",
+  2: "UNKNOWN",
+  3: "INVALID_ARGUMENT",
+  4: "DEADLINE_EXCEEDED",
+  5: "NOT_FOUND",
+  6: "ALREADY_EXISTS",
+  7: "PERMISSION_DENIED",
+  8: "RESOURCE_EXHAUSTED",
+  9: "FAILED_PRECONDITION",
+  10: "ABORTED",
+  11: "OUT_OF_RANGE",
+  12: "UNIMPLEMENTED",
+  13: "INTERNAL",
+  14: "UNAVAILABLE",
+  15: "DATA_LOSS",
+  16: "UNAUTHENTICATED",
+};
 
 type SortKey = "proto" | "status" | "latency" | "time" | "node" | "bytes" | "packets";
 type SortDir = "asc" | "desc";
@@ -554,6 +579,8 @@ export const TrafficTable = memo(function TrafficTable({
 function ColumnPicker({ visible, onToggle }: { visible: Set<string>; onToggle: (key: string) => void }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -564,18 +591,75 @@ function ColumnPicker({ visible, onToggle }: { visible: Set<string>; onToggle: (
     return () => document.removeEventListener("mousedown", onDocMouseDown);
   }, [open]);
 
+  // APG checkbox-menu pattern: the items are roving-tabindex
+  // menuitemcheckboxes (the old label>input nesting under role="menu" was
+  // invalid — a menu may only contain menuitem-ish children). Opening moves
+  // focus to the first item; Escape closes and returns it to the trigger.
+  useEffect(() => {
+    if (open) menuRef.current?.querySelector<HTMLElement>('[role="menuitemcheckbox"]')?.focus();
+  }, [open]);
+
+  const onMenuKeyDown = (ev: ReactKeyboardEvent<HTMLDivElement>) => {
+    const menu = menuRef.current;
+    if (!menu) return;
+    const items = Array.from(menu.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]'));
+    const cur = items.indexOf(document.activeElement as HTMLElement);
+    const move = (next: number) => {
+      ev.preventDefault();
+      const target = items[(next + items.length) % items.length];
+      if (!target) return;
+      for (const it of items) it.tabIndex = it === target ? 0 : -1;
+      target.focus();
+    };
+    if (ev.key === "ArrowDown") move(cur + 1);
+    else if (ev.key === "ArrowUp") move(cur - 1);
+    else if (ev.key === "Home") move(0);
+    else if (ev.key === "End") move(items.length - 1);
+    else if (ev.key === "Escape") {
+      ev.preventDefault();
+      setOpen(false);
+      triggerRef.current?.focus();
+    } else if (ev.key === "Tab") {
+      // APG menu: Tab closes the menu and lets focus move on. Park focus on
+      // the trigger first (with every item out of the tab order) and let the
+      // default action run from there, so Tab / Shift+Tab continue from the
+      // picker instead of from a node the close is about to remove.
+      for (const it of items) it.tabIndex = -1;
+      triggerRef.current?.focus();
+      setOpen(false);
+    } else if (ev.key === "Enter" || ev.key === " ") {
+      const item = items[cur];
+      if (!item) return;
+      ev.preventDefault();
+      item.click();
+    }
+  };
+
   return (
     <div className="col-picker" ref={ref}>
-      <button type="button" className="chip" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-haspopup="true">
+      <button
+        ref={triggerRef}
+        type="button"
+        className="chip"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        aria-haspopup="menu"
+      >
         columns ▾
       </button>
       {open && (
-        <div className="col-picker-menu" role="menu">
-          {ALL_COLUMNS.filter((c) => !ALWAYS_ON.has(c.key)).map((c) => (
-            <label key={c.key} className="col-picker-item">
-              <input type="checkbox" checked={visible.has(c.key)} onChange={() => onToggle(c.key)} />
+        <div className="col-picker-menu" role="menu" ref={menuRef} onKeyDown={onMenuKeyDown}>
+          {ALL_COLUMNS.filter((c) => !ALWAYS_ON.has(c.key)).map((c, i) => (
+            <div
+              key={c.key}
+              role="menuitemcheckbox"
+              aria-checked={visible.has(c.key)}
+              tabIndex={i === 0 ? 0 : -1}
+              className="col-picker-item"
+              onClick={() => onToggle(c.key)}
+            >
               {c.label}
-            </label>
+            </div>
           ))}
         </div>
       )}
@@ -642,7 +726,7 @@ function StatusBadge({ entry }: { entry: Entry }) {
     const grpc = entry.http2?.grpc;
     return <span className={`code st-${entry.status}`}>
       {entry.statusCode || "—"}
-      {grpc && <small className="grpc-status" title={`gRPC status: ${grpc.status ?? "unknown"}`}>gRPC {grpc.status ?? "?"}</small>}
+      {grpc && <small className="grpc-status" title={`gRPC status ${grpc.status ?? "?"} · ${GRPC_STATUS_NAMES[grpc.status ?? -1] ?? "unknown"}`}>gRPC {grpc.status ?? "?"}</small>}
     </span>;
   }
   if (entry.protocol === "memcached" && entry.request.memcached?.outcome === "noreply") {

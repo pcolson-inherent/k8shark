@@ -45,6 +45,8 @@ const POLL_MS = 5_000;
 export function usePolicies() {
   const [data, setData] = useState<PoliciesResponse | null>(null);
   const [error, setError] = useState("");
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let alive = true;
     const load = async () => {
@@ -55,6 +57,7 @@ export function usePolicies() {
         if (alive) {
           setData(body);
           setError("");
+          setUpdatedAt(Date.now());
         }
       } catch (e) {
         if (alive) setError(e instanceof Error ? e.message : String(e));
@@ -66,6 +69,6 @@ export function usePolicies() {
       alive = false;
       clearInterval(id);
     };
-  }, []);
-  return { data, error };
+  }, [attempt]);
+  return { data, error, updatedAt, retry: () => setAttempt((previous) => previous + 1) };
 }
