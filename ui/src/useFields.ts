@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FieldMeta, FieldsResponse, FieldValue } from "./types";
 
 const POLL_MS = 15_000;
@@ -15,8 +15,6 @@ export interface FieldsState {
 // autocomplete dropdown doesn't flicker empty on a transient network blip.
 export function useFields(): FieldsState {
   const [fields, setFields] = useState<FieldMeta[]>([]);
-  const fieldsRef = useRef<FieldMeta[]>(fields);
-  fieldsRef.current = fields;
 
   useEffect(() => {
     let cancelled = false;

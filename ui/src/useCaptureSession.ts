@@ -38,6 +38,7 @@ export function useCaptureSession() {
   }, []);
   const settled = !error && (session?.state === "running" || session?.state === "stopped");
   const pollMs = settled ? SETTLED_POLL_MS : POLL_MS;
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- Start the hub read on mount; updates report a response or a fetch failure.
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { const id = setInterval(load, pollMs); return () => clearInterval(id); }, [load, pollMs]);
   const mutate = useCallback(async (path: string, duration?: string) => {

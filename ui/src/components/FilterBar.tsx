@@ -93,12 +93,14 @@ export function FilterBar({
   onApplySavedView,
   permalink,
 }: Props) {
-  const [draft, setDraft] = useState(value);
+  const [editedDraft, setDraft] = useState(value);
+  const [previousValue, setPreviousValue] = useState(value);
+  const draft = value === previousValue ? editedDraft : value;
   const [caret, setCaret] = useState(value.length);
   const [focused, setFocused] = useState(false);
   const [open, setOpen] = useState(false);
   // -1 means no suggestion is highlighted: Enter submits the filter as
-  // typed instead of picking one (see the reset effect and handleKeyDown's
+  // typed instead of picking one (see the candidate reset and handleKeyDown's
   // Enter case below — auto-highlighting index 0 made Enter silently pick a
   // suggestion instead of applying an already-complete, valid filter).
   const [highlightIndex, setHighlightIndex] = useState(-1);
@@ -112,10 +114,11 @@ export function FilterBar({
   }, []);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
+  if (value !== previousValue) {
+    setPreviousValue(value);
     setDraft(value);
     setOpen(false);
-  }, [value]);
+  }
 
   const { fields, byName, lazyValues } = useFields();
   const ctx = useMemo(() => contextAt(draft, caret), [draft, caret]);
@@ -149,10 +152,13 @@ export function FilterBar({
   // reappearing after a filter is applied and focus has moved elsewhere).
   // Examples mode always has something to offer, so an empty focused input
   // opens it even before the field list has loaded.
-  useEffect(() => {
+  const [previousOptions, setPreviousOptions] = useState({ focused, examplesMode, activeCount, hint });
+  if (focused !== previousOptions.focused || examplesMode !== previousOptions.examplesMode ||
+      activeCount !== previousOptions.activeCount || hint !== previousOptions.hint) {
+    setPreviousOptions({ focused, examplesMode, activeCount, hint });
     setHighlightIndex(-1);
     setOpen(focused && (examplesMode || activeCount > 0 || !!hint));
-  }, [focused, examplesMode, activeCount, hint]);
+  }
 
   const renderExampleOption = (f: string, i: number, example: boolean) => (
     <div

@@ -40,8 +40,13 @@ export const StatsHeader = memo(function StatsHeader({
   const { theme, toggleTheme } = useTheme();
   const { workers, setCapturePaused } = useWorkers();
   const { session, error: captureError, start, stop } = capture;
-  const [duration, setDuration] = useState("15m");
-  useEffect(() => { if (session?.defaultDuration) setDuration(session.defaultDuration); }, [session?.defaultDuration]);
+  const defaultDuration = session?.defaultDuration;
+  const [duration, setDuration] = useState(defaultDuration || "15m");
+  const [previousDefault, setPreviousDefault] = useState(defaultDuration);
+  if (defaultDuration !== previousDefault) {
+    setPreviousDefault(defaultDuration);
+    if (defaultDuration) setDuration(defaultDuration);
+  }
 
   // Capture session popover (audit plan L6): the mutations that touch worker
   // pods (start/stop) live one deliberate click away from the passive health
@@ -75,7 +80,12 @@ export const StatsHeader = memo(function StatsHeader({
     };
   }, [popOpen]);
   // A half-typed stop confirmation never survives a close or a state change.
-  useEffect(() => { setConfirmStop(false); }, [popOpen, session?.state]);
+  const captureState = session?.state;
+  const [previousConfirmation, setPreviousConfirmation] = useState({ popOpen, captureState });
+  if (popOpen !== previousConfirmation.popOpen || captureState !== previousConfirmation.captureState) {
+    setPreviousConfirmation({ popOpen, captureState });
+    setConfirmStop(false);
+  }
 
   // The popover countdown is computed from expiresAt at render time; re-render
   // every second while it is on screen so it actually counts down (the hub
