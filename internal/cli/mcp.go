@@ -28,16 +28,16 @@ func mcpCmd() *cobra.Command {
 			}
 
 			if printConfig {
+				if err := mcp.ValidateHubURL(hubURL, hubToken != ""); err != nil {
+					return err
+				}
 				// Not serving: stdout is free for the ready-to-paste client
 				// config block (.mcp.json / claude_desktop_config.json shape).
 				server := map[string]any{
 					"command": "k8shark",
 					"args":    []string{"mcp", "--hub", hubURL},
 				}
-				if hubToken != "" {
-					server["env"] = map[string]string{"K8SHARK_API_TOKEN": hubToken}
-				}
-				enc := json.NewEncoder(os.Stdout)
+				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
 				return enc.Encode(map[string]any{"mcpServers": map[string]any{"k8shark": server}})
 			}
@@ -51,6 +51,6 @@ func mcpCmd() *cobra.Command {
 	cmd.Flags().StringVar(&hubURL, "hub", "http://localhost:8898", "hub base URL")
 	cmd.Flags().StringVar(&hubToken, "hub-token", "", "bearer token for the hub API (default $K8SHARK_API_TOKEN)")
 	cmd.Flags().BoolVar(&allowCapture, "allow-capture", false, "register the PCAP export tool (export_pcap / start_pcap), which writes buffered traffic to a local .pcap file")
-	cmd.Flags().BoolVar(&printConfig, "print-config", false, "print a ready-to-paste MCP client config block (.mcp.json shape) and exit")
+	cmd.Flags().BoolVar(&printConfig, "print-config", false, "print an MCP client config block without credentials (.mcp.json shape) and exit")
 	return cmd
 }

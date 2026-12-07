@@ -99,8 +99,8 @@ func TestCompactEntryClassifiesEveryField(t *testing.T) {
 		[]string{"ID", "Protocol", "Timestamp", "ElapsedMs", "Node", "Source", "Destination", "Status",
 			"StatusCode", "Pairing", "PairingReason", "Seq", "Rev", "TraceID", "AppSec", "Crossings", "IngressAmbiguous",
 			"HTTPStreamRevision", "LatencyUnknown"},
-		[]string{"Request", "Response", "Policy", "Compact"},
-		[]string{"NodeIP", "L4", "HTTPStreamFinal", "CaptureEpoch", "HTTP2"})
+		[]string{"Request", "Response", "Policy", "Compact", "HTTP2"},
+		[]string{"NodeIP", "L4", "HTTPStreamFinal", "CaptureEpoch"})
 	payloadKept := []string{"Summary", "Size", "Method", "Path", "Host", "StatusCode", "Question", "Answer",
 		"Command", "Query", "RowCount", "Exchange", "RoutingKey", "Queue", "Class", "Packets", "Bytes", "Flags",
 		"WSOpcode", "ContentType", "Truncated"}
@@ -449,5 +449,16 @@ func TestRowCacheConcurrentAccess(t *testing.T) {
 	}
 	if st.retainedBytes != n {
 		t.Fatalf("retainedBytes = %d, slots hold %d", st.retainedBytes, n)
+	}
+}
+
+func TestCompactEntryRetainsGRPCStatus(t *testing.T) {
+	status := 0
+	row := compactEntry(&api.Entry{HTTP2: &api.HTTP2Detail{
+		StreamID: 3, Outcome: "complete", GRPC: &api.GRPCDetail{Service: "demo.Users", Status: &status},
+	}})
+	if row.HTTP2 == nil || row.HTTP2.GRPC == nil || row.HTTP2.GRPC.Status == nil ||
+		*row.HTTP2.GRPC.Status != 0 || row.HTTP2.GRPC.Service != "" {
+		t.Fatalf("unexpected compact HTTP/2 projection: %+v", row.HTTP2)
 	}
 }

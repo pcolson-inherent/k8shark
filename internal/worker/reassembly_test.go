@@ -11,7 +11,6 @@ import (
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
-	"github.com/google/gopacket/tcpassembly"
 )
 
 func TestAssemblerHTTPCaptureTiming(t *testing.T) {
@@ -95,7 +94,7 @@ func TestAssemblerHTTPCaptureTiming(t *testing.T) {
 	}
 }
 
-func assembleTestTCP(a *tcpassembly.Assembler, netFlow, transport gopacket.Flow, src, dst layers.TCPPort, seq uint32, syn, fin bool, payload string, ts time.Time) {
+func assembleTestTCP(a *workerAssembler, netFlow, transport gopacket.Flow, src, dst layers.TCPPort, seq uint32, syn, fin bool, payload string, ts time.Time) {
 	raw := make([]byte, 20+len(payload))
 	binary.BigEndian.PutUint16(raw[0:2], uint16(src))
 	binary.BigEndian.PutUint16(raw[2:4], uint16(dst))
@@ -191,4 +190,62 @@ func TestNewWorkerAssemblerKeepsReassemblyBounds(t *testing.T) {
 	if a.MaxBufferedPagesTotal != maxBufferedPagesTotal || a.MaxBufferedPagesPerConnection != maxBufferedPagesPerConnection {
 		t.Fatalf("assembler bounds changed: total=%d/conn=%d", a.MaxBufferedPagesTotal, a.MaxBufferedPagesPerConnection)
 	}
+}
+
+func TestTCPAdmissionReservesBothDirectionsAndFallsBackToL4(t *testing.T) {
+	log := discardLogger()
+	s := newSink("", "", "", log)
+	p := newPipeline(s, "", "", log)
+	var live atomic.Int64
+	var creates atomic.Uint64
+	a := newWorkerAssembler(p, &live, &creates)
+	a.admission.limit = 2
+	t.Cleanup(func() { a.FlushAll() })
+	send := func(src, dst layers.TCPPort, seq uint32, syn, fin bool, payload string) {
+		t.Helper()
+		pkt := drainRegressionTCPPacket(t, src, dst, seq, syn, fin, payload)
+		if syn && src == 80 {
+			pkt.Layer(layers.LayerTypeTCP).(*layers.TCP).ACK = true
+		}
+		p.route(a, pkt)
+	}
+
+	send(41000, 80, 10, true, false, "")
+	send(42000, 80, 20, true, false, "")
+	send(80, 42000, 30, true, false, "")
+	send(80, 41000, 40, true, false, "")
+	if live.Load() != 2 || creates.Load() != 2 || len(a.admission.directions) != 2 {
+		t.Fatalf("want two reserved and assembled directions, got live=%d created=%d reserved=%d",
+			live.Load(), creates.Load(), len(a.admission.directions))
+	}
+	if s.tcpAdmissionDrops.Load() != 1 {
+		t.Fatalf("rejected opening SYNs=%d, want 1", s.tcpAdmissionDrops.Load())
+	}
+	send(41000, 80, 11, false, true, "")
+	if live.Load() != 1 || len(a.admission.directions) != 2 {
+		t.Fatal("half-close did not preserve the reciprocal direction")
+	}
+	send(80, 41000, 41, false, true, "")
+	if live.Load() != 0 || len(a.admission.directions) != 0 {
+		t.Fatal("closing both directions did not release their slots")
+	}
+	send(42000, 80, 21, false, false, "GET /status HTTP/1.1\r\nHost: test\r\n\r\n")
+	send(42000, 80, 57, false, true, "")
+	if creates.Load() != 2 {
+		t.Fatal("traffic refused at SYN gained assembly state midstream")
+	}
+	entries := drain(s)
+	for _, entry := range entries {
+		if entry.Source.Port == 42000 {
+			if entry.Protocol != "tcp" || entry.Request.Packets != 4 || entry.Request.Raw != nil {
+				t.Fatalf("refused flow should retain L4 accounting without raw payload, got %#v", entry)
+			}
+			send(43000, 80, 50, true, false, "")
+			if live.Load() != 1 || creates.Load() != 3 {
+				t.Fatal("fresh SYN could not reuse released capacity")
+			}
+			return
+		}
+	}
+	t.Fatal("refused flow produced no L4 entry")
 }

@@ -60,7 +60,7 @@ user-visible capability.
 - **eBPF TLS capture** (`--enable-tls`): uprobes on OpenSSL/BoringSSL `SSL_read`/`SSL_write`, CO-RE, needs BTF;
   degrades to AF_PACKET-only on failure. Go `crypto/tls` and Java JSSE hooks are unavailable (`--enable-go-tls` is reserved).
 - **Targeted capture** (opt-in): AF_PACKET workers admit packets with a selected Kubernetes pod IP before
-  protocol processing. Selection by namespace and exact pod name uses expiring inventory from the hub.
+  protocol processing. Selection by namespace, exact pod name, or label selector uses expiring inventory from the hub.
   See [targeted capture](docs/targeted-capture.md).
 - **Pcap replay** (`--pcap-file`): run a capture file through the dissectors, any OS.
 - **Demo feed** (`--demo`, opt-in only — never a silent fallback).
@@ -86,8 +86,9 @@ user-visible capability.
   capture-time upload/final response wait/download and overlap (parser-time estimate for decrypted TLS),
   body framing state and observed bytes, open SSE/slow chunked response snapshots completed on the same row,
   W3C `traceparent` / `x-request-id` correlation → `trace.id`, WebSocket upgrade → `ws` frames).
-- **HTTP/2 + gRPC** (plaintext h2c prior knowledge, metadata only, directional bounded HPACK, stream ID
-  correlation, packet timing, terminal `grpc-status`, explicit incomplete/reset/unknown outcomes).
+- **HTTP/2 + gRPC** (h2c prior knowledge and decrypted OpenSSL/BoringSSL streams, metadata only,
+  directional bounded HPACK, stream ID correlation, packet timing for h2c, terminal `grpc-status`,
+  explicit incomplete/reset/unknown outcomes).
 - **DNS** over UDP and TCP (question/answers, rcode, flags), keyed by both endpoints + transport + ID with the
   echoed question checked; `dns.outcome` (answer/nxdomain/servfail/refused/nodata/no-reply/other),
   `dns.transport`, `dns.truncated`; unanswered queries reported as "no reply observed" (not "timeout").
@@ -189,6 +190,11 @@ user-visible capability.
   `docs/namespace-isolation.md`.
 
 ### Dashboard (`ui/`)
+- **Incident capture coverage**: fixed-range timeline and coverage share the selected window, with
+  worker states and expandable evidence in Top and Diff. Capture controls preview deployment targets.
+- **gRPC pivots**: filter by service, method, or terminal status from entry detail.
+- **Capture coverage** overlay on the timeline shows observed loss, pauses, and disconnections.
+- **Follow IPs and ports** pivots from an entry to both directions of its endpoint pair.
 - **Live corrections** are merged by `(id, seq)`, keeping the highest `rev`: rows update in place, newly
   matching entries are inserted by `seq`, entries that stopped matching are removed. Paused and cleared views
   stay as they are.
@@ -322,15 +328,15 @@ make ui         # React build → ui/dist
 
 ## Protocols & dispatch
 
-Dissected today: **HTTP/1.x (+ WebSocket), HTTP/2 + gRPC (h2c), DNS (UDP/TCP), Redis/Valkey (RESP2/RESP3, incl. pub/sub), Memcached (text), Postgres,
+Dissected today: **HTTP/1.x (+ WebSocket), HTTP/2 + gRPC (h2c and decrypted TLS), DNS (UDP/TCP), Redis/Valkey (RESP2/RESP3, incl. pub/sub), Memcached (text), Postgres,
 MySQL, MongoDB, Kafka, AMQP 0-9-1, generic L4 (tcp/udp flows + icmp)** — see "Features" above. `route()` in
 `worker.go`: TCP → `tcpassembly` → `consumeStream()` dispatches by **server port** (6379 Redis, 5432 Postgres,
 3306 MySQL, 27017 MongoDB, 9092 Kafka, 5672 AMQP, 53 DNS-over-TCP, 11211 Memcached, configurable extra ports, else content
 sniff / HTTP); UDP → DNS handler or generic UDP flow; ICMP →
 per-packet entry. Any TCP conn that produced an L7 entry is flagged (`markL7`) so it isn't also emitted as a
 generic L4 flow. Redis/Valkey groups subscription confirmations and applies `SELECT` in reply order.
-The TLS path in `internal/worker/tls_pipeline.go` sniffs content for PostgreSQL, RESP (labeled Redis) and
-AMQP 0-9-1, with HTTP/1.x as the fallback (including its WebSocket upgrade handling).
+The TLS path in `internal/worker/tls_pipeline.go` sniffs content for HTTP/2, PostgreSQL, RESP (labeled Redis)
+and AMQP 0-9-1, with HTTP/1.x as the fallback (including its WebSocket upgrade handling).
 
 Adding a protocol: write `internal/worker/dissect_<proto>.go` with a `consume<Proto>` that calls
 `enqueueRequest`/`completeResponse` (or emits standalone for async protocols); wire it in `consumeStream`; add

@@ -1,8 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { CaptureCoverageSummary } from "./CaptureCoverageSummary";
+import { useMemo, useState } from "react";
 import type { HistoricalRange } from "../query";
 import type { GroupSummary } from "../types";
 import { useSummary, type SummaryGroupBy, type SummaryOrder, type SummarySort } from "../useSummary";
 import { groupClause } from "../iflClause";
+import { InvestigationStatus } from "./InvestigationStatus";
+import { EmptyState } from "./ui/EmptyState";
+import { LoadingState } from "./ui/LoadingState";
 
 const GROUPS: { key: SummaryGroupBy; label: string }[] = [
   { key: "workload", label: "Workload" },
@@ -40,13 +44,6 @@ export function TopView({
   const minCount = Math.max(1, Math.trunc(Number(sampleInput || defaultMin)));
   const { result, retry } = useSummary(filter, groupBy, range, sort, order, minCount);
   const summary = result?.data;
-  const updatedAt = result?.updatedAt;
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (updatedAt == null) return;
-    const id = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(id);
-  }, [updatedAt]);
   const groups = summary?.groups ?? EMPTY_GROUPS;
   const rankedByHub = summary?.totalGroups !== undefined;
 
@@ -66,6 +63,7 @@ export function TopView({
 
   return (
     <div className="top-view">
+      <CaptureCoverageSummary range={range} label={range ? "Capture coverage for this window" : "Capture coverage for the last 15 minutes"} />
       <div className="top-controls">
         <label>
           Group by{" "}
@@ -82,18 +80,15 @@ export function TopView({
             onChange={(event) => setSampleInput(event.target.value)} />
         </label>
         {onSlowestRequests && <button type="button" className="toggle" onClick={onSlowestRequests}>Slowest requests</button>}
-        <span className="top-total" aria-live="polite">
-          {rows.length}{summary?.truncated ? ` of ${summary.totalGroups}` : ""} groups · {summary?.total ?? 0} entries
-          {summary && !rankedByHub && groups.length > 0 ? ` · ranked among the busiest ${groups.length}` : ""}
-        </span>
-        {updatedAt != null && (
-          <span className="top-total">
-            Updated {Math.max(0, Math.floor((now - updatedAt) / 1_000))}s ago
-            <span className="top-stale" role="status">{result?.error ? " · stale" : ""}</span>
+        {summary && (
+          <span className="top-total" aria-live="polite">
+            {rows.length}{summary.truncated ? ` of ${summary.totalGroups}` : ""} groups · {summary.total} entries
+            {!rankedByHub && groups.length > 0 ? ` · ranked among the busiest ${groups.length}` : ""}
           </span>
         )}
+        <InvestigationStatus error={result?.error} updatedAt={result?.updatedAt} retry={retry} />
       </div>
-      <table className="top-table">
+      {rows.length > 0 && <table className="top-table">
         <thead>
           <tr>
             <th scope="col">{GROUPS.find(({ key }) => key === groupBy)?.label}</th>
@@ -113,37 +108,28 @@ export function TopView({
           </tr>
         </thead>
         <tbody>
-          {rows.length === 0 ? (
-            <tr>
-              <td colSpan={COLUMNS.length + 1} className="top-empty">
-                {result?.error && !summary ? (
-                  <div className="traffic-empty">
-                    <span role="alert">Request failed.</span>
-                    <button type="button" className="toggle" onClick={retry}>Retry</button>
-                  </div>
-                ) : summary ? "No groups meet the current filter and sample minimum." : "Loading groups…"}
-              </td>
-            </tr>
-          ) : (
-            rows.map((g) => {
-              const errPct = g.count ? (g.errors / g.count) * 100 : 0;
-              const samples = <small className="top-samples" title={`${g.count} samples`}>n={g.count}</small>;
-              return (
-                <tr key={g.key} className="top-row" onClick={() => onApply(groupClause(groupBy, g.key))}>
-                  <td className="top-key"><button type="button" className="top-pivot">{g.key}</button></td>
-                  <td className="num">{g.count}</td>
-                  <td className="num">{g.errors}</td>
-                  <td className={"num" + (errPct > 0 ? " has-err" : "")}>
-                    {errPct.toFixed(errPct > 0 && errPct < 1 ? 1 : 0)}% {samples}
-                  </td>
-                  <td className="num">{g.p50Ms} {samples}</td>
-                  <td className="num">{g.p95Ms} {samples}</td>
-                </tr>
-              );
-            })
-          )}
+          {rows.map((g) => {
+            const errPct = g.count ? (g.errors / g.count) * 100 : 0;
+            const samples = <small className="top-samples" title={`${g.count} samples`}>n={g.count}</small>;
+            return (
+              <tr key={g.key} className="top-row" onClick={() => onApply(groupClause(groupBy, g.key))}>
+                <td className="top-key"><button type="button" className="top-pivot">{g.key}</button></td>
+                <td className="num">{g.count}</td>
+                <td className={g.errors > 0 ? "num has-err" : "num"}>{g.errors}</td>
+                <td className={"num" + (errPct > 0 ? " has-err" : "")}>
+                  {errPct.toFixed(errPct > 0 && errPct < 1 ? 1 : 0)}% {samples}
+                </td>
+                <td className="num">{g.p50Ms} {samples}</td>
+                <td className="num">{g.p95Ms} {samples}</td>
+              </tr>
+            );
+          })}
         </tbody>
-      </table>
+      </table>}
+      {!result && <LoadingState label="Loading groups…" />}
+      {summary && rows.length === 0 && (
+        <EmptyState title="No ranked groups" description="No groups meet the current filter and sample minimum." />
+      )}
     </div>
   );
 }

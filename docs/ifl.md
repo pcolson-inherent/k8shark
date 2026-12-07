@@ -22,7 +22,7 @@ comparison := field operator value
 ```
 
 - **Booleans:** `and`, `or`, `not`, with parentheses. `and` binds tighter than `or`.
-- **Bare token:** a value with no `field operator` around it is a full-text
+- **Bare token (at most 16 per expression):** a value with no `field operator` around it is a full-text
   substring match across the entry (e.g. `checkout`, or `"GET /api"`).
 - **Quoting:** string values may be quoted (`"kube-system"`) or bare when
   unambiguous (`dns`, `500`). Quote anything with spaces or special chars.
@@ -129,7 +129,7 @@ snapshot available.
 | `grpc.method` | string |
 | `grpc.status` | number (observed terminal status; `0` is OK, missing does not equal `0`) |
 
-Plaintext HTTP/2 uses `protocol == http` and `http.version == "HTTP/2.0"`. HTTP status is still
+HTTP/2 (h2c and decrypted TLS) uses `protocol == http` and `http.version == "HTTP/2.0"`. HTTP status is still
 `response.status`: a gRPC call can fail with HTTP 200. Try `grpc.status > 0` for observed gRPC failures
 or `http2.outcome == unknown` for a completed exchange with missing or invalid gRPC status.
 `complete` means the response's `END_STREAM` was observed and, for gRPC, a terminal status was decoded;

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -12,8 +14,42 @@ import (
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/gorilla/websocket"
+	"github.com/pablocolson/k8shark/internal/capturescope"
 	"github.com/pablocolson/k8shark/pkg/api"
 )
+
+func TestTargetedWorkerRenewsOnlyCachedScope(t *testing.T) {
+	ip := netip.MustParseAddr("10.1.0.1")
+	var badReply atomic.Bool
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(capturescope.GenerationHeader) != "current" {
+			_ = json.NewEncoder(w).Encode(capturescope.Snapshot{Generation: "current", ValidMillis: 10000, IPs: []netip.Addr{ip}})
+			return
+		}
+		generation := "current"
+		if badReply.Load() {
+			generation = "unexpected"
+		}
+		w.Header().Set(capturescope.GenerationHeader, generation)
+		w.Header().Set(capturescope.LeaseMillisHeader, "14000")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer hub.Close()
+	c := &workerScope{url: hub.URL, client: hub.Client()}
+	old, err := c.poll(t.Context(), "")
+	if err != nil || old.generation != "current" || !old.ips[ip] {
+		t.Fatalf("full lease: %+v, %v", old, err)
+	}
+	c.lease.Store(old)
+	renewed, err := c.poll(t.Context(), "")
+	if err != nil || !renewed.ips[ip] || renewed.generation != old.generation || !renewed.expires.After(old.expires) {
+		t.Fatalf("renewal: %+v, %v", renewed, err)
+	}
+	badReply.Store(true)
+	if lease, err := c.poll(t.Context(), ""); err == nil || lease != nil {
+		t.Fatalf("mismatched renewal was accepted: %+v, %v", lease, err)
+	}
+}
 
 func scopePacket(t *testing.T, src, dst string) gopacket.Packet {
 	t.Helper()
@@ -118,6 +154,32 @@ func TestTargetedScopeLeaseExpiry(t *testing.T) {
 	}
 }
 
+func TestTargetedShutdownRevokesScopeAndRejectsLateRefresh(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	s.scope = &workerScope{}
+	lease := func(generation string) *scopeLease {
+		return &scopeLease{generation: generation, expires: time.Now().Add(time.Minute)}
+	}
+	s.installScope(lease("before"))
+	entry := batchEntry("pending", 0)
+	entry.CaptureEpoch = s.scope.lease.Load().epoch
+	s.emit(entry)
+	if e, ok := s.takeBatchEntry(entry); !ok {
+		t.Fatal("expected queued entry to defer")
+	} else {
+		s.stashCarry(e)
+	}
+	s.emit(entry)
+
+	s.closeScope()
+	if s.installScope(lease("late-refresh")) {
+		t.Fatal("late scope refresh reopened capture during shutdown")
+	}
+	if s.entryInScope(entry) || len(s.ch) != 0 || s.carry.Load() != nil || s.queuedBytes.Load() != 0 {
+		t.Fatal("shutdown left stale entries or a usable lease")
+	}
+}
+
 func TestTargetedScopeRefreshAndRouteDuringStalledWrite(t *testing.T) {
 	writing, release := make(chan struct{}), make(chan struct{})
 	s := sinkTestHub(t, func(conn *websocket.Conn) {
@@ -137,7 +199,7 @@ func TestTargetedScopeRefreshAndRouteDuringStalledWrite(t *testing.T) {
 	p.scopeEpoch = s.scope.lease.Load().epoch
 	conn := connectSinkForLargeWrite(t, s)
 	defer conn.Close()
-	e := batchEntry("in-flight", 8<<20)
+	e := batchEntry("in-flight", 2<<20)
 	e.CaptureEpoch = p.scopeEpoch
 	writeDone := make(chan error, 1)
 	go func() { writeDone <- s.writeEntries(conn, e, time.Now().Add(sinkWriteTimeout)) }()

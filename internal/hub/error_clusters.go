@@ -91,15 +91,17 @@ func (s *Server) handleErrorClusters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := s.cachedAgg("error-clusters:"+r.URL.RequestURI(), func() ([]byte, error) {
+	ctx := r.Context()
+	key := aggregateKey(r, "rank", "limit", "filter", "since", "until", "baselineSince", "baselineUntil")
+	body, err := s.cachedAgg(ctx, key, func() ([]byte, error) {
 		entries := s.store.snapshotEntries(s.store.capacity)
-		result := clusterErrors(entries, pred, current, baseline, rank)
+		result := clusterErrors(entries, whileActive(ctx, pred), current, baseline, rank)
 		result.Truncated = result.TotalClusters > limit
 		result.Clusters = result.Clusters[:min(result.TotalClusters, limit)]
 		return json.Marshal(result)
 	})
 	if err != nil {
-		http.Error(w, "encode error clusters: "+err.Error(), http.StatusInternalServerError)
+		writeAggregateError(w, r, "error clusters", err)
 		return
 	}
 	writeCachedJSON(w, body)

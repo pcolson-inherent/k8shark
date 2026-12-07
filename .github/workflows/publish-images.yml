@@ -6,6 +6,9 @@ on:
       release:
         type: boolean
         default: false
+      dry-run:
+        type: boolean
+        default: false
 
 env:
   REGISTRY: ghcr.io
@@ -13,10 +16,10 @@ env:
 
 jobs:
   docker:
-    name: Build & push images
+    name: ${{ inputs.dry-run && 'Verify release candidates' || 'Build & push images' }}
     runs-on: ubuntu-latest
     concurrency:
-      group: publish-images
+      group: ${{ inputs.dry-run && format('verify-release-{0}', github.ref) || 'publish-images' }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -24,9 +27,9 @@ jobs:
           fetch-depth: ${{ inputs.release && '0' || '1' }}
           persist-credentials: false
 
-      - name: Plan and reserve release
+      - name: Plan release
         id: release
-        if: inputs.release
+        if: inputs.release && !inputs.dry-run
         continue-on-error: true
         shell: bash
         env:
@@ -48,25 +51,10 @@ jobs:
           fi
 
           jq -rj .notes "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/release-notes.md"
-          reservation=$(jq -r '.reservation // empty' "$RUNNER_TEMP/plan.json")
-          if [ -n "$reservation" ]; then
-            object=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/tags" \
-              -f tag="$tag" -f message="$reservation" \
-              -f object="$GITHUB_SHA" -f type=commit --jq .sha)
-            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-              -f ref="refs/tags/$tag" -f sha="$object" --silent
-          fi
           printf 'tag=%s\nversion=%s\n' "$tag" "${tag#v}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         if: steps.release.outputs.complete != 'true'
-
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        if: steps.release.outputs.complete != 'true'
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Metadata (binary image)
         if: steps.release.outputs.complete != 'true'
@@ -80,23 +68,19 @@ jobs:
             type=sha,format=short
             type=semver,pattern={{version}}
 
-      - name: Build & push k8shark (hub + worker)
+      - name: Build k8shark candidate (hub + worker)
         if: steps.release.outputs.complete != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: build/k8shark.Dockerfile
-          push: true
-          tags: ${{ steps.meta-bin.outputs.tags }}
+          outputs: type=oci,tar=false,dest=${{ runner.temp }}/k8shark-oci
+          tags: ${{ fromJSON(steps.meta-bin.outputs.json).tags[0] }}
           labels: ${{ steps.meta-bin.outputs.labels }}
           platforms: linux/amd64
           build-args: VERSION=${{ steps.meta-bin.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          # OPS-10: attach build provenance (SLSA-style attestation of how/
-          # where the image was built) and an SBOM (package inventory) to the
-          # pushed manifest, so consumers can verify origin and audit contents
-          # without re-scanning the image themselves.
           provenance: true
           sbom: true
 
@@ -112,14 +96,14 @@ jobs:
             type=sha,format=short
             type=semver,pattern={{version}}
 
-      - name: Build & push front
+      - name: Build front candidate
         if: steps.release.outputs.complete != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: build/front.Dockerfile
-          push: true
-          tags: ${{ steps.meta-front.outputs.tags }}
+          outputs: type=oci,tar=false,dest=${{ runner.temp }}/k8shark-front-oci
+          tags: ${{ fromJSON(steps.meta-front.outputs.json).tags[0] }}
           labels: ${{ steps.meta-front.outputs.labels }}
           platforms: linux/amd64
           cache-from: type=gha
@@ -127,8 +111,146 @@ jobs:
           provenance: true
           sbom: true
 
+      - name: Verify candidates and exception policy
+        id: candidates
+        if: steps.release.outputs.complete != 'true'
+        shell: bash
+        run: |
+          ruby -rdate -ryaml -e '
+            policy = YAML.safe_load_file(ARGV.fetch(0))
+            abort "Expected a vulnerabilities list" unless
+              policy.is_a?(Hash) && policy.keys == ["vulnerabilities"] &&
+              policy["vulnerabilities"].is_a?(Array)
+            policy["vulnerabilities"].each_with_index do |entry, i|
+              unless entry.is_a?(Hash) && %w[id statement expired_at].all? { |key|
+                entry[key].is_a?(String) && !entry[key].strip.empty?
+              } && entry["expired_at"].match?(/\A\d{4}-\d{2}-\d{2}T00:00:00Z\z/) &&
+                Date.valid_date?(*entry["expired_at"][0, 10].split("-").map(&:to_i))
+                abort "Exception #{i + 1} needs an id, statement and quoted YYYY-MM-DDT00:00:00Z expiry"
+              end
+            end
+          ' .trivyignore.yaml
+
+          for image in k8shark k8shark-front; do
+            layout="$RUNNER_TEMP/$image-oci"
+            if ! index=$(jq -er '
+              .manifests | select(length == 1) | .[0] |
+              select(.mediaType == "application/vnd.oci.image.index.v1+json") |
+              .digest | select(test("^sha256:[0-9a-f]{64}$"))
+            ' "$layout/index.json"); then
+              echo "::error::Expected exactly one OCI index for $image"
+              exit 1
+            fi
+            manifest="$layout/blobs/sha256/${index#sha256:}"
+            actual=$(sha256sum < "$manifest")
+            if [ "sha256:${actual%% *}" != "$index" ]; then
+              echo "::error::OCI index digest mismatch for $image"
+              exit 1
+            fi
+            # Trivy selects the first child of the requested index. Reject
+            # layouts containing any other runnable image, not just extra tags.
+            if ! jq -e '
+              .manifests | .[0] as $runtime |
+              ($runtime.mediaType == "application/vnd.oci.image.manifest.v1+json" and
+               $runtime.platform.os == "linux" and $runtime.platform.architecture == "amd64" and
+               ($runtime.digest | test("^sha256:[0-9a-f]{64}$"))) and
+              (length > 1 and all(.[1:][];
+                .platform == {"os":"unknown","architecture":"unknown"} and
+                .annotations["vnd.docker.reference.type"] == "attestation-manifest" and
+                .annotations["vnd.docker.reference.digest"] == $runtime.digest))
+            ' "$manifest" > /dev/null; then
+              echo "::error::Expected one linux/amd64 image followed by its attestations for $image"
+              exit 1
+            fi
+            printf '%s=%s\n' "$image" "$index" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Gate k8shark publication
+        if: steps.release.outputs.complete != 'true'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          input: ${{ runner.temp }}/k8shark-oci@${{ steps.candidates.outputs.k8shark }}
+          scanners: vuln
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          trivyignores: .trivyignore.yaml
+
+      - name: Gate front publication
+        if: ${{ !cancelled() && steps.candidates.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: true
+          input: ${{ runner.temp }}/k8shark-front-oci@${{ steps.candidates.outputs.k8shark-front }}
+          scanners: vuln
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          trivyignores: .trivyignore.yaml
+
+      - name: Install image copy tool
+        if: "!inputs.dry-run && steps.release.outputs.complete != 'true'"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends skopeo
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        if: "!inputs.dry-run && steps.release.outputs.complete != 'true'"
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Reserve verified release
+        if: "!inputs.dry-run && steps.release.outcome == 'success' && steps.release.outputs.tag != ''"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          reservation=$(jq -r '.reservation // empty' "$RUNNER_TEMP/plan.json")
+          if [ -n "$reservation" ]; then
+            object=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/tags" \
+              -f tag="$TAG" -f message="$reservation" \
+              -f object="$GITHUB_SHA" -f type=commit --jq .sha)
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$TAG" -f sha="$object" --silent
+          fi
+
+      - name: Publish scanned digests
+        if: "!inputs.dry-run && steps.release.outputs.complete != 'true'"
+        shell: bash
+        env:
+          BIN_DIGEST: ${{ steps.candidates.outputs.k8shark }}
+          FRONT_DIGEST: ${{ steps.candidates.outputs.k8shark-front }}
+          BIN_TAGS: ${{ steps.meta-bin.outputs.tags }}
+          FRONT_TAGS: ${{ steps.meta-front.outputs.tags }}
+        run: |
+          if [ -z "$BIN_TAGS" ] || [ -z "$FRONT_TAGS" ]; then
+            echo "::error::Expected publication tags for both candidates"
+            exit 1
+          fi
+          verify() {
+            local actual
+            actual=$(skopeo inspect --raw "oci:$RUNNER_TEMP/$1-oci" | sha256sum)
+            if [ "sha256:${actual%% *}" = "$2" ]; then return 0; fi
+            echo "::error::The $1 publication candidate no longer matches the scanned digest"
+            return 1
+          }
+          publish() {
+            local source="oci:$RUNNER_TEMP/$1-oci" tag
+            while IFS= read -r tag; do
+              [ -n "$tag" ] || continue
+              skopeo copy --all --preserve-digests "$source" "docker://$tag"
+            done <<< "$2"
+          }
+          verify k8shark "$BIN_DIGEST"
+          verify k8shark-front "$FRONT_DIGEST"
+          publish k8shark "$BIN_TAGS"
+          publish k8shark-front "$FRONT_TAGS"
+
       - name: Publish GitHub Release
-        if: steps.release.outcome == 'success' && steps.release.outputs.tag != ''
+        if: "!inputs.dry-run && steps.release.outcome == 'success' && steps.release.outputs.tag != ''"
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
@@ -136,8 +258,8 @@ jobs:
           gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
 
-      - name: Report release planning or reservation failure
+      - name: Report release planning failure
         if: ${{ !cancelled() && steps.release.outcome == 'failure' }}
         run: |
-          echo "::error::Release planning or reservation failed. See the Plan and reserve release step."
+          echo "::error::Release planning failed. See the Plan release step."
           exit 1

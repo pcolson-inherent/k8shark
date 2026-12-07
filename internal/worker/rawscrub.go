@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net/url"
+	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/pablocolson/k8shark/pkg/api"
@@ -84,30 +86,45 @@ func (p *pipeline) rawScrubberFor(proto api.Protocol, isRequest bool) rawScrubbe
 // --- HTTP ------------------------------------------------------------------
 
 // scrubHTTPRaw masks sensitiveHeaders values (header lines anywhere in the
-// sample, so every message of a keep-alive connection is covered) and
-// sensitiveQueryParams values wherever a `name=value` parameter appears: the
-// request target, Referer/Location values, and urlencoded form bodies alike.
+// sample, so every message of a keep-alive connection is covered, including
+// obs-fold continuation lines of a sensitive header) and every span
+// sensitiveSpans reports: sensitiveQueryParams values wherever a `name=value`
+// parameter appears (request target, Referer/Location values, URL fragments,
+// urlencoded form bodies) and URL userinfo. flattenHeaders applies the same
+// sensitiveSpans to parsed header values, so the structured and raw views
+// redact the same parts of a URL-bearing header.
 func scrubHTTPRaw(b []byte) {
+	folding := false // previous line was a sensitive header (or its continuation)
 	for start := 0; start < len(b); {
 		end := bytes.IndexByte(b[start:], '\n')
 		lineEnd := len(b)
 		if end >= 0 {
 			lineEnd = start + end
 		}
-		line := b[start:lineEnd]
-		if colon := bytes.IndexByte(line, ':'); colon > 0 && isHeaderToken(line[:colon]) &&
-			sensitiveHeaders[strings.ToLower(string(line[:colon]))] {
-			val := line[colon+1:]
-			val = bytes.TrimRight(val, "\r")
-			i := 0
-			for i < len(val) && (val[i] == ' ' || val[i] == '\t') {
-				i++
+		line := bytes.TrimRight(b[start:lineEnd], "\r")
+		switch {
+		case folding && len(line) > 0 && (line[0] == ' ' || line[0] == '\t'):
+			// obs-fold: net/textproto joins this into the previous value.
+			maskBytes(bytes.TrimLeft(line, " \t"))
+		default:
+			folding = false
+			colon := bytes.IndexByte(line, ':')
+			if colon <= 0 {
+				break
 			}
-			maskBytes(val[i:])
+			// Some servers tolerate whitespace before the colon; mask as if
+			// they had accepted it rather than leave the value behind.
+			name := bytes.TrimRight(line[:colon], " \t")
+			if len(name) > 0 && isHeaderToken(name) && sensitiveHeaders[strings.ToLower(string(name))] {
+				maskBytes(bytes.TrimLeft(line[colon+1:], " \t"))
+				folding = true
+			}
 		}
 		start = lineEnd + 1
 	}
-	scrubParams(b)
+	mask := func(s, e int) { maskBytes(b[s:e]) }
+	sensitiveParamSpans(b, mask)
+	userinfoSpans(b, true, mask)
 }
 
 func isHeaderToken(name []byte) bool {
@@ -119,9 +136,22 @@ func isHeaderToken(name []byte) bool {
 	return true
 }
 
-// scrubParams matches decoded names but masks the original value span.
-// Malformed names are treated as sensitive.
-func scrubParams(b []byte) {
+// sensitiveSpans reports the byte ranges of b that redaction hides: the values
+// of sensitive `name=value` parameters (see sensitiveParamSpans) and URL
+// userinfo (see userinfoSpans). Spans come in no global order and may
+// overlap; callers mask each or sort and merge them. It never reads outside b
+// and never allocates per byte, so it is safe on arbitrary (truncated,
+// binary) input.
+func sensitiveSpans(b []byte, fn func(start, end int)) {
+	sensitiveParamSpans(b, fn)
+	userinfoSpans(b, false, fn)
+}
+
+// sensitiveParamSpans matches decoded names but reports the original value
+// span. Malformed names are treated as sensitive. A name may follow a query,
+// form, header or fragment separator, so OAuth-style `#access_token=` values
+// in a Location are covered too.
+func sensitiveParamSpans(b []byte, fn func(start, end int)) {
 	for i := 0; i < len(b); i++ {
 		if b[i] != '=' {
 			continue
@@ -130,20 +160,103 @@ func scrubParams(b []byte) {
 		for j > 0 && strings.IndexByte("?&; \t\r\n#\"=", b[j-1]) < 0 {
 			j--
 		}
-		if j == i || j > 0 && strings.IndexByte("?&; \t\n\r", b[j-1]) < 0 {
+		if j == i || j > 0 && strings.IndexByte("?&; \t\n\r#", b[j-1]) < 0 {
 			continue
 		}
 		name, err := url.QueryUnescape(string(b[j:i]))
-		if err == nil && utf8.ValidString(name) && !sensitiveQueryParams[strings.ToLower(name)] {
+		if err == nil && !sensitiveParamName(name) {
 			continue
 		}
 		k := i + 1
 		for k < len(b) && strings.IndexByte("& \t\r\n#;\"", b[k]) < 0 {
 			k++
 		}
-		maskBytes(b[i+1 : k])
+		if k > i+1 {
+			fn(i+1, k)
+		}
 		i = k - 1
 	}
+}
+
+// userinfoSpans reports the credential part of `scheme://userinfo@host`
+// URLs: the password after the first ':' or, without one, the whole userinfo
+// (a bare token used as the user name). The authority ends at the first
+// path/query/fragment delimiter, whitespace or quote, or the end of b — so a
+// URL cut by the end of a sample is still covered up to its last '@'.
+func userinfoSpans(b []byte, rawSample bool, fn func(start, end int)) {
+	for from := 0; ; {
+		i := bytes.Index(b[from:], []byte("://"))
+		if i < 0 {
+			return
+		}
+		i += from
+		from = i + 3
+		if i == 0 || !isSchemeByte(b[i-1]) {
+			continue
+		}
+		auth := from
+		for auth < len(b) && strings.IndexByte("/?#\\ \t\r\n\"'<>", b[auth]) < 0 {
+			auth++
+		}
+		at := bytes.LastIndexByte(b[from:auth], '@')
+		if at <= 0 {
+			// A raw sample may have stopped before the '@', so the
+			// final authority cannot be assumed to be a hostname.
+			if rawSample && auth == len(b) && auth > from {
+				fn(from, auth)
+			}
+			continue
+		}
+		at += from
+		start := from
+		if colon := bytes.IndexByte(b[from:at], ':'); colon >= 0 {
+			start = from + colon + 1
+		}
+		if at > start {
+			fn(start, at)
+		}
+		from = auth
+	}
+}
+
+// sensitiveParamName reports whether a decoded parameter name hides its value.
+// Invalid UTF-8 names are treated as sensitive, as in the raw scrubber.
+func sensitiveParamName(name string) bool {
+	return !utf8.ValidString(name) || sensitiveQueryParams[strings.ToLower(name)]
+}
+
+func isSchemeByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'
+}
+
+// redactSensitiveSpans is sensitiveSpans for a parsed (structured) value:
+// each merged span is replaced by redactedValue. Returns s unchanged (no
+// allocation) when nothing is sensitive.
+func redactSensitiveSpans(s string) string {
+	if strings.IndexByte(s, '=') < 0 && !strings.Contains(s, "://") {
+		return s
+	}
+	b := []byte(s)
+	type span struct{ start, end int }
+	var spans []span
+	sensitiveSpans(b, func(start, end int) { spans = append(spans, span{start, end}) })
+	if len(spans) == 0 {
+		return s
+	}
+	slices.SortFunc(spans, func(x, y span) int { return x.start - y.start })
+	var out strings.Builder
+	last := 0
+	for i := 0; i < len(spans); {
+		start, end := spans[i].start, spans[i].end
+		for i++; i < len(spans) && spans[i].start <= end; i++ {
+			end = max(end, spans[i].end)
+		}
+		out.WriteString(s[last:start])
+		out.WriteString(redactedValue)
+		last = end
+	}
+	out.WriteString(s[last:])
+	return out.String()
 }
 
 // --- Redis (RESP) ----------------------------------------------------------
@@ -236,50 +349,66 @@ func scrubRESPValue(b []byte, pos, depth int) (int, bool) {
 		if n < 0 {
 			return next, true
 		}
+		// Every element gets an argument and a span, as redisArgs renders
+		// every element: a scalar or nested element inside an AUTH must not
+		// shield the arguments around it from masking.
 		var args []string
 		var spans []respSpan
-		bulkOnly := true
 		cur := next
 		for i := 0; i < n; i++ {
 			if cur >= len(b) {
 				scrubRESPArgs(b, args, spans, true)
 				return len(b), false
 			}
-			if b[cur] == '$' {
+			switch b[cur] {
+			case '$', '!', '=':
 				l, after, lok := respLine(b, cur+1)
 				ln, lnok := respInt(l)
 				if !lok || !lnok {
 					scrubRESPArgs(b, args, spans, true)
 					return after, false
 				}
-				if ln >= 0 {
-					end := after + ln
-					if end+2 > len(b) {
-						// Cut mid-argument: record what's there so a credential
-						// position is still masked to the end of the sample.
-						args = append(args, string(b[min(after, len(b)):]))
-						spans = append(spans, respSpan{min(after, len(b)), len(b)})
-						scrubRESPArgs(b, args, spans, true)
-						return len(b), false
-					}
-					args = append(args, string(b[after:end]))
-					spans = append(spans, respSpan{after, end})
-					cur = end + 2
+				if ln < 0 {
+					args = append(args, "") // null: nothing to mask
+					spans = append(spans, respSpan{after, after})
+					cur = after
 					continue
 				}
+				end := after + ln
+				if end+2 > len(b) {
+					// Cut mid-argument: record what's there so a credential
+					// position is still masked to the end of the sample.
+					args = append(args, string(b[min(after, len(b)):]))
+					spans = append(spans, respSpan{min(after, len(b)), len(b)})
+					scrubRESPArgs(b, args, spans, true)
+					return len(b), false
+				}
+				args = append(args, string(b[after:end]))
+				spans = append(spans, respSpan{after, end})
+				cur = end + 2
+			case '+', '-', ':', ',', '(', '#', '_':
+				l, after, lok := respLine(b, cur+1)
+				args = append(args, string(l))
+				spans = append(spans, respSpan{cur + 1, cur + 1 + len(l)})
+				if !lok {
+					spans[len(spans)-1].end = len(b)
+					scrubRESPArgs(b, args, spans, true)
+					return len(b), false
+				}
 				cur = after
-				continue
+			default:
+				nxt, vok := scrubRESPValue(b, cur, depth+1)
+				args = append(args, "")
+				spans = append(spans, respSpan{cur, min(max(nxt, cur), len(b))})
+				if !vok {
+					spans[len(spans)-1].end = len(b)
+					scrubRESPArgs(b, args, spans, true)
+					return nxt, false
+				}
+				cur = nxt
 			}
-			bulkOnly = false
-			nxt, vok := scrubRESPValue(b, cur, depth+1)
-			if !vok {
-				return nxt, false
-			}
-			cur = nxt
 		}
-		if bulkOnly {
-			scrubRESPArgs(b, args, spans, false)
-		}
+		scrubRESPArgs(b, args, spans, false)
 		return cur, true
 	default:
 		// Inline command: a plain text line, split on spaces.
@@ -289,19 +418,24 @@ func scrubRESPValue(b []byte, pos, depth int) (int, bool) {
 		}
 		var args []string
 		var spans []respSpan
-		for i := 0; i < len(line); {
-			for i < len(line) && line[i] == ' ' {
-				i++
+		// Split like the dissector (strings.Fields), so a tab or other
+		// whitespace separator can't hide a credential from the raw view.
+		start := -1
+		for i := 0; i <= len(line); {
+			r, size := utf8.RuneError, 1
+			if i < len(line) {
+				r, size = utf8.DecodeRune(line[i:])
 			}
-			j := i
-			for j < len(line) && line[j] != ' ' {
-				j++
+			if i == len(line) || unicode.IsSpace(r) {
+				if start >= 0 {
+					args = append(args, string(line[start:i]))
+					spans = append(spans, respSpan{pos + start, pos + i})
+					start = -1
+				}
+			} else if start < 0 {
+				start = i
 			}
-			if j > i {
-				args = append(args, string(line[i:j]))
-				spans = append(spans, respSpan{pos + i, pos + j})
-			}
-			i = j
+			i += size
 		}
 		scrubRESPArgs(b, args, spans, !ok)
 		return next, ok

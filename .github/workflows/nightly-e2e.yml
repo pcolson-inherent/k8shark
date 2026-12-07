@@ -1,8 +1,8 @@
 name: Nightly e2e (kind, real capture)
 
 # TST-8: the only way to exercise the DaemonSet's RBAC, hostNetwork,
-# capabilities and the real AF_PACKET path — as opposed to ci.yml's e2e-kind
-# job, which installs with --set worker.demo=true and never touches capture
+# capabilities and the real AF_PACKET and eBPF TLS paths — as opposed to
+# ci.yml's e2e-kind job, which installs with --set worker.demo=true and never touches capture
 # at all. Separate from ci.yml on purpose: this deploys a traffic generator
 # and waits on the hub's k8s-enrichment refresh cycle (internal/hub/k8s.go's
 # enrichInterval), which makes it slower and occasionally flakier than a PR
@@ -14,7 +14,7 @@ on:
 
 jobs:
   real-capture-kind:
-    name: Real AF_PACKET capture on kind
+    name: Real AF_PACKET and eBPF TLS capture on kind
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -137,6 +137,9 @@ jobs:
           fi
           echo "OK: found $n enriched HTTP entries (dst.namespace == demo-traffic)"
 
+      - name: Verify live capture resumes after hub restart
+        run: bash scripts/test-nightly-hub-restart.sh
+
       - name: Diagnostics
         if: failure()
         run: |
@@ -149,3 +152,21 @@ jobs:
           echo "--- demo-traffic namespace ---"
           kubectl -n demo-traffic get all || true
           kubectl -n demo-traffic logs deploy/curl-generator --tail=50 || true
+
+      - name: Verify decrypted HTTPS capture via the hub API
+        id: tls-capture
+        run: |
+          helm upgrade k8shark helm/k8shark --reuse-values \
+            --set worker.tls.enabled=true --wait --timeout=5m
+          bash scripts/test-nightly-tls.sh
+
+      - name: TLS capture diagnostics
+        if: failure() && steps.tls-capture.outcome == 'failure'
+        run: |
+          kubectl get pods || true
+          kubectl describe deploy/k8shark-hub || true
+          kubectl logs deploy/k8shark-hub --tail=200 || true
+          kubectl describe daemonset/k8shark-worker || true
+          kubectl logs daemonset/k8shark-worker --tail=200 || true
+          kubectl -n demo-traffic get pods || true
+          kubectl -n demo-traffic logs deploy/tls-target --tail=50 || true

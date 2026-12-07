@@ -13,6 +13,43 @@ import (
 	"testing"
 )
 
+func TestHubURLBearerTransport(t *testing.T) {
+	for _, tt := range []struct {
+		url           string
+		authenticated bool
+		wantErr       bool
+	}{
+		{"http://localhost:8898", true, false},
+		{"http://[::1]:8898", true, false},
+		{"https://hub.example.org/proxy", true, false},
+		{"http://hub.example.org", false, false},
+		{"http://hub.example.org", true, true},
+		{"https://user:fixture@hub.example.org", false, true},
+		{"https://hub.example.org?token=fixture", false, true},
+	} {
+		if err := ValidateHubURL(tt.url, tt.authenticated); (err != nil) != tt.wantErr {
+			t.Errorf("URL %s, auth %t: err=%v, want error %t", tt.url, tt.authenticated, err, tt.wantErr)
+		}
+	}
+}
+
+func TestHubClientDoesNotFollowRedirect(t *testing.T) {
+	hits := make(chan struct{}, 1)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/other" {
+			hits <- struct{}{}
+			return
+		}
+		http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+	}))
+	defer hub.Close()
+	s := New(hub.URL, "fixture", false, discardLogger())
+	_, status, err := s.get(t.Context(), "/api/stats")
+	if err != nil || status != http.StatusTemporaryRedirect || len(hits) != 0 {
+		t.Fatalf("status=%d redirected=%t error=%v", status, len(hits) > 0, err)
+	}
+}
+
 func TestPcapRejectsNonPositiveLimits(t *testing.T) {
 	hits := make(chan struct{}, 2)
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

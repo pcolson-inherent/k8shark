@@ -1,8 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TrafficTable } from "./TrafficTable";
-import { PROTO_COLORS } from "../constants";
+import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 import type { Entry } from "../types";
 
 // jsdom implements no table layout at all, so the column-sizing invariant the
@@ -15,6 +15,12 @@ const fsModule = "node:fs";
 const { readFileSync } = await import(/* @vite-ignore */ fsModule);
 const styles: string = readFileSync(
   `${(import.meta as ImportMeta & { dirname: string }).dirname}/../styles.css`,
+  "utf8"
+);
+// The dedicated sheet the table components import (bundled before styles.css,
+// so its overrides rely on higher specificity — pinned there, not here).
+const detailStyles: string = readFileSync(
+  `${(import.meta as ImportMeta & { dirname: string }).dirname}/traffic-detail.css`,
   "utf8"
 );
 
@@ -54,6 +60,29 @@ describe("TrafficTable", () => {
   it("shows the empty state when there are no entries", () => {
     render(<TrafficTable {...baseProps} entries={[]} />);
     expect(screen.getByText(/waiting for traffic/i)).toBeInTheDocument();
+  });
+
+  it("shows a gRPC error beside its HTTP 200 status", () => {
+    render(<TrafficTable {...baseProps} entries={[
+      entry({ id: "grpc", compact: true, status: "error", http2: {
+        streamId: 3, outcome: "complete", grpc: { status: 14 },
+      } }),
+    ]} />);
+    expect(screen.getByText("200")).toBeInTheDocument();
+    expect(screen.getByText("gRPC 14")).toBeInTheDocument();
+    // The symbolic name lives in the tooltip only — the visible/accessible
+    // text stays "gRPC 14" so the row's computed name is unchanged.
+    // (toHaveAttribute doesn't take regexes; match on the raw attribute.)
+    expect(screen.getByText("gRPC 14").getAttribute("title")).toMatch(/UNAVAILABLE/);
+  });
+
+  it("names gRPC status 16 UNAUTHENTICATED, not UNKNOWN (which is 2)", () => {
+    render(<TrafficTable {...baseProps} entries={[
+      entry({ id: "grpc", compact: true, status: "error", http2: {
+        streamId: 3, outcome: "complete", grpc: { status: 16 },
+      } }),
+    ]} />);
+    expect(screen.getByText("gRPC 16").getAttribute("title")).toMatch(/· UNAUTHENTICATED$/);
   });
 
   it("does not label a status-neutral Kafka exchange as ok", () => {
@@ -132,11 +161,57 @@ describe("TrafficTable", () => {
 
     expect(screen.queryByRole("columnheader", { name: "node" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /columns/i }));
-    await user.click(screen.getByRole("checkbox", { name: "node" }));
+    await user.click(screen.getByRole("menuitemcheckbox", { name: "node" }));
     expect(screen.getByRole("columnheader", { name: "node" })).toBeInTheDocument();
 
     const stored = JSON.parse(localStorage.getItem("k8shark.columns") || "[]");
     expect(stored).toContain("node");
+  });
+
+  it("drives the column picker as an accessible checkable menu", async () => {
+    const user = userEvent.setup();
+    render(<TrafficTable {...baseProps} entries={[entry({ id: "a" })]} />);
+
+    const trigger = screen.getByRole("button", { name: /columns/i });
+    await user.click(trigger);
+    const menu = screen.getByRole("menu");
+    // First optional column in ALL_COLUMNS order; focus lands on it at open.
+    const summaryItem = within(menu).getByRole("menuitemcheckbox", { name: "summary" });
+    expect(summaryItem).toHaveFocus();
+    expect(summaryItem).toHaveAttribute("aria-checked", "true"); // visible by default
+
+    await user.keyboard("{ArrowDown}");
+    expect(within(menu).getByRole("menuitemcheckbox", { name: "source" })).toHaveFocus();
+
+    // Enter toggles the focused item: the column disappears and the check flips.
+    await user.keyboard("{Enter}");
+    expect(within(menu).getByRole("menuitemcheckbox", { name: "source" })).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByRole("columnheader", { name: "source" })).not.toBeInTheDocument();
+
+    // Home/End jump to the ends of the menu.
+    await user.keyboard("{End}");
+    expect(within(menu).getByRole("menuitemcheckbox", { name: "packets" })).toHaveFocus();
+
+    // Escape closes the menu and restores focus to the trigger.
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it("closes the column picker on Tab and keeps focus in the page's tab order", async () => {
+    const user = userEvent.setup();
+    render(<TrafficTable {...baseProps} entries={[entry({ id: "a" })]} />);
+
+    const trigger = screen.getByRole("button", { name: /columns/i });
+    await user.click(trigger);
+    expect(within(screen.getByRole("menu")).getByRole("menuitemcheckbox", { name: "summary" })).toHaveFocus();
+
+    await user.tab();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).not.toBe(trigger);
+    // Tab moved forward from the picker, not back to before it.
+    expect(trigger.compareDocumentPosition(document.activeElement!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("shows a compare trigger once two entries are pinned, and it fires onCompare", async () => {
@@ -572,8 +647,16 @@ describe("TrafficTable", () => {
         entry({ id: "b", protocol: "quic" as Entry["protocol"] }),
       ];
       render(<TrafficTable {...baseProps} entries={entries} />);
-      expect(screen.getByText("redis")).toHaveStyle({ background: PROTO_COLORS.redis });
-      expect(screen.getByText("quic")).toHaveStyle({ background: "#888" });
+      // The palette moved to CSS variables (theme tokens), so the contract is
+      // now "the inline style references the protocol's var()"; jsdom's
+      // cssstyle can't round-trip var() through toHaveStyle's shorthand
+      // parsing, so compare the serialized style attribute instead.
+      expect(screen.getByText("redis").getAttribute("style")).toContain(
+        `background: ${PROTO_COLORS.redis}`
+      );
+      expect(screen.getByText("quic").getAttribute("style")).toContain(
+        `background: ${UNKNOWN_PROTO_COLOR}`
+      );
     });
   });
 
@@ -626,6 +709,25 @@ describe("TrafficTable", () => {
       const floor = [".col-pin", ".col-proto", ".col-status", ".col-summary", ".col-src", ".col-dst", ".col-lat", ".col-time"]
         .reduce((sum, cls) => sum + (widths.get(cls) ?? 0), 0);
       expect(floor).toBeLessThan(375);
+    });
+
+    // ROW_HEIGHT isn't exported; the scroll-compensation tests above pin the
+    // virtualizer side at 29. This pins the CSS side (traffic-detail.css,
+    // which sets --row-h and gives .row td that height) so the two can't
+    // drift: if the virtualizer's estimate and the rendered row height ever
+    // disagree, scroll compensation lands a fraction of a row off.
+    it("keeps the CSS row height in lockstep with the virtualizer's 29px", () => {
+      expect(detailStyles).toMatch(/--row-h:\s*29px/);
+      expect(detailStyles).toMatch(/\.row td\s*\{[^}]*height:\s*var\(--row-h/);
+    });
+
+    // traffic-detail.css is bundled before styles.css, so the phone overlay
+    // must out-specify styles.css's `.detail` (position: relative) and its
+    // ≤860px `.detail` (max-height: 50vh, border-top) — a bare `.detail`
+    // selector would silently lose both.
+    it("gives the ≤600px full-screen detail overlay enough specificity to win", () => {
+      const phone = /@media \(max-width: 600px\)\s*\{([\s\S]*?)\n\}/.exec(detailStyles)?.[1] ?? "";
+      expect(phone).toMatch(/\.main\.split > \.detail\s*\{[^}]*position:\s*fixed[^}]*max-height:\s*none[^}]*border:\s*none/);
     });
   });
 

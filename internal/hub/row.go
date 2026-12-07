@@ -53,6 +53,13 @@ func compactEntry(e *api.Entry) *api.Entry {
 		IngressAmbiguous:   e.IngressAmbiguous,
 		Compact:            true,
 	}
+	if h := e.HTTP2; h != nil && h.GRPC != nil {
+		row.HTTP2 = &api.HTTP2Detail{
+			StreamID: h.StreamID,
+			Outcome:  h.Outcome,
+			GRPC:     &api.GRPCDetail{Status: h.GRPC.Status},
+		}
+	}
 	if p := e.Policy; p != nil {
 		// The verdict summary; the deciding policy lists are detail.
 		row.Policy = &api.PolicyVerdict{
@@ -184,9 +191,13 @@ func (s *store) recentRows(limit int, match func(*api.Entry) bool) []cachedRow {
 
 // The leading counts let a paused dashboard tally new captures without parsing rows.
 func assembleRowBatch(rows [][]byte, captures int) []byte {
-	prefix := `{"type":"entryBatch","count":` + strconv.Itoa(len(rows))
-	if captures != len(rows) {
+	return spliceBatch(rowBatchPrefix(len(rows), captures), rows)
+}
+
+func rowBatchPrefix(count, captures int) string {
+	prefix := `{"type":"entryBatch","count":` + strconv.Itoa(count)
+	if captures != count {
 		prefix += `,"captures":` + strconv.Itoa(captures)
 	}
-	return spliceBatch(prefix+`,"entries":[`, rows)
+	return prefix + `,"entries":[`
 }

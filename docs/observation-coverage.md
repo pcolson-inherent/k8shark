@@ -69,6 +69,26 @@ series (relay first, then workers by name). `moreSeries` and `moreSamples`
 indicate response truncation, not storage loss. Query one node or a narrower
 window to avoid truncation.
 
+The dashboard uses `hubStartedAt` from the existing stats feed to tell a hub
+restart from a WebSocket reconnect. A fixed range that reaches before the
+current hub started shows an observation-history warning, even after reloading
+the page. This is a hub lifetime boundary, not the exact interval of missing
+traffic or proof of coverage since startup. The dashboard does not need
+access to `/api/coverage` to show the warning.
+
+Expand **Capture coverage** below the traffic timeline for cluster-wide
+samples. In Live mode the histogram shows the latest 15 minutes. A fixed
+incident range sets both the histogram bounds and the coverage request. The
+dashboard passes `endExclusive=true` to `/api/timeline` so records at the
+ending timestamp are excluded, matching the traffic list.
+Coverage requests support windows up to 30 minutes, ending at or before hub
+time. Only telemetry from the last 30 minutes is retained. Markers show when
+the hub observed loss, a disconnect, a pause, or an inactive worker.
+The worker list shows the latest reported state relative to the window end,
+including stale or unavailable evidence. The traffic filter does not narrow
+the coverage data. Top and Diff offer expandable capture coverage alongside
+their results. Samples do not establish continuous capture.
+
 `entryBuffer` gives separately timestamped **current** ring occupancy (entry
 count, capacity, serialized bytes and byte budget), even for historical
 queries. It is not a count of evictions and says nothing about which node or

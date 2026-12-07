@@ -41,6 +41,9 @@ func runExporter(e *exporter) func() {
 
 func TestExportJSONLFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "entries.jsonl")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	e := newExporter(discardLogger(), ExportOptions{File: path})
 	if e == nil {
 		t.Fatal("newExporter returned nil for a configured file backend")
@@ -52,6 +55,9 @@ func TestExportJSONLFile(t *testing.T) {
 		e.export(rawEntry("e" + strconv.Itoa(i)))
 	}
 	stop() // drains + closes the file before we read it
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("export file must be private: info=%v err=%v", info, err)
+	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -169,6 +175,42 @@ func TestExportWebhook(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("webhook never received a batch")
+	}
+}
+
+func TestExportWebhookRejectsInsecureURL(t *testing.T) {
+	for _, tc := range []struct {
+		url  string
+		safe bool
+	}{
+		{"https://export.example/entries", true},
+		{"http://127.0.0.1:8000/entries", true},
+		{"http://[::1]:8000/entries", true},
+		{"http://export.example/entries", false},
+		{"https://fixture@export.example/entries", false},
+	} {
+		if err := validateExportWebhook(tc.url); (err == nil) != tc.safe {
+			t.Errorf("%s: %v (safe=%v)", tc.url, err, tc.safe)
+		}
+	}
+}
+
+func TestExportWebhookDoesNotFollowRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			t.Error("redirect followed")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+
+	e := newExporter(discardLogger(), ExportOptions{Webhook: srv.URL})
+	e.batch = append(e.batch, rawEntry("fixture"))
+	e.flushWebhook()
+	if e.drops() != 1 {
+		t.Fatalf("drops=%d, want the rejected batch counted", e.drops())
 	}
 }
 

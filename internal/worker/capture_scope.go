@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,7 @@ type workerScope struct {
 	mu      sync.Mutex // serializes lease replacement with queue changes and write registration
 	writing *websocket.Conn
 	lease   atomic.Pointer[scopeLease]
+	closed  atomic.Bool
 	changed chan struct{}
 	url     string
 	client  *http.Client
@@ -67,11 +69,25 @@ func (c *workerScope) poll(ctx context.Context, token string) (*scopeLease, erro
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	old := c.lease.Load()
+	canRenew := old != nil && old.generation != "" && start.Before(old.expires)
+	if canRenew {
+		req.Header.Set(capturescope.GenerationHeader, old.generation)
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent {
+		generation := req.Header.Get(capturescope.GenerationHeader)
+		millis, err := strconv.ParseInt(resp.Header.Get(capturescope.LeaseMillisHeader), 10, 64)
+		if !canRenew || resp.Header.Get(capturescope.GenerationHeader) != generation ||
+			!time.Now().Before(old.expires) || err != nil || millis <= 0 || millis > capturescope.LeaseDuration.Milliseconds() {
+			return nil, errors.New("invalid capture scope renewal")
+		}
+		return &scopeLease{generation: generation, expires: start.Add(time.Duration(millis) * time.Millisecond), ips: old.ips}, nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("hub returned HTTP %d", resp.StatusCode)
 	}
@@ -81,7 +97,7 @@ func (c *workerScope) poll(ctx context.Context, token string) (*scopeLease, erro
 	if err := dec.Decode(&reply); err != nil {
 		return nil, err
 	}
-	if dec.Decode(new(any)) != io.EOF || body.N == 0 || reply.Generation == "" ||
+	if dec.Decode(new(any)) != io.EOF || body.N == 0 || reply.Generation == "" || len(reply.Generation) > 128 ||
 		reply.ValidMillis <= 0 || reply.ValidMillis > capturescope.LeaseDuration.Milliseconds() || len(reply.IPs) > capturescope.MaxIPs {
 		return nil, errors.New("invalid capture scope snapshot")
 	}
@@ -99,6 +115,10 @@ func (c *workerScope) poll(ctx context.Context, token string) (*scopeLease, erro
 func (s *sink) installScope(next *scopeLease) bool {
 	c := s.scope
 	c.mu.Lock()
+	if next != nil && c.closed.Load() {
+		c.mu.Unlock()
+		return false
+	}
 	now := time.Now()
 	old := c.lease.Load()
 	epoch := uint64(0)
@@ -128,6 +148,7 @@ func (s *sink) installScope(next *scopeLease) bool {
 	conn := c.writing
 	c.writing = nil
 	// No entries from the new epoch can reach the queue until it is purged.
+	s.dequeued(s.takeCarry())
 	for len(s.ch) != 0 {
 		select {
 		case e := <-s.ch:
@@ -145,6 +166,11 @@ func (s *sink) installScope(next *scopeLease) bool {
 		_ = conn.Close()
 	}
 	return true
+}
+
+func (s *sink) closeScope() {
+	s.scope.closed.Store(true)
+	s.installScope(nil) // invalidate queued and in-flight work before flushing parsers
 }
 
 func (c *workerScope) run(ctx context.Context, s *sink) {
@@ -181,7 +207,7 @@ func (l *scopeLease) allows(epoch uint64, now time.Time) bool {
 
 func (c *workerScope) admitPacket(pkt gopacket.Packet) bool {
 	lease := c.lease.Load()
-	return lease != nil && time.Now().Before(lease.expires) && lease.matches(pkt)
+	return !c.closed.Load() && lease != nil && time.Now().Before(lease.expires) && lease.matches(pkt)
 }
 
 func (l *scopeLease) matches(pkt gopacket.Packet) bool {

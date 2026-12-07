@@ -127,10 +127,7 @@ func (s *store) add(e *api.Entry) []byte {
 
 	s.mu.Lock()
 	if int64(len(raw)) > s.byteBudget {
-		s.byProtocol[string(e.Protocol)]++
-		if e.Status != "" {
-			s.byStatus[e.Status]++
-		}
+		s.countEntry(e)
 		s.observeRate(e, now)
 		s.mu.Unlock()
 		s.facets.observe(e)
@@ -162,10 +159,7 @@ func (s *store) add(e *api.Entry) []byte {
 	s.next = (s.next + 1) % s.capacity
 	s.enforceByteBudget()
 
-	s.byProtocol[string(e.Protocol)]++
-	if e.Status != "" {
-		s.byStatus[e.Status]++
-	}
+	s.countEntry(e)
 	s.observeRate(e, now)
 
 	s.mu.Unlock()
@@ -174,6 +168,27 @@ func (s *store) add(e *api.Entry) []byte {
 	// critical section, so it never extends store.mu's hold time.
 	s.facets.observe(e)
 	return raw
+}
+
+// Stats and Prometheus labels have fixed cardinality, independent of captured
+// values. Keep the original values on the entry for display and filtering.
+func (s *store) countEntry(e *api.Entry) {
+	switch e.Protocol {
+	case api.ProtocolHTTP, api.ProtocolDNS, api.ProtocolRedis, api.ProtocolValkey,
+		api.ProtocolMemcached, api.ProtocolPostgres, api.ProtocolMySQL, api.ProtocolMongo,
+		api.ProtocolKafka, api.ProtocolAMQP, api.ProtocolWS, api.ProtocolTCP, api.ProtocolUDP,
+		api.ProtocolICMP, api.ProtocolCilium:
+		s.byProtocol[string(e.Protocol)]++
+	default:
+		s.byProtocol["other"]++
+	}
+	switch e.Status {
+	case "success", "warning", "error":
+		s.byStatus[e.Status]++
+	case "":
+	default:
+		s.byStatus["other"]++
+	}
 }
 
 // enforceByteBudget evicts oldest entries first. Caller holds s.mu.

@@ -60,7 +60,7 @@ func (w *h2TestWire) headers(id uint32, end, split bool, fields ...string) strin
 }
 
 type h2TestCapture struct {
-	a                    *tcpassembly.Assembler
+	a                    *workerAssembler
 	s                    *sink
 	p                    *pipeline
 	start                time.Time
@@ -227,6 +227,9 @@ func TestH2CStopsAfterLossOrInvalidFraming(t *testing.T) {
 			cli, srv := c.prefaces()
 			c.send(false, 10, cli.headers(1, false, false, ":method", "GET", ":scheme", "http", ":path", "/started"))
 			tt.stop(c, cli, srv)
+			if len(c.p.h2Slots) != 0 {
+				t.Fatal("abandoned decoder still holds a slot on a live TCP connection")
+			}
 			c.send(true, 40, srv.headers(1, true, false, ":status", "200"))
 			got := drain(c.s)
 			if n := pendingBytesNow(c.p); n != 0 {

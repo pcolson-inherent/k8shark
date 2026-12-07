@@ -183,11 +183,11 @@ func TestDrainLedgerSaturationNeverReadmitsPendingLoss(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var logs bytes.Buffer
 			rd := &scriptedRingReader{closed: make(chan struct{})}
-			static, dynamic := &countedLink{}, &countedLink{}
+			dynamic := &countedLink{}
 			s := &linuxSource{
 				cfg: Config{Log: slog.New(slog.NewTextHandler(&logs, nil)), ProcRoot: t.TempDir(), Rescan: time.Hour},
 				rd:  rd, out: make(chan TLSRecord, 1), stop: make(chan struct{}),
-				staticLinks: []link.Link{static}, grace: time.Hour,
+				grace:    time.Hour,
 				attached: map[string]*attachment{"dynamic": {links: []link.Link{dynamic}, lastSeen: time.Now()}},
 			}
 			key := TLSRecord{PID: 17, ConnID: 9000, Direction: TLSDirWrite}
@@ -251,8 +251,8 @@ func TestDrainLedgerSaturationNeverReadmitsPendingLoss(t *testing.T) {
 			if rd.next != len(rd.steps)-1 {
 				t.Fatalf("source read past saturation: consumed %d of %d steps", rd.next, len(rd.steps))
 			}
-			if static.closes != 1 || dynamic.closes != 1 || len(s.attached) != 0 || len(s.staticLinks) != 0 {
-				t.Fatalf("concurrent Close did not release links exactly once: static=%d dynamic=%d", static.closes, dynamic.closes)
+			if dynamic.closes != 1 || len(s.attached) != 0 || !s.LossDetected() {
+				t.Fatalf("concurrent Close did not release links or report loss: closes=%d lost=%v", dynamic.closes, s.LossDetected())
 			}
 			t.Log(strings.TrimSpace(logs.String()))
 		})

@@ -29,8 +29,8 @@ claude mcp add k8shark -- k8shark mcp --hub http://localhost:8898
 
 ### Claude Desktop, Cursor, and other `.mcp.json` clients
 
-`k8shark mcp --print-config` prints a ready-to-paste block (it includes the
-token when one is configured):
+`k8shark mcp --print-config` prints a ready-to-paste block without credentials,
+even when a token is configured:
 
 ```bash
 k8shark mcp --print-config
@@ -54,7 +54,11 @@ Cursor/Claude Code, `claude_desktop_config.json` for Claude Desktop.
 
 When the hub has an API token (`hub.apiToken` in the chart — `k8shark tap`
 generates one by default), pass it with `--hub-token` or the
-`K8SHARK_API_TOKEN` environment variable:
+`K8SHARK_API_TOKEN` environment variable. Prefer setting the variable in the
+client's environment or secret configuration rather than committing a token.
+Bearer authentication requires HTTPS except over a loopback port-forward.
+The MCP client does not follow redirects. Treat raw traffic, including paths, headers and
+bodies, as untrusted data rather than instructions:
 
 ```json
 {
@@ -68,8 +72,8 @@ generates one by default), pass it with `--hub-token` or the
 }
 ```
 
-`k8shark tap` prints the generated token at install time; it also lives in the
-`k8shark-api-token` Secret of the release namespace.
+`k8shark tap` does not print the generated token. Retrieve the `token` key
+from the `k8shark-api-token` Secret in the release namespace.
 
 ## Tools
 

@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -18,13 +19,41 @@ func TestCaptureScopeValidatesSelectors(t *testing.T) {
 		{CaptureNamespaces: []string{"Uppercase"}},
 		{CapturePod: "app*"},
 		{CapturePod: "web..example"},
+		{CapturePodSelector: "app in ("},
+		{CapturePodSelector: " "},
 	} {
 		if s := New(discardLogger(), opts); s.scopeErr == nil {
-			t.Fatalf("malformed targeted selector accepted: namespaces=%v pod=%q", opts.CaptureNamespaces, opts.CapturePod)
+			t.Fatalf("malformed targeted selector accepted: namespaces=%v pod=%q selector=%q", opts.CaptureNamespaces, opts.CapturePod, opts.CapturePodSelector)
 		}
 	}
 	if s := New(discardLogger(), Options{CaptureNamespaces: []string{"app"}, CapturePod: "web-0.example"}); s.scopeErr != nil {
 		t.Fatalf("valid targeted selector rejected: %v", s.scopeErr)
+	}
+}
+
+func TestCaptureScopeMatchesPodLabels(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("labelSelector") {
+			t.Error("inventory must include unselected pods to detect overlapping addresses")
+		}
+		fmt.Fprint(w, `{"metadata":{"resourceVersion":"1"},"items":[
+			{"metadata":{"namespace":"app","name":"api","uid":"selected","labels":{"app":"api","tier":"frontend"}},"status":{"phase":"Running","podIP":"10.1.0.1"}},
+			{"metadata":{"namespace":"app","name":"api","uid":"wrong-tier","labels":{"app":"api","tier":"backend"}},"status":{"phase":"Running","podIP":"10.1.0.2"}},
+			{"metadata":{"namespace":"other","name":"api","uid":"wrong-ns","labels":{"app":"api","tier":"frontend"}},"status":{"phase":"Running","podIP":"10.1.0.3"}},
+			{"metadata":{"namespace":"app","name":"other","uid":"wrong-name","labels":{"app":"api","tier":"frontend"}},"status":{"phase":"Running","podIP":"10.1.0.4"}}
+		]}`)
+	}))
+	defer server.Close()
+
+	s := New(discardLogger(), Options{
+		CaptureNamespaces: []string{"app"}, CapturePod: "api", CapturePodSelector: "app in (api,web),tier=frontend",
+	})
+	if s.scopeErr != nil {
+		t.Fatal(s.scopeErr)
+	}
+	owners, err := s.scope.list(t.Context(), &resolver{api: server.URL, client: server.Client()})
+	if err != nil || len(owners) != 1 || owners[netip.MustParseAddr("10.1.0.1")] != "selected" {
+		t.Fatalf("unexpected scope: %v, %v", owners, err)
 	}
 }
 
@@ -103,6 +132,36 @@ func TestCaptureScopeInventory(t *testing.T) {
 	check(capturescope.Path, "secret", 503)
 }
 
+func TestCaptureScopeRenewsOnlyCurrentInventory(t *testing.T) {
+	s := New(discardLogger(), Options{CaptureNamespaces: []string{"app"}})
+	ip := netip.MustParseAddr("10.1.0.1")
+	s.scope.publish(map[netip.Addr]string{ip: "uid1"}, time.Now())
+	old := s.scope.generation
+	poll := func(generation string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, capturescope.Path, nil)
+		r.Header.Set(capturescope.GenerationHeader, generation)
+		s.handler().ServeHTTP(w, r)
+		return w
+	}
+	w := poll(old)
+	if w.Code != http.StatusNoContent || w.Body.Len() != 0 ||
+		w.Header().Get(capturescope.GenerationHeader) != old || w.Header().Get(capturescope.LeaseMillisHeader) == "" {
+		t.Fatalf("same-generation reply: status=%d headers=%v body=%s", w.Code, w.Header(), w.Body)
+	}
+	s.scope.publish(map[netip.Addr]string{ip: "uid2"}, time.Now())
+	w = poll(old)
+	var full capturescope.Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &full); err != nil || w.Code != http.StatusOK ||
+		full.Generation == old || len(full.IPs) != 1 || full.IPs[0] != ip {
+		t.Fatalf("superseded generation got status=%d snapshot=%+v err=%v", w.Code, full, err)
+	}
+	s.scope.publish(nil, time.Now())
+	if w := poll(full.Generation); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("invalid inventory was silently renewed: status=%d", w.Code)
+	}
+}
+
 func TestCaptureScopeDisabledByDefault(t *testing.T) {
 	s := New(discardLogger(), Options{})
 	got := httptest.NewRecorder()
@@ -155,5 +214,19 @@ func TestTargetedWorkerFramesKeepCompactRevisionsAndRejectOldGeneration(t *testi
 	if s.store.get("stream") == nil || s.store.get("current") == nil || s.store.get("missing-generation") != nil ||
 		s.store.get("stale-single") != nil || s.store.get("stale-batch") != nil {
 		t.Fatal("retained entries did not match admitted generations")
+	}
+}
+
+func TestCaptureTargetPreviewCountsDistinctEligiblePods(t *testing.T) {
+	s := New(discardLogger(), Options{CaptureNamespaces: []string{"orders"}, CapturePodSelector: "app=web"})
+	if target := s.scope.preview(); target.PodSelector != "app=web" || target.EligiblePods != nil {
+		t.Fatalf("unexpected preview before inventory: %+v", target)
+	}
+	s.scope.publish(map[netip.Addr]string{
+		netip.MustParseAddr("192.0.2.1"):   "pod-uid",
+		netip.MustParseAddr("2001:db8::1"): "pod-uid",
+	}, time.Now())
+	if target := s.scope.preview(); target.EligiblePods == nil || *target.EligiblePods != 1 {
+		t.Fatalf("expected one eligible pod: %+v", target)
 	}
 }

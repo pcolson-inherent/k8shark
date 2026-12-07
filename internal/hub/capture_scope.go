@@ -11,25 +11,60 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
+
+	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/pablocolson/k8shark/internal/capturescope"
 )
 
 type captureScope struct {
-	mu         sync.Mutex
-	owners     map[netip.Addr]string
-	generation string
-	expires    time.Time
-	namespaces map[string]bool
-	podName    string
+	mu          sync.Mutex
+	owners      map[netip.Addr]string
+	ips         []netip.Addr // immutable for the generation
+	generation  string
+	expires     time.Time
+	namespaces  map[string]bool
+	podName     string
+	podSelector labels.Selector
+}
+
+type captureTargetPreview struct {
+	Namespaces   []string `json:"namespaces,omitempty"`
+	PodName      string   `json:"podName,omitempty"`
+	PodSelector  string   `json:"podSelector,omitempty"`
+	EligiblePods *int     `json:"eligiblePods,omitempty"`
+}
+
+func (c *captureScope) preview() *captureTargetPreview {
+	if c == nil {
+		return nil
+	}
+	t := &captureTargetPreview{Namespaces: slices.Sorted(maps.Keys(c.namespaces)), PodName: c.podName}
+	if c.podSelector != nil {
+		t.PodSelector = c.podSelector.String()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if time.Now().Before(c.expires) {
+		pods := make(map[string]struct{})
+		for _, uid := range c.owners {
+			pods[uid] = struct{}{}
+		}
+		count := len(pods)
+		t.EligiblePods = &count
+	}
+	return t
 }
 
 type scopePod struct {
 	Metadata struct {
 		Namespace, Name, UID string
 		DeletionTimestamp    *time.Time
+		Labels               map[string]string
 	}
 	Spec   struct{ HostNetwork bool }
 	Status struct {
@@ -74,7 +109,8 @@ func (c *captureScope) list(ctx context.Context, r *resolver) (map[netip.Addr]st
 			m := pod.Metadata
 			selected := m.UID != "" && m.DeletionTimestamp == nil && pod.Status.Phase == "Running" &&
 				!pod.Spec.HostNetwork && (len(c.namespaces) == 0 || c.namespaces[m.Namespace]) &&
-				(c.podName == "" || c.podName == m.Name)
+				(c.podName == "" || c.podName == m.Name) &&
+				(c.podSelector == nil || c.podSelector.Matches(labels.Set(m.Labels)))
 			addresses := make(map[netip.Addr]bool)
 			for _, addr := range append(pod.Status.PodIPs, struct{ IP string }{pod.Status.PodIP}) {
 				if ip, err := netip.ParseAddr(addr.IP); err == nil && ip.IsGlobalUnicast() && ip.Zone() == "" {
@@ -116,6 +152,13 @@ func (c *captureScope) publish(owners map[netip.Addr]string, since time.Time) bo
 		var id [16]byte
 		_, _ = rand.Read(id[:])
 		c.generation = hex.EncodeToString(id[:])
+		c.ips = nil
+		if len(owners) > 0 {
+			c.ips = make([]netip.Addr, 0, len(owners))
+			for ip := range owners {
+				c.ips = append(c.ips, ip)
+			}
+		}
 	}
 	c.owners = owners
 	c.expires = since.Add(capturescope.LeaseDuration)
@@ -162,26 +205,26 @@ func (s *Server) handleCaptureScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := s.scope
+	w.Header().Set("Cache-Control", "no-store")
 	c.mu.Lock()
-	remaining := time.Until(c.expires).Milliseconds()
-	reply := capturescope.Snapshot{Generation: c.generation, ValidMillis: remaining}
-	if remaining > 0 {
-		for ip := range c.owners {
-			reply.IPs = append(reply.IPs, ip)
-		}
-	}
+	reply := capturescope.Snapshot{Generation: c.generation, ValidMillis: time.Until(c.expires).Milliseconds(), IPs: c.ips}
 	c.mu.Unlock()
-	if remaining <= 0 {
+	if reply.ValidMillis <= 0 {
 		http.Error(w, "capture scope unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
+	if r.Header.Get(capturescope.GenerationHeader) == reply.Generation {
+		w.Header().Set(capturescope.GenerationHeader, reply.Generation)
+		w.Header().Set(capturescope.LeaseMillisHeader, strconv.FormatInt(reply.ValidMillis, 10))
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(reply)
 }
 
 func (s *Server) initCaptureScope(opts Options) {
-	if len(opts.CaptureNamespaces) == 0 && opts.CapturePod == "" {
+	if len(opts.CaptureNamespaces) == 0 && opts.CapturePod == "" && opts.CapturePodSelector == "" {
 		return
 	}
 	s.scope = &captureScope{namespaces: make(map[string]bool), podName: opts.CapturePod}
@@ -195,6 +238,18 @@ func (s *Server) initCaptureScope(opts Options) {
 	if opts.CapturePod != "" && !explainName(opts.CapturePod) {
 		s.scopeErr = errors.New("capture pod must be an exact pod name")
 		return
+	}
+	if opts.CapturePodSelector != "" {
+		selector, err := labels.Parse(opts.CapturePodSelector)
+		if err != nil {
+			s.scopeErr = fmt.Errorf("invalid capture pod selector: %w", err)
+			return
+		}
+		if selector.Empty() {
+			s.scopeErr = errors.New("capture pod selector must contain a label requirement")
+			return
+		}
+		s.scope.podSelector = selector
 	}
 	if opts.Hubble.Relay != "" || opts.Isolation.Demo {
 		s.scopeErr = errors.New("targeted capture is incompatible with Hubble and isolation demo")

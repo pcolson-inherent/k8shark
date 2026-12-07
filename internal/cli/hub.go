@@ -30,7 +30,7 @@ func hubCmd() *cobra.Command {
 	var captureDefaultDuration, captureMaxDuration, captureIdleTimeout time.Duration
 	var hubble hub.HubbleOptions
 	var captureNamespaces []string
-	var capturePod string
+	var capturePod, capturePodSelector string
 	var appSec hub.AppSecOptions
 	var isolation hub.IsolationOptions
 	var changeTimeline bool
@@ -87,6 +87,7 @@ func hubCmd() *cobra.Command {
 				Hubble:                 hubble,
 				CaptureNamespaces:      captureNamespaces,
 				CapturePod:             capturePod,
+				CapturePodSelector:     capturePodSelector,
 				AppSec:                 appSec,
 				Isolation:              isolation,
 				ChangeTimeline:         changeTimeline,
@@ -97,6 +98,7 @@ func hubCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringSliceVar(&captureNamespaces, "capture-namespaces", nil, "target pod namespaces (comma-separated exact names)")
+	cmd.Flags().StringVar(&capturePodSelector, "capture-pod-selector", "", "Kubernetes pod label selector, intersected with other capture selectors")
 	cmd.Flags().StringVar(&capturePod, "capture-pod", "", "target exact pod name, intersected with capture-namespaces when set")
 	cmd.Flags().IntVar(&port, "port", config.DefaultHubPort, "listen port")
 	cmd.Flags().StringVar(&uiDir, "serve-ui", "", "serve a built front from this directory (local dev)")
@@ -105,12 +107,12 @@ func hubCmd() *cobra.Command {
 	cmd.Flags().StringVar(&adminToken, "admin-token", "", "distinct bearer token required on mutating /api calls, also grants reads (default $K8SHARK_ADMIN_TOKEN; empty falls back to the API token)")
 	cmd.Flags().IntVar(&bufferSize, "buffer", 0, "in-memory entry buffer size (0 = default 10000)")
 	cmd.Flags().Int64Var(&bufferBytes, "buffer-bytes", 0, "serialized history byte budget (0 = default 64MiB)")
-	cmd.Flags().StringArrayVar(&allowOrigins, "allow-origin", nil, "extra browser Origin allowed on the API and WebSockets, repeatable (default: same-origin only; \"*\" allows any)")
+	cmd.Flags().StringArrayVar(&allowOrigins, "allow-origin", nil, "exact extra browser Origin allowed on the API and WebSockets, repeatable (default: same-origin only)")
 	cmd.Flags().StringVar(&tlsCert, "tls-cert", "", "PEM certificate file; with --tls-key, serve HTTPS/wss instead of plain HTTP")
 	cmd.Flags().StringVar(&tlsKey, "tls-key", "", "PEM private key file for --tls-cert")
 	cmd.Flags().StringVar(&exportFile, "export-file", "", "also append each entry as JSONL to this file (rotates by size)")
 	cmd.Flags().Int64Var(&exportFileMaxBytes, "export-file-max-bytes", 0, "rotate the export file past this size (0 = default)")
-	cmd.Flags().StringVar(&exportWebhook, "export-webhook", "", "also POST batches of entries (JSON array) to this URL")
+	cmd.Flags().StringVar(&exportWebhook, "export-webhook", "", "POST batches of entries to this HTTPS URL (HTTP allowed only on literal loopback; redirects refused)")
 	cmd.Flags().DurationVar(&exportWebhookInterval, "export-webhook-interval", 0, "flush a partial webhook batch after this long (0 = default)")
 	cmd.Flags().BoolVar(&onDemandCapture, "on-demand-capture", false, "manage worker DaemonSet as expiring on-demand capture sessions")
 	cmd.Flags().StringVar(&captureNamespace, "capture-namespace", "", "namespace containing the worker DaemonSet (default $POD_NAMESPACE)")

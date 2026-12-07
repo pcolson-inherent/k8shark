@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { Modal } from "./Modal";
 import { useEntryDetail, type DetailState } from "../useEntryDetail";
 import type { Entry } from "../types";
+import "./traffic-detail.css";
 
 // Above this many lines the O(n*m) LCS diff below gets expensive; just show
 // the two bodies side by side without highlighting instead.
@@ -121,8 +122,14 @@ export function CompareView({ a: pinnedA, b: pinnedB, onClose, restoreFocus }: {
           <thead>
             <tr>
               <th></th>
-              <th>A · {a.id}</th>
-              <th>B · {b.id}</th>
+              <th>
+                A · {a.id}
+                <span className="compare-sub">{a.request.summary || "—"}</span>
+              </th>
+              <th>
+                B · {b.id}
+                <span className="compare-sub">{b.request.summary || "—"}</span>
+              </th>
             </tr>
           </thead>
           <tbody>

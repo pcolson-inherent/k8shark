@@ -337,6 +337,7 @@ export interface Stats {
   byProtocol: Record<string, number>;
   byStatus: Record<string, number>;
   broadcastDropped: number;
+  hubStartedAt?: string;
 }
 
 export interface StatsPoint {

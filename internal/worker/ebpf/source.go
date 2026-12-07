@@ -58,10 +58,9 @@ type TLSConnKey struct {
 //
 // ConnID is a synthetic identity derived from the SSL* pointer (unique per
 // TLS connection in a process), used to fan the two directions of one
-// connection together, always keyed with PID. SrcIP/DstIP/SrcPort/DstPort
-// carry the real 4-tuple once the tcp_sendmsg/tcp_recvmsg kprobes have resolved
-// this thread's socket (Phase 2b); until then they are empty/zero and the
-// consumer falls back to a pid:<n> endpoint.
+// connection together, always keyed with PID. Attribution fields describe
+// local -> peer when available; the live source leaves them unset because the
+// thread's most recent socket is not necessarily the SSL object's socket.
 type TLSRecord struct {
 	PID, TID  uint32
 	ConnID    uint64
@@ -101,6 +100,9 @@ type Config struct {
 	// Log receives attach/detach/drop diagnostics. Defaults to a discard
 	// logger.
 	Log *slog.Logger
+	// OnActive reports whether at least one TLS library has attached uprobes.
+	// It runs under the source lock and must not block or call back into it.
+	OnActive func(bool)
 }
 
 // Source streams decrypted TLS records from every process the loader has
@@ -108,6 +110,9 @@ type Config struct {
 type Source interface {
 	// Records returns the channel TLSRecords arrive on. Closed after Close.
 	Records() <-chan TLSRecord
+	// LossDetected reports an unisolated source failure. Check after Records
+	// closes: remaining streams ended with capture loss, not an ordinary EOF.
+	LossDetected() bool
 	// Attach loads the eBPF program and starts scanning ProcRoot for uprobe
 	// targets. Safe to call once; New does not attach implicitly so the
 	// caller can decide when capture starts.

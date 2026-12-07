@@ -631,6 +631,9 @@ type Stats struct {
 	Workers       int              `json:"workers"`
 	ByProtocol    map[string]int64 `json:"byProtocol"`
 	ByStatus      map[string]int64 `json:"byStatus"`
+	// HubStartedAt identifies the current in-memory observation history's
+	// instance. It is not evidence of coverage after that time.
+	HubStartedAt *time.Time `json:"hubStartedAt,omitempty"`
 	// BroadcastDropped counts entries dropped to slow front clients (send
 	// buffer full) since the hub started — a degradation signal beyond the
 	// binary connected/disconnected indicator.

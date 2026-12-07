@@ -2,10 +2,11 @@ package worker
 
 import (
 	"context"
-	"github.com/pablocolson/k8shark/internal/worker/ebpf"
 	"io"
 	"testing"
 	"time"
+
+	"github.com/pablocolson/k8shark/internal/worker/ebpf"
 )
 
 func TestTLSBudgetAdmissionAndCleanup(t *testing.T) {
@@ -59,8 +60,8 @@ func TestTLSBudgetOverflowUnblocksWaitingReader(t *testing.T) {
 	c.push([]byte("too big"))
 	select {
 	case err := <-done:
-		if err != io.EOF {
-			t.Fatalf("got %v, want EOF", err)
+		if err != errTLSCaptureGap {
+			t.Fatalf("got %v, want a capture gap", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("budget overflow left reader blocked")
@@ -91,9 +92,9 @@ func TestTLSBudgetPipeLifecycle(t *testing.T) {
 		t.Fatalf("fully consumed chunk retained budget: %d", used)
 	}
 
-	c.push([]byte("prefix")) // over budget: marks EOF, but retains no new bytes
+	c.push([]byte("prefix")) // over budget: reports a gap, but retains no new bytes
 	c.Close()
-	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+	if _, err := c.Read(make([]byte, 1)); err != errTLSCaptureGap {
 		t.Fatalf("overflow read err=%v", err)
 	}
 	c.discard()
@@ -126,7 +127,7 @@ func TestTLSBudgetClosePreservesPrefixAndOverflowWakes(t *testing.T) {
 	c.push([]byte("too big"))
 	select {
 	case err := <-done:
-		if err != io.EOF {
+		if err != errTLSCaptureGap {
 			t.Fatal(err)
 		}
 	case <-time.After(time.Second):

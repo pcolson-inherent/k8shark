@@ -210,7 +210,7 @@ func TestPolicyCounterRetentionByteLimit(t *testing.T) {
 		p.observe(&api.PolicyVerdict{Verdict: "FORWARDED", AllowedBy: []api.PolicyRef{r}}, time.Now())
 	}
 	p.observe(&api.PolicyVerdict{Verdict: "FORWARDED", AllowedBy: []api.PolicyRef{first}}, time.Now())
-	rows, _ := p.rows(t.Context())
+	rows, _ := p.rows(t.Context(), t.Context())
 	if len(rows) <= 1 || len(rows) >= 530 || rows[0].Name != "first" || rows[0].Allowed != 2 {
 		t.Fatalf("got %d rows; byte-limited retention must still update existing counters", len(rows))
 	}

@@ -25,6 +25,11 @@ check(!pod(defaults, "k8shark-worker").dig("containers", 0, "args").include?("--
       "default workers must capture without targeting")
 check(pod(defaults, "k8shark-hub").dig("containers", 0, "args").none? { |arg| arg.start_with?("--capture-namespaces", "--capture-pod") },
       "default hub must not publish a capture scope")
+label_targeted = chart("--set-string", "capture.target.podSelector=app=checkout")
+check(pod(label_targeted, "k8shark-worker").dig("containers", 0, "args").include?("--targeted-capture"),
+      "label-only targeted worker must require a hub scope")
+check(pod(label_targeted, "k8shark-hub").dig("containers", 0, "args").include?("--capture-pod-selector=app=checkout"),
+      "label-only targeted hub must receive its label selector")
 targeted = chart("--set", "capture.target.namespaces={app,checkout},capture.target.podName=api-0")
 check(pod(targeted, "k8shark-worker").dig("containers", 0, "args").include?("--targeted-capture"),
       "targeted worker must require a hub scope")

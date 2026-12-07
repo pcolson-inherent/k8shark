@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ServiceMap } from "./ServiceMap";
@@ -23,11 +23,26 @@ function entry(overrides: Partial<Entry> & { id: string }): Entry {
 beforeEach(() => {
   vi.clearAllMocks();
 });
+afterEach(() => vi.unstubAllGlobals());
 
 describe("ServiceMap", () => {
   it("shows a placeholder when there's no traffic yet", () => {
     render(<ServiceMap entries={[]} />);
     expect(screen.getByText(/no traffic yet/i)).toBeInTheDocument();
+  });
+
+  it("can retry a failed focused graph for a fixed range", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ edges: [], totalEdges: 0, truncated: false }));
+    vi.stubGlobal("fetch", fetcher);
+    render(<ServiceMap entries={[]} focus="shop/backend"
+      range={{ since: "2026-01-01T00:00:00Z", until: "2026-01-01T00:05:00Z" }} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load dependencies.");
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Showing 0 of 0 edges.")).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(fetcher.mock.calls[0][0]).toBe(fetcher.mock.calls[1][0]);
   });
 
   it("renders a node per distinct service and a legend entry per namespace", () => {

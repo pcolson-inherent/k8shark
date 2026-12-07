@@ -51,6 +51,7 @@ type tlsReadCtx struct {
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	tlsMapActiveReads          = "active_reads"
+	tlsMapCaptureLoss          = "capture_loss"
 	tlsMapEvents               = "events"
 	tlsMapScratch              = "scratch"
 	tlsMapTuples               = "tuples"
@@ -123,6 +124,7 @@ type tlsProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type tlsMapSpecs struct {
 	ActiveReads *ebpf.MapSpec `ebpf:"active_reads"`
+	CaptureLoss *ebpf.MapSpec `ebpf:"capture_loss"`
 	Events      *ebpf.MapSpec `ebpf:"events"`
 	Scratch     *ebpf.MapSpec `ebpf:"scratch"`
 	Tuples      *ebpf.MapSpec `ebpf:"tuples"`
@@ -155,6 +157,7 @@ func (o *tlsObjects) Close() error {
 // It can be passed to loadTlsObjects or ebpf.CollectionSpec.LoadAndAssign.
 type tlsMaps struct {
 	ActiveReads *ebpf.Map `ebpf:"active_reads"`
+	CaptureLoss *ebpf.Map `ebpf:"capture_loss"`
 	Events      *ebpf.Map `ebpf:"events"`
 	Scratch     *ebpf.Map `ebpf:"scratch"`
 	Tuples      *ebpf.Map `ebpf:"tuples"`
@@ -163,6 +166,7 @@ type tlsMaps struct {
 func (m *tlsMaps) Close() error {
 	return _TlsClose(
 		m.ActiveReads,
+		m.CaptureLoss,
 		m.Events,
 		m.Scratch,
 		m.Tuples,

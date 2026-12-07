@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"strconv"
@@ -50,16 +51,9 @@ func (b *tlsByteBudget) reserve(n int) bool {
 }
 func (b *tlsByteBudget) release(n int) { b.mu.Lock(); b.used -= int64(n); b.mu.Unlock() }
 
-// startTLSCapture wires the eBPF TLS uprobe layer (internal/worker/ebpf) into
-// the given pipeline, running it alongside AF_PACKET. It never blocks and
-// never fails Run(): a load/attach error (non-Linux, missing BTF, missing
-// capabilities, no BTF, ...) is logged and the worker continues on AF_PACKET
-// alone — eBPF is a hybrid, additive bonus, not a dependency.
-// startTLSCapture starts the eBPF TLS uprobe capture feeding p. It reports
-// whether capture actually started, so the caller can tell whether any source
-// (this or AF_PACKET) is live. It is independent of AF_PACKET: it runs whether
-// or not AF_PACKET is available.
-func startTLSCapture(ctx context.Context, log *slog.Logger, p *pipeline, opts Options) bool {
+// startTLSCapture returns a completion signal for the source and its readers.
+// A loaded eBPF source is not active until discovery attaches TLS uprobes.
+func startTLSCapture(ctx context.Context, log *slog.Logger, p *pipeline, opts Options) <-chan struct{} {
 	procRoot := opts.ProcRoot
 	if procRoot == "" {
 		procRoot = "/proc"
@@ -68,24 +62,34 @@ func startTLSCapture(ctx context.Context, log *slog.Logger, p *pipeline, opts Op
 		log.Warn("--enable-go-tls is not implemented yet (WS1 Phase 2b); ignoring — OpenSSL/boringssl uprobes are unaffected")
 	}
 
-	src, err := ebpf.New(ebpf.Config{ProcRoot: procRoot, Log: log})
+	src, err := ebpf.New(ebpf.Config{ProcRoot: procRoot, Log: log, OnActive: p.sink.captureTLS.Store})
 	if err != nil {
 		log.Warn("eBPF TLS capture unavailable", "err", err)
-		return false
+		return nil
 	}
 	if err := src.Attach(); err != nil {
 		log.Warn("eBPF TLS capture attach failed", "err", err)
 		_ = src.Close()
-		return false
+		return nil
 	}
-	log.Info("eBPF TLS uprobe capture enabled", "procRoot", procRoot)
+	log.Info("eBPF TLS source ready; waiting for library discovery", "procRoot", procRoot)
 
-	go p.consumeTLS(ctx, src)
+	done := make(chan struct{})
+	readersDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		_ = src.Close()
+		defer close(readersDone)
+		p.consumeTLS(context.WithoutCancel(ctx), src)
 	}()
-	return true
+	go func() {
+		defer close(done)
+		select {
+		case <-ctx.Done():
+		case <-readersDone:
+		}
+		_ = src.Close()
+		<-readersDone
+	}()
+	return done
 }
 
 // tlsIdleTimeout matches the AF_PACKET flow GC cadence (worker.go's gc
@@ -97,15 +101,6 @@ const tlsIdleTimeout = 30 * time.Second
 // same connID-keyed dissectors AF_PACKET uses (see conn.go, consumeStreamID).
 // It is the single reader of src.Records() and owns the streams map
 // exclusively, so no locking is needed here.
-//
-// Phase 2a limitation (no in-kernel 4-tuple resolution — that's Phase 2b):
-// the connID is synthetic, built from (pid, tid, ssl pointer), so
-// consumeStreamID's port-based dispatch (respPorts/amqpPorts/pgPort) never
-// matches and every eBPF-fed stream is dissected as HTTP. That is the
-// intended target (TLS-terminated traffic is overwhelmingly HTTPS in this
-// deployment), but Redis/Postgres/AMQP running *over TLS* will not be
-// recognized as such until Phase 2b supplies real ports, or a content-sniff
-// dispatch is added ahead of it.
 func (p *pipeline) consumeTLS(ctx context.Context, src ebpf.Source) {
 	budget := newTLSByteBudget(maxTLSQueuedBytes)
 	budget.reportedDrops = &p.sink.tlsBudgetDrops
@@ -114,17 +109,37 @@ func (p *pipeline) consumeTLS(ctx context.Context, src ebpf.Source) {
 
 func (p *pipeline) consumeTLSBounded(ctx context.Context, src ebpf.Source, streamLimit int, budget *tlsByteBudget) {
 	streams := map[ebpf.TLSConnKey]*tlsStream{}
+	lagged := map[ebpf.TLSConnKey]bool{}
+	var readers sync.WaitGroup
+	var sourceLost bool
 	gc := time.NewTicker(15 * time.Second)
 	defer gc.Stop()
-	closeAll := func() {
+	defer func() {
 		for _, st := range streams {
-			st.close()
+			if sourceLost {
+				st.fail()
+			} else {
+				st.close()
+			}
 		}
+		readers.Wait()
+	}()
+	quarantine := func(key ebpf.TLSConnKey) bool {
+		if len(lagged) >= maxTLSStreams {
+			sourceLost = true
+			p.log.Error("TLS loss ledger saturated; stopping TLS capture until restart")
+			return false
+		}
+		lagged[key] = true
+		if st := streams[key]; st != nil {
+			st.fail()
+			delete(streams, key)
+		}
+		return true
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			closeAll()
 			return
 		case <-gc.C:
 			cutoff := time.Now().Add(-tlsIdleTimeout)
@@ -136,18 +151,17 @@ func (p *pipeline) consumeTLSBounded(ctx context.Context, src ebpf.Source, strea
 			}
 		case rec, ok := <-src.Records():
 			if !ok {
-				closeAll()
+				sourceLost = src.LossDetected()
 				return
 			}
 			key := rec.ConnectionKey()
+			if lagged[key] {
+				continue
+			}
 			if rec.Lagged {
-				// Backpressure dropped an interior chunk of this connection
-				// upstream (see ebpf loader drainLoop): close the stream so
-				// its dissectors see a clean truncation instead of a hole.
-				if st := streams[key]; st != nil {
-					st.close()
-					delete(streams, key)
-					p.sink.tlsLagDrops.Add(1)
+				p.sink.tlsLagDrops.Add(1)
+				if !quarantine(key) {
+					return
 				}
 				continue
 			}
@@ -158,13 +172,22 @@ func (p *pipeline) consumeTLSBounded(ctx context.Context, src ebpf.Source, strea
 			if st == nil {
 				if len(streams) >= streamLimit {
 					p.sink.tlsBudgetDrops.Add(1)
+					if !quarantine(key) {
+						return
+					}
 					continue
 				}
-				st = newTLSStream(p, rec, budget)
+				st = newTLSStream(p, rec, budget, &readers)
 				streams[key] = st
 			}
 			st.lastSeen = time.Now()
 			st.feed(rec)
+			if st.write.lagged.Load() || st.read.lagged.Load() {
+				p.sink.tlsLagDrops.Add(1)
+				if !quarantine(key) {
+					return
+				}
+			}
 		}
 	}
 }
@@ -188,13 +211,9 @@ type tlsStream struct {
 	lastSeen    time.Time
 }
 
-func newTLSStream(p *pipeline, rec ebpf.TLSRecord, budget *tlsByteBudget) *tlsStream {
-	// The connID is fixed once, at stream creation, and shared by both
-	// directions so request/response always pair — even though the tcp_*
-	// kprobes may resolve the real 4-tuple only after some records. Phase 2b:
-	// if the first record already carries a resolved tuple, use the real
-	// IPs/ports; otherwise fall back to the synthetic pid:<n> identity (still
-	// unique per SSL connection via the ssl_ctx pointer in ConnID).
+func newTLSStream(p *pipeline, rec ebpf.TLSRecord, budget *tlsByteBudget, readers *sync.WaitGroup) *tlsStream {
+	// Give each unresolved stream a private pairing key independent of the
+	// thread and without leaking the SSL pointer or folding it into a port.
 	var c connID
 	if rec.SrcIP != "" && rec.DstIP != "" {
 		c = connID{
@@ -205,23 +224,27 @@ func newTLSStream(p *pipeline, rec ebpf.TLSRecord, budget *tlsByteBudget) *tlsSt
 		}
 	} else {
 		c = connID{
-			srcIP:   "pid:" + strconv.Itoa(int(rec.PID)),
-			dstIP:   "pid:" + strconv.Itoa(int(rec.PID)) + ":tls",
-			srcPort: int(rec.TID),
-			dstPort: int(rec.ConnID % 65536),
+			srcIP: "pid:" + strconv.FormatUint(uint64(rec.PID), 10),
+			dstIP: "tls-peer:" + strconv.FormatUint(p.seq.Add(1), 36),
 		}
 	}
 	st := &tlsStream{write: newChanPipe(64, budget), read: newChanPipe(64, budget)}
 	key := c.key()
 	p.addPairingStream(key, false)
 	p.addPairingStream(key, false)
-	consume := func(pipe *chanPipe, isWrite, incomingTLS bool) {
+	// Both readers belong to this SSL object. Keep their HTTP/2 state
+	// independent of AF_PACKET bindings and other SSL objects.
+	h2 := p.newH2Pair(c)
+	consume := func(c connID, pipe *chanPipe, isWrite bool, side int) {
+		d := &h2Direction{pair: h2, side: side}
+		defer d.finish()
 		defer p.removePairingStream(key, false)
 		defer pipe.discard()
-		p.consumeSniffed(c, pipe, isWrite, incomingTLS)
+		p.consumeSniffedStream(c, pipe, isWrite, d)
 	}
-	go consume(st.write, true, false)
-	go consume(st.read, false, true)
+	reversed := connID{srcIP: c.dstIP, dstIP: c.srcIP, srcPort: c.dstPort, dstPort: c.srcPort}
+	readers.Go(func() { consume(c, st.write, true, 0) })
+	readers.Go(func() { consume(reversed, st.read, false, 1) })
 	return st
 }
 
@@ -235,16 +258,17 @@ func newTLSStream(p *pipeline, rec ebpf.TLSRecord, budget *tlsByteBudget) *tlsSt
 // heuristic instead) — sniffTLS only falls back to it for the handful of
 // message types ambiguous from content alone.
 func (p *pipeline) consumeSniffedID(c connID, r io.Reader, isRequest bool) {
-	p.consumeSniffed(c, r, isRequest, false)
+	p.consumeSniffedStream(c, r, isRequest, nil)
 }
 
-func (p *pipeline) consumeSniffed(c connID, r io.Reader, isRequest, incomingTLS bool) {
+func (p *pipeline) consumeSniffedStream(c connID, r io.Reader, isRequest bool, h2 *h2Direction) {
 	wire := tcpHTTPWireReader(r)
 	if wire != nil {
 		r = wire
+		h2 = wire.stream.h2
 	}
 	br := bufio.NewReaderSize(r, httpReadBuffer)
-	if wire != nil && p.sniffH2C(br, wire) {
+	if (wire != nil || h2 != nil) && p.sniffHTTP2(br, wire, h2) {
 		return
 	}
 	proto, req := sniffTLS(br, isRequest)
@@ -254,11 +278,6 @@ func (p *pipeline) consumeSniffed(c connID, r io.Reader, isRequest, incomingTLS 
 	case api.ProtocolRedis:
 		p.consumeRedisID(c, br, req, api.ProtocolRedis)
 	case api.ProtocolAMQP:
-		// The TLS tuple is local -> peer, whereas AMQP entries represent the
-		// sender of this record, regardless of which process is the broker.
-		if incomingTLS {
-			c = connID{srcIP: c.dstIP, dstIP: c.srcIP, srcPort: c.dstPort, dstPort: c.srcPort}
-		}
 		p.consumeAMQPID(c, br, req)
 	default:
 		// HTTP self-detects request vs. response from its own first bytes
@@ -388,6 +407,14 @@ func (st *tlsStream) close() {
 	st.read.Close()
 }
 
+func (st *tlsStream) fail() {
+	st.write.lagged.Store(true)
+	st.read.lagged.Store(true)
+	st.close()
+}
+
+var errTLSCaptureGap = errors.New("decrypted TLS capture gap")
+
 // chanPipe is a bounded, non-blocking io.Reader fed by discrete []byte chunks.
 // Standard io.Pipe blocks the writer until a reader drains it; here the writer
 // (the eBPF ring-buffer drain loop, indirectly) must never block on a
@@ -396,7 +423,7 @@ func (st *tlsStream) close() {
 // On overflow it does NOT drop an interior chunk: for a byte-stream dissector a
 // hole in the middle desyncs the parser and yields garbled entries for the rest
 // of the connection. Instead the pipe marks itself lagged and, once the
-// already-buffered chunks drain, Read returns EOF — a consistent truncated
+// already-buffered chunks drain, Read reports capture loss — a truncated
 // prefix beats corruption. (sink.go's emit() can drop whole entries because
 // each is self-contained; a stream chunk is not.)
 type chanPipe struct {
@@ -420,7 +447,7 @@ func newChanPipe(size int, budget ...*tlsByteBudget) *chanPipe {
 
 // push appends a chunk without ever blocking. If the buffer is full the pipe
 // marks itself lagged (rather than dropping an interior chunk, which would
-// desync the stream parser); Read then delivers EOF once the buffered chunks
+// desync the stream parser); Read then reports loss once the buffered chunks
 // drain. Single-writer: only the consumeTLS goroutine calls push per pipe.
 func (c *chanPipe) push(b []byte) {
 	c.mu.Lock()
@@ -472,10 +499,7 @@ func (c *chanPipe) Read(p []byte) (int, error) {
 		// Prefer draining a buffered chunk over observing lag/close, so the
 		// already-enqueued prefix is always delivered in full.
 		select {
-		case b, ok := <-c.ch:
-			if !ok {
-				return 0, io.EOF
-			}
+		case b := <-c.ch:
 			c.mu.Lock()
 			c.buf, c.bufCharge = b, len(b)
 			c.mu.Unlock()
@@ -483,15 +507,10 @@ func (c *chanPipe) Read(p []byte) (int, error) {
 		default:
 		}
 		if c.lagged.Load() {
-			// Buffered chunks drained and subsequent data was dropped: stop with
-			// a clean truncation rather than a mid-stream hole.
-			return 0, io.EOF
+			return 0, errTLSCaptureGap
 		}
 		select {
-		case b, ok := <-c.ch:
-			if !ok {
-				return 0, io.EOF
-			}
+		case b := <-c.ch:
 			c.mu.Lock()
 			c.buf, c.bufCharge = b, len(b)
 			c.mu.Unlock()
@@ -504,6 +523,9 @@ func (c *chanPipe) Read(p []byte) (int, error) {
 				c.buf, c.bufCharge = b, len(b)
 				c.mu.Unlock()
 			default:
+				if c.lagged.Load() {
+					return 0, errTLSCaptureGap
+				}
 				return 0, io.EOF
 			}
 		}
