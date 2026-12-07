@@ -22,7 +22,10 @@ COPY --from=build /ui/dist /usr/share/nginx/html
 # The chart runs this container as the non-root `nginx` user (uid 101) with
 # all capabilities dropped, so it can't chown these at startup like the
 # stock image does when started as root — pre-own them at build time instead.
-RUN chown -R nginx:nginx /var/cache/nginx /etc/nginx/conf.d /run
+# Pull Alpine security fixes that land before a new nginx base image does
+# (e.g. brotli-libs CVE-2026-111497, fixed in 1.2.1-r0).
+RUN apk upgrade --no-cache && \
+    chown -R nginx:nginx /var/cache/nginx /etc/nginx/conf.d /run
 ENV HUB_HOST=k8shark-hub HUB_PORT=8898 HUB_SCHEME=http HUB_TOKEN="" HUB_CAPTURE_TOKEN=""
 ENV HUB_TLS_SERVER_NAME='$proxy_host' HUB_TLS_CA_FILE=/etc/ssl/certs/ca-certificates.crt
 EXPOSE 80
