@@ -64,7 +64,7 @@
 }
 
 .timeline-axis-line { stroke: var(--text-faint); }
-.timeline-svg[aria-label="Empty timeline axis"] { cursor: default; height: 24px; }
+.timeline-svg.timeline-svg--empty { cursor: default; height: 24px; }
 
 .timeline-empty {
   padding: 4px 0;
@@ -122,6 +122,23 @@
 .coverage-strip [data-state="disconnected"] { --coverage-state: var(--status-err); }
 .coverage-strip [data-state="paused"] { --coverage-state: var(--accent); }
 .coverage-strip [data-state="not_reported_active"] { --coverage-state: var(--text); }
+.coverage-strip [data-state="no_telemetry"] { --coverage-state: var(--text-dim); }
+.coverage-strip [data-state="unavailable"] { --coverage-state: var(--status-err); }
+
+/* Hubble relay marks are outlined so they never read as worker capture. */
+.coverage-mark[data-source="hubble"] {
+  width: 4px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--coverage-state, var(--text-faint));
+}
+
+.coverage-legend li[data-source="hubble"]::before {
+  width: 6px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--text-dim);
+}
+
+.coverage-legend li[data-source="worker"]::before { background: var(--text-dim); }
 
 .coverage-report {
   display: grid;

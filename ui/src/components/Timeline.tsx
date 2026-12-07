@@ -1,4 +1,4 @@
-import { memo, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
 import { DEFAULT_LIVE_MINUTES, type HistoricalRange } from "../query";
 import { timestampNs } from "../timelineTime";
 import { useTimeline } from "../useTimeline";
@@ -27,6 +27,9 @@ function focusFirstBucket(field: HTMLSelectElement | null) {
   field?.focus();
 }
 
+// Unparsable timestamps compare as NaN (false against everything) instead of throwing.
+const ns = (value: string): bigint | number => timestampNs(value) ?? NaN;
+
 // Timeline is a dependency-free inline-SVG stacked histogram of recent
 // traffic (matches ServiceMap/Sparkline's "no charting lib" approach):
 // success/warning/error counts per bucket, with a mouse-drag brush to select
@@ -44,6 +47,8 @@ export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }:
   const svgRef = useRef<SVGSVGElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const optionsTrigger = useRef<HTMLButtonElement>(null);
+  const optionsRef = useRef<HTMLDivElement>(null);
+  const coverageToggle = useRef<HTMLButtonElement>(null);
   const optionsId = useId();
   const [showOptions, setShowOptions] = useState(false);
   const [rangePicker, setRangePicker] = useState<{ buckets: TimelineBucket[]; bucketSeconds: number } | null>(null);
@@ -80,13 +85,13 @@ export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }:
     setDrag((d) => (d ? { ...d, end: indexAt(e.clientX) } : d));
   };
   const applyBuckets = (first: string | undefined, last: string | undefined, seconds: number) => {
-    if (!first || !last) return;
-    const [since, lastBucket] = timestampNs(first) <= timestampNs(last) ? [first, last] : [last, first];
-    const start = range && timestampNs(range.since) >= timestampNs(since) ? range.since : since;
+    if (!first || !last || timestampNs(first) === undefined || timestampNs(last) === undefined) return;
+    const [since, lastBucket] = ns(first) <= ns(last) ? [first, last] : [last, first];
+    const start = range && ns(range.since) >= ns(since) ? range.since : since;
     const bucketEnd = new Date(Date.parse(lastBucket) + seconds * 1000).toISOString();
     const limit = range?.until ?? new Date(Date.now()).toISOString();
-    const until = timestampNs(limit) < timestampNs(bucketEnd) ? limit : bucketEnd;
-    if (timestampNs(start) < timestampNs(until)) onRangeSelect(start, until);
+    const until = ns(limit) < ns(bucketEnd) ? limit : bucketEnd;
+    if (ns(start) < ns(until)) onRangeSelect(start, until);
   };
   const endDrag = () => {
     if (!drag) return;
@@ -97,8 +102,20 @@ export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }:
   const closeOptions = () => {
     setShowOptions(false);
     setRangePicker(null);
-    optionsTrigger.current?.focus();
+    // With no buckets the trigger disables itself once closed; keep focus in the toolbar.
+    (buckets.length ? optionsTrigger.current : coverageToggle.current)?.focus();
   };
+
+  useEffect(() => {
+    if (!showOptions) return;
+    const closeOutside = (event: MouseEvent) => {
+      if (optionsRef.current?.contains(event.target as Node)) return;
+      setShowOptions(false);
+      setRangePicker(null);
+    };
+    document.addEventListener("mousedown", closeOutside);
+    return () => document.removeEventListener("mousedown", closeOutside);
+  }, [showOptions]);
 
   const showTooltip = (e: React.MouseEvent, bucket: TimelineBucket) => {
     const rect = wrapRef.current?.getBoundingClientRect();
@@ -109,9 +126,9 @@ export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }:
   return (
     <div className="timeline-wrap" ref={wrapRef}>
       <div className="timeline-tools">
-        <button type="button" className="toggle" aria-expanded={showCoverage}
+        <button ref={coverageToggle} type="button" className="toggle" aria-expanded={showCoverage}
           onClick={() => setShowCoverage(!showCoverage)}>Capture coverage</button>
-        <div className="timeline-options" onKeyDown={(event) => {
+        <div className="timeline-options" ref={optionsRef} onKeyDown={(event) => {
           if (event.key === "Escape" && showOptions) {
             event.preventDefault();
             closeOptions();
@@ -160,7 +177,7 @@ export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }:
         ref={svgRef}
         viewBox={`0 0 ${VB_W} ${VB_H}`}
         preserveAspectRatio="none"
-        className="timeline-svg"
+        className={buckets.length ? "timeline-svg" : "timeline-svg timeline-svg--empty"}
         role="img"
         aria-label={buckets.length
           ? `traffic histogram, ${buckets.length} buckets of ${bucketSeconds}s — drag or use Select timeline range`
@@ -207,7 +224,7 @@ export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }:
       </svg>
       {showCoverage && <CoverageReportView coverage={coverage} range={range} tooLong={tooLong} plot={plot} />}
       {status === "error" && (
-        <Notice tone="warn" role="status">
+        <Notice tone={buckets.length ? "warn" : "err"} role={buckets.length ? "status" : "alert"}>
           <div className="analysis-notice-content">
             <span>{buckets.length ? "Stale timeline · refresh failed." : "Traffic timeline could not be loaded."}</span>
             <button type="button" className="toggle" onClick={retry}>Retry timeline</button>

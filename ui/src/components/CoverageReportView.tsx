@@ -11,21 +11,16 @@ const STATE_LABELS = {
   disconnected: "Disconnected",
   paused: "Paused",
   not_reported_active: "Not reported active",
+  no_telemetry: "Connected, no telemetry yet",
+  unavailable: "Unavailable",
   other: "Other reported state",
 };
 
 function stateGroup(state: string): keyof typeof STATE_LABELS {
-  switch (state) {
-    case "reported_active":
-    case "degraded":
-    case "disconnected":
-    case "paused":
-    case "not_reported_active":
-      return state;
-    default:
-      return "other";
-  }
+  return Object.prototype.hasOwnProperty.call(STATE_LABELS, state) ? state as keyof typeof STATE_LABELS : "other";
 }
+
+const humanize = (state: string) => state.replace(/_/g, " ");
 
 export function CoverageReportView({ coverage, range, tooLong, plot }: {
   coverage: CoverageResult | null;
@@ -45,16 +40,25 @@ export function CoverageReportView({ coverage, range, tooLong, plot }: {
   const bounds = range ?? report.window ?? plot;
   const since = bounds && timestampNs(bounds.since);
   const until = bounds && timestampNs(bounds.until);
-  const cutoff = report.retentionCutoff && timestampNs(report.retentionCutoff);
-  const fullyExpired = until !== undefined && !!cutoff && until <= cutoff;
-  const partlyExpired = since !== undefined && !!cutoff && since < cutoff && !fullyExpired;
+  const cutoff = report.retentionCutoff ? timestampNs(report.retentionCutoff) : undefined;
+  const fullyExpired = until !== undefined && cutoff !== undefined && until <= cutoff;
+  const partlyExpired = since !== undefined && cutoff !== undefined && since < cutoff && !fullyExpired;
   const limited = report.moreSeries || report.workerSeriesCapped || report.series.some(({ moreSamples }) => moreSamples);
   const workers = report.series.filter(({ source }) => source === "worker");
-  const points = report.series.flatMap(({ source, node, samples }) => samples.map((sample, index) => ({
-    ...sample, source: source === "hubble" ? "Hubble relay" : node ?? source, worker: source === "worker", node,
-    key: `${source}/${node ?? ""}/${sample.at}/${index}`,
-    time: timestampNs(sample.at),
-  }))).filter(({ time }) => (since === undefined || time >= since) && (until === undefined || time < until))
+  // A relay that was never configured is not a coverage gap: say so once
+  // instead of plotting a permanent lane of "disabled" samples.
+  const hubbleDisabled = report.series.some(({ source, samples, latest }) => source === "hubble" &&
+    (latest?.state === "disabled" || samples.some(({ state }) => state === "disabled")));
+  const points = report.series.flatMap(({ source, node, samples }) => samples.flatMap((sample, index) => {
+    const time = timestampNs(sample.at);
+    const hubble = source === "hubble";
+    if (time === undefined || (hubble && sample.state === "disabled")) return [];
+    return [{
+      ...sample, time, node, worker: source === "worker", kind: hubble ? "hubble" : "worker",
+      label: hubble ? "Hubble relay" : node ?? source,
+      key: `${source}/${node ?? ""}/${sample.at}/${index}`,
+    }];
+  })).filter(({ time }) => (since === undefined || time >= since) && (until === undefined || time < until))
     .sort((a, b) => a.time < b.time ? -1 : Number(a.time > b.time));
   const signals = points.filter(({ state }) => SIGNALS.has(state));
   const affectedNodes = new Set(signals.filter(({ worker }) => worker).map(({ node }) => node));
@@ -64,8 +68,8 @@ export function CoverageReportView({ coverage, range, tooLong, plot }: {
 
   // Position each mark on the histogram's bucket axis when available.
   const axis = plot ?? bounds;
-  const axisStart = axis && timestampNs(axis.since);
-  const axisEnd = axis && timestampNs(axis.until);
+  const axisStart = axis ? timestampNs(axis.since) : undefined;
+  const axisEnd = axis ? timestampNs(axis.until) : undefined;
   const plotted = axisStart !== undefined && axisEnd !== undefined && axisStart < axisEnd
     ? points.filter(({ time }) => time >= axisStart && time < axisEnd).map((point) => ({
       ...point, offset: Number(point.time - axisStart) / Number(axisEnd - axisStart),
@@ -74,6 +78,7 @@ export function CoverageReportView({ coverage, range, tooLong, plot }: {
   const lanes = Object.entries(STATE_LABELS).map(([state, label]) => ({
     state, label, points: plotted.filter((point) => stateGroup(point.state) === state),
   })).filter((lane) => lane.points.length > 0);
+  const relayPlotted = plotted.some(({ worker }) => !worker);
 
   return (
     <>
@@ -82,15 +87,19 @@ export function CoverageReportView({ coverage, range, tooLong, plot }: {
           <div className="coverage-track" role="img" aria-label="Capture coverage samples at recorded times only">
             {lanes.map((lane) => (
               <div className="coverage-lane" key={lane.state} data-state={lane.state} aria-hidden="true">
-                {lane.points.map(({ key, offset, at, source, state }) => (
-                  <span className="coverage-mark" key={key} style={{ left: `${offset * 100}%` }}
-                    title={`${new Date(at).toLocaleTimeString()} · ${source} · ${state.replace(/_/g, " ")}`} />
+                {lane.points.map(({ key, offset, at, label, kind, state }) => (
+                  <span className="coverage-mark" key={key} data-source={kind} style={{ left: `${offset * 100}%` }}
+                    title={`${new Date(at).toLocaleTimeString()} · ${label} · ${humanize(state)}`} />
                 ))}
               </div>
             ))}
           </div>
           <ul className="coverage-legend" aria-label="Capture coverage legend">
             {lanes.map(({ state, label }) => <li key={state} data-state={state}>{label}</li>)}
+            {relayPlotted && <>
+              <li data-source="worker">Worker sample (solid)</li>
+              <li data-source="hubble">Hubble relay sample (outlined)</li>
+            </>}
           </ul>
         </div>
       )}
@@ -99,6 +108,7 @@ export function CoverageReportView({ coverage, range, tooLong, plot }: {
           <strong>Observation evidence</strong>
           <p>Cluster-wide worker and Hubble samples. Samples do not establish continuous coverage.</p>
           <p>Retained traffic comes from the hub’s entry buffer.</p>
+          {hubbleDisabled && <p>Hubble relay is not configured; only worker samples are reported.</p>}
           {fullyExpired && <p>This window is older than the retained capture telemetry.</p>}
           {partlyExpired && <p>Part of this window is older than the retained capture telemetry.</p>}
           {points.length === 0 && <p>No capture evidence retained in this window.</p>}
@@ -112,7 +122,7 @@ export function CoverageReportView({ coverage, range, tooLong, plot }: {
           {workers.length > 0 && (
             <ul aria-label="Worker capture state">
               {workers.map(({ node, latest }) => (
-                <li key={node}><span>{node} · {latest?.state.replace(/_/g, " ") ?? "unavailable"}</span>
+                <li key={node}><span>{node} · {latest ? humanize(latest.state) : "unavailable"}</span>
                   {latest?.observedAt && <> · <time dateTime={latest.observedAt}>{new Date(latest.observedAt).toLocaleTimeString()}</time></>}
                 </li>
               ))}
@@ -120,9 +130,9 @@ export function CoverageReportView({ coverage, range, tooLong, plot }: {
           )}
           {signals.length > 0 && (
             <ul aria-label="Capture coverage signals">
-              {signals.slice(-10).reverse().map(({ key, at, source, state, loss, deltaSince }) => (
+              {signals.slice(-10).reverse().map(({ key, at, label, state, loss, deltaSince }) => (
                 <li key={key}>
-                  <time dateTime={at}>{new Date(at).toLocaleTimeString()}</time> · {source} · {state}
+                  <time dateTime={at}>{new Date(at).toLocaleTimeString()}</time> · {label} · {humanize(state)}
                   {loss && Object.entries(loss).map(([name, count]) => ` · ${name} +${count}`)}
                   {deltaSince && ` since the ${new Date(deltaSince).toLocaleTimeString()} sample`}
                 </li>

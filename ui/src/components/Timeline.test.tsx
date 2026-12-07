@@ -227,7 +227,7 @@ it("requests fixed bounds for both traffic and worker capture evidence", async (
   render(<Timeline filter="" range={{ since, until }} onRangeSelect={vi.fn()} />);
   fireEvent.click(await screen.findByRole("button", { name: "Capture coverage" }));
   expect(await screen.findByRole("list", { name: "Worker capture state" })).toHaveTextContent("node-a · stale");
-  expect(screen.getByRole("list", { name: "Capture coverage signals" })).toHaveTextContent("not_reported_active");
+  expect(screen.getByRole("list", { name: "Capture coverage signals" })).toHaveTextContent("node-a · not reported active");
   const query = new URLSearchParams({ since, until });
   expect(fetch).toHaveBeenCalledWith(`/api/timeline?${query}&endExclusive=true`, expect.objectContaining({ signal: expect.any(AbortSignal) }));
   expect(fetch).toHaveBeenCalledWith(`/api/coverage?${query}`, expect.objectContaining({ signal: expect.any(AbortSignal) }));
@@ -281,4 +281,106 @@ it("skips telemetry for a fixed window wider than 30 minutes", async () => {
   expect(screen.getByText("Capture coverage is available for windows of up to 30 minutes.")).toBeVisible();
   await screen.findByText("No traffic observed in this timeline window.");
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the previous live coverage on screen while the next rolling window loads", async () => {
+  vi.useFakeTimers();
+  try {
+    let buckets = [bucket(0, 1)];
+    const next = new URLSearchParams({ since: bucket(1, 0).start }).toString();
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      if (!url.startsWith("/api/coverage?")) {
+        return Promise.resolve({ ok: true, json: async () => ({ bucketSeconds: 60, buckets }) });
+      }
+      // The moved window never answers: only the previous snapshot can be shown.
+      if (url.endsWith(next)) return new Promise(() => {});
+      return Promise.resolve({ ok: true, json: async () => ({ series: [] }) });
+    }));
+    render(<Timeline filter="" onRangeSelect={vi.fn()} />);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: "Capture coverage" }));
+    await act(async () => {});
+    expect(screen.getByText("No capture evidence retained in this window.")).toBeVisible();
+
+    buckets = [bucket(1, 1)];
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(fetch).toHaveBeenCalledWith(`/api/coverage?${next}`, expect.anything());
+    expect(screen.queryByText("Loading capture coverage…")).not.toBeInTheDocument();
+    expect(screen.getByText("No capture evidence retained in this window.")).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("does not reuse coverage across fixed windows", async () => {
+  const first = { since: bucket(0, 0).start, until: bucket(5, 0).start };
+  const second = { since: bucket(5, 0).start, until: bucket(10, 0).start };
+  vi.stubGlobal("fetch", vi.fn((url: string) => url.startsWith("/api/coverage?")
+    ? url.includes(encodeURIComponent(second.until)) ? new Promise(() => {}) : Promise.resolve({ ok: true, json: async () => ({ series: [] }) })
+    : Promise.resolve({ ok: true, json: async () => ({ bucketSeconds: 60, buckets: [bucket(0, 1)] }) })));
+  const { rerender } = render(<Timeline filter="" range={first} onRangeSelect={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "Capture coverage" }));
+  expect(await screen.findByText("No capture evidence retained in this window.")).toBeVisible();
+  rerender(<Timeline filter="" range={second} onRangeSelect={vi.fn()} />);
+  expect(screen.getByText("Loading capture coverage…")).toBeVisible();
+});
+
+it("says no traffic was observed when every returned bucket is empty", async () => {
+  stubTimeline([bucket(0, 0), bucket(1, 0), bucket(2, 0)]);
+  render(<Timeline filter="" onRangeSelect={vi.fn()} />);
+  expect(await screen.findByRole("img", { name: /3 buckets of 60s/ })).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent("No traffic observed in this timeline window.");
+});
+
+it("alerts on a first-load failure but only reports a failed refresh of stale buckets", async () => {
+  vi.useFakeTimers();
+  try {
+    const fetcher = vi.fn().mockResolvedValue({ ok: false });
+    vi.stubGlobal("fetch", fetcher);
+    render(<Timeline filter="" onRangeSelect={vi.fn()} />);
+    await act(async () => {});
+    expect(screen.getByRole("alert")).toHaveTextContent("Traffic timeline could not be loaded.");
+
+    fetcher.mockResolvedValueOnce({ ok: true, json: async () => ({ bucketSeconds: 60, buckets: [bucket(0, 1)] }) });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry timeline" })));
+    expect(screen.getByRole("img", { name: /1 buckets of 60s/ })).toBeVisible();
+
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Stale timeline · refresh failed.");
+    expect(screen.getByRole("status").closest(".notice")).toHaveClass("notice--warn");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("closes the timeline options on an outside click", async () => {
+  stubTimeline([bucket(0, 1)]);
+  const user = userEvent.setup();
+  render(<Timeline filter="" onRangeSelect={vi.fn()} />);
+  await screen.findByRole("img", { name: /traffic histogram/ });
+  await user.click(screen.getByRole("button", { name: "Timeline options" }));
+  await user.click(screen.getByRole("button", { name: "Select timeline range" }));
+  expect(screen.getByLabelText("First bucket")).toBeVisible();
+
+  await user.click(screen.getByLabelText("Last bucket"));
+  expect(screen.getByLabelText("First bucket")).toBeVisible();
+  await user.click(document.body);
+  expect(screen.queryByLabelText("First bucket")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Timeline options" })).toHaveAttribute("aria-expanded", "false");
+});
+
+it("keeps focus in the toolbar when Escape closes options whose trigger is now disabled", async () => {
+  stubTimeline([bucket(0, 1)]);
+  const user = userEvent.setup();
+  const { rerender } = render(<Timeline filter="" onRangeSelect={vi.fn()} />);
+  await screen.findByRole("img", { name: /traffic histogram/ });
+  await user.click(screen.getByRole("button", { name: "Timeline options" }));
+  vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+  rerender(<Timeline filter="http" onRangeSelect={vi.fn()} />);
+  screen.getByRole("button", { name: "Select timeline range" }).focus();
+
+  await user.keyboard("{Escape}");
+  expect(screen.getByRole("button", { name: "Timeline options" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Capture coverage" })).toHaveFocus();
 });

@@ -53,6 +53,15 @@ class Socket {
   }
 }
 
+// The timeline may raise its own first-load alert alongside the view's.
+function findAlert(text: string) {
+  return waitFor(() => {
+    const alert = screen.getAllByRole("alert").find((element) => element.textContent?.includes(text));
+    if (!alert) throw new Error(`no alert containing ${text}`);
+    return alert;
+  });
+}
+
 function currentSocket() {
   return Socket.instances[Socket.instances.length - 1];
 }
@@ -317,12 +326,12 @@ it("shows range and pagination failures as retryable states", async () => {
     return Promise.resolve(snapshots === 1 ? new Response(null, { status: 503 }) : Response.json([entry]));
   });
   render(<App />);
-  expect(await screen.findByRole("alert")).toHaveTextContent("Request failed");
+  expect(await findAlert("Request failed")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   expect(await screen.findByText("GET /cart")).toBeInTheDocument();
 
   fireEvent.click(screen.getByRole("button", { name: "load older" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("Request failed");
+  expect(await findAlert("Request failed")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Retry loading older" }));
   expect(await screen.findByText("no more history")).toBeInTheDocument();
 });
@@ -567,8 +576,7 @@ it("contains a crashing view behind the per-view error boundary", async () => {
     render(<App />);
     fireEvent.click(within(screen.getByRole("navigation", { name: "Views" })).getByRole("button", { name: "Policies" }));
 
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("The policies view failed to render.");
+    const alert = await findAlert("The policies view failed to render.");
     expect(alert).toHaveTextContent("policy inventory exploded");
     // The rest of the page survives the crash (L9): header, filter bar and
     // view nav are all still there.
@@ -578,7 +586,7 @@ it("contains a crashing view behind the per-view error boundary", async () => {
     // Reloading while the view still throws keeps the notice instead of
     // blanking the page…
     fireEvent.click(screen.getByRole("button", { name: "Reload view" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("The policies view failed to render.");
+    expect(await findAlert("The policies view failed to render.")).toBeVisible();
 
     // …and once the fault clears, Reload view brings the view back.
     policiesView.crash = false;
