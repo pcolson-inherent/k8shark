@@ -1,7 +1,11 @@
-import { memo, useRef, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
+import { DEFAULT_LIVE_MINUTES, type HistoricalRange } from "../query";
+import { timestampNs } from "../timelineTime";
 import { useTimeline } from "../useTimeline";
-import { useTimelineCoverage } from "../useTimelineCoverage";
+import { coverageWindowTooLong, useTimelineCoverage } from "../useTimelineCoverage";
 import type { TimelineBucket } from "../types";
+import { CoverageReportView } from "./CoverageReportView";
+import { Notice } from "./ui/Notice";
 
 const VB_W = 1000;
 const VB_H = 64;
@@ -15,8 +19,16 @@ interface Tooltip {
 
 interface Props {
   filter: string;
+  range?: HistoricalRange | null;
   onRangeSelect: (since: string, until: string) => void;
 }
+
+function focusFirstBucket(field: HTMLSelectElement | null) {
+  field?.focus();
+}
+
+// Unparsable timestamps compare as NaN (false against everything) instead of throwing.
+const ns = (value: string): bigint | number => timestampNs(value) ?? NaN;
 
 // Timeline is a dependency-free inline-SVG stacked histogram of recent
 // traffic (matches ServiceMap/Sparkline's "no charting lib" approach):
@@ -30,26 +42,28 @@ interface Props {
 // draws come from its own polling hook and change every few seconds at most,
 // so without the memo the whole histogram was reconciled ~60 times a second
 // for nothing.
-export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props) {
-  const { buckets, bucketSeconds } = useTimeline(filter);
+export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }: Props) {
+  const { buckets, bucketSeconds, status, retry } = useTimeline(filter, range);
   const svgRef = useRef<SVGSVGElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const rangeTrigger = useRef<HTMLButtonElement>(null);
+  const optionsTrigger = useRef<HTMLButtonElement>(null);
+  const optionsRef = useRef<HTMLDivElement>(null);
+  const coverageToggle = useRef<HTMLButtonElement>(null);
+  const optionsId = useId();
+  const [showOptions, setShowOptions] = useState(false);
   const [rangePicker, setRangePicker] = useState<{ buckets: TimelineBucket[]; bucketSeconds: number } | null>(null);
   const [drag, setDrag] = useState<{ start: number; end: number } | null>(null);
   const [hover, setHover] = useState<Tooltip | null>(null);
 
   const [showCoverage, setShowCoverage] = useState(false);
   const firstBucket = buckets[0]?.start;
-  const coverage = useTimelineCoverage(showCoverage ? firstBucket : undefined);
-  const chartStart = Date.parse(firstBucket ?? "");
-  const chartDuration = buckets.length * bucketSeconds * 1000;
-  const report = coverage?.kind === "loaded" ? coverage.report : undefined;
-  const points = (report?.series ?? []).flatMap(({ source, node, samples }) => samples.map((sample) => ({
-    ...sample, source: node ?? source, key: `${source}/${node ?? ""}/${sample.at}/${sample.state}`,
-    offset: (Date.parse(sample.at) - chartStart) / chartDuration,
-  }))).filter(({ offset }) => offset >= 0 && offset < 1).sort((a, b) => a.offset - b.offset);
-  const signals = points.filter(({ state }) => state === "degraded" || state === "disconnected" || state === "paused");
+  const tooLong = coverageWindowTooLong(range);
+  const coverageSince = range?.since ?? firstBucket ?? (status === "loading" ? undefined : `${DEFAULT_LIVE_MINUTES}m`);
+  const coverage = useTimelineCoverage(showCoverage && !tooLong ? coverageSince : undefined, range?.until);
+  const plot = firstBucket ? {
+    since: firstBucket,
+    until: new Date(Date.parse(firstBucket) + buckets.length * bucketSeconds * 1000).toISOString(),
+  } : undefined;
 
   const barW = buckets.length > 0 ? VB_W / buckets.length : 0;
   const maxEntries = Math.max(1, ...buckets.map((b) => b.entries));
@@ -71,11 +85,13 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
     setDrag((d) => (d ? { ...d, end: indexAt(e.clientX) } : d));
   };
   const applyBuckets = (first: string | undefined, last: string | undefined, seconds: number) => {
-    if (first && last) {
-      const [since, end] = first <= last ? [first, last] : [last, first];
-      const until = new Date(Date.parse(end) + seconds * 1000).toISOString();
-      onRangeSelect(since, until);
-    }
+    if (!first || !last || timestampNs(first) === undefined || timestampNs(last) === undefined) return;
+    const [since, lastBucket] = ns(first) <= ns(last) ? [first, last] : [last, first];
+    const start = range && ns(range.since) >= ns(since) ? range.since : since;
+    const bucketEnd = new Date(Date.parse(lastBucket) + seconds * 1000).toISOString();
+    const limit = range?.until ?? new Date(Date.now()).toISOString();
+    const until = ns(limit) < ns(bucketEnd) ? limit : bucketEnd;
+    if (ns(start) < ns(until)) onRangeSelect(start, until);
   };
   const endDrag = () => {
     if (!drag) return;
@@ -83,10 +99,23 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
     setDrag(null);
   };
 
-  const closeRangePicker = () => {
+  const closeOptions = () => {
+    setShowOptions(false);
     setRangePicker(null);
-    rangeTrigger.current?.focus();
+    // With no buckets the trigger disables itself once closed; keep focus in the toolbar.
+    (buckets.length ? optionsTrigger.current : coverageToggle.current)?.focus();
   };
+
+  useEffect(() => {
+    if (!showOptions) return;
+    const closeOutside = (event: MouseEvent) => {
+      if (optionsRef.current?.contains(event.target as Node)) return;
+      setShowOptions(false);
+      setRangePicker(null);
+    };
+    document.addEventListener("mousedown", closeOutside);
+    return () => document.removeEventListener("mousedown", closeOutside);
+  }, [showOptions]);
 
   const showTooltip = (e: React.MouseEvent, bucket: TimelineBucket) => {
     const rect = wrapRef.current?.getBoundingClientRect();
@@ -94,19 +123,65 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
     setHover({ x: e.clientX - rect.left, y: e.clientY - rect.top, bucket });
   };
 
-  if (buckets.length === 0 && !rangePicker) {
-    return null; // nothing meaningful to draw yet
-  }
-
   return (
     <div className="timeline-wrap" ref={wrapRef}>
+      <div className="timeline-tools">
+        <button ref={coverageToggle} type="button" className="toggle" aria-expanded={showCoverage}
+          onClick={() => setShowCoverage(!showCoverage)}>Capture coverage</button>
+        <div className="timeline-options" ref={optionsRef} onKeyDown={(event) => {
+          if (event.key === "Escape" && showOptions) {
+            event.preventDefault();
+            closeOptions();
+          }
+        }}>
+          <button ref={optionsTrigger} type="button" className="toggle" aria-label="Timeline options"
+            aria-expanded={showOptions} aria-controls={showOptions ? optionsId : undefined}
+            disabled={buckets.length === 0 && !showOptions}
+            onClick={() => showOptions ? closeOptions() : setShowOptions(true)}>⋯</button>
+          {showOptions && (
+            <div className="timeline-options-panel" id={optionsId}>
+              {!rangePicker ? (
+                <button type="button" className="toggle" disabled={buckets.length === 0}
+                  onClick={() => setRangePicker({ buckets, bucketSeconds })}>Select timeline range</button>
+              ) : (
+                <form className="timeline-range" onSubmit={(event) => {
+                  event.preventDefault();
+                  const fields = new FormData(event.currentTarget);
+                  applyBuckets(rangePicker.buckets.find((bucket) => bucket.start === fields.get("first"))?.start,
+                    rangePicker.buckets.find((bucket) => bucket.start === fields.get("last"))?.start, rangePicker.bucketSeconds);
+                  closeOptions();
+                }}>
+                  {(["first", "last"] as const).map((end) => {
+                    const value = rangePicker.buckets[end === "first" ? 0 : rangePicker.buckets.length - 1].start;
+                    return (
+                      <label key={end}>
+                        {end === "first" ? "First bucket" : "Last bucket"}{" "}
+                        <select name={end} defaultValue={value} ref={end === "first" ? focusFirstBucket : undefined}>
+                          {rangePicker.buckets.map((bucket) => (
+                            <option key={bucket.start} value={bucket.start}>
+                              {new Date(bucket.start).toLocaleTimeString([], { hour12: false })} · {bucket.entries} entries · {bucket.errors} errors
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    );
+                  })}
+                  <button type="submit" className="toggle">Apply timeline range</button>
+                </form>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
       <svg
         ref={svgRef}
         viewBox={`0 0 ${VB_W} ${VB_H}`}
         preserveAspectRatio="none"
-        className="timeline-svg"
+        className={buckets.length ? "timeline-svg" : "timeline-svg timeline-svg--empty"}
         role="img"
-        aria-label={`traffic histogram, ${buckets.length} buckets of ${bucketSeconds}s — drag or use Select timeline range`}
+        aria-label={buckets.length
+          ? `traffic histogram, ${buckets.length} buckets of ${bucketSeconds}s — drag or use Select timeline range`
+          : "Empty timeline axis"}
         onMouseDown={onMouseDown}
         onMouseMove={onMouseMoveSvg}
         onMouseUp={endDrag}
@@ -136,10 +211,7 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
             </g>
           );
         })}
-        {signals.map(({ key, offset, state }) => (
-          <circle key={key} cx={offset * VB_W} cy={4} r={3}
-            fill={state === "degraded" ? "var(--warn)" : "var(--text-dim)"} pointerEvents="none" />
-        ))}
+        <line x1={0} x2={VB_W} y1={VB_H - 1} y2={VB_H - 1} className="timeline-axis-line" />
         {drag && (
           <rect
             x={Math.min(drag.start, drag.end) * barW}
@@ -150,76 +222,20 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
           />
         )}
       </svg>
-
-      <div className="timeline-range" onKeyDown={(event) => {
-        if (event.key === "Escape" && rangePicker) {
-          event.preventDefault();
-          closeRangePicker();
-        }
-      }}>
-        <button ref={rangeTrigger} type="button" className="toggle" aria-expanded={!!rangePicker}
-          aria-controls={rangePicker ? "timeline-range-picker" : undefined}
-          onClick={() => setRangePicker(rangePicker ? null : { buckets, bucketSeconds })}>Select timeline range</button>
-        {rangePicker && (
-          <form id="timeline-range-picker" onSubmit={(event) => {
-            event.preventDefault();
-            const fields = new FormData(event.currentTarget);
-            applyBuckets(rangePicker.buckets.find((bucket) => bucket.start === fields.get("first"))?.start,
-              rangePicker.buckets.find((bucket) => bucket.start === fields.get("last"))?.start, rangePicker.bucketSeconds);
-            closeRangePicker();
-          }}>
-            {(["first", "last"] as const).map((end) => {
-              const value = rangePicker.buckets[end === "first" ? 0 : rangePicker.buckets.length - 1].start;
-              return (
-                <label key={end}>
-                  {end === "first" ? "First bucket" : "Last bucket"}{" "}
-                  <select name={end} defaultValue={value}>
-                    {rangePicker.buckets.map((bucket) => (
-                      <option key={bucket.start} value={bucket.start}>
-                        {new Date(bucket.start).toLocaleTimeString([], { hour12: false })} · {bucket.entries} entries · {bucket.errors} errors
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              );
-            })}
-            <button type="submit" className="toggle">Apply timeline range</button>
-          </form>
-        )}
-      </div>
-
-      <div className="timeline-range">
-        <button type="button" className="toggle" aria-expanded={showCoverage}
-          onClick={() => setShowCoverage(!showCoverage)}>Capture coverage</button>
-        {showCoverage && (
-          <div>
-            {!coverage && <p role="status">Loading capture coverage…</p>}
-            {coverage?.kind === "unconfigured" && <p>Capture coverage requires a configured hub API token.</p>}
-            {coverage?.kind === "error" && <p role="status">Capture coverage could not be loaded.</p>}
-            {report && (
-              <>
-                <p>Cluster-wide samples over the timeline. Samples do not establish continuous coverage.</p>
-                {points.length === 0 && <p>No capture evidence retained in this window.</p>}
-                {points.length > 0 && signals.length === 0 && <p>No loss, disconnect or pause samples in the returned evidence.</p>}
-                {(report.moreSeries || report.workerSeriesCapped || report.series.some((series) => series.moreSamples)) &&
-                  <p>Coverage history is limited to the retained series and samples returned by the hub.</p>}
-                {signals.length > 0 && (
-                  <ul aria-label="Capture coverage signals">
-                    {signals.slice(-10).reverse().map(({ key, at, source, state, loss, deltaSince }) => (
-                      <li key={key}>
-                        <time dateTime={at}>{new Date(at).toLocaleTimeString()}</time> · {source} · {state}
-                        {loss && Object.entries(loss).map(([name, count]) => ` · ${name} +${count}`)}
-                        {deltaSince && ` since the ${new Date(deltaSince).toLocaleTimeString()} sample`}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {signals.length > 10 && <p>Showing 10 of {signals.length} signals.</p>}
-              </>
-            )}
+      {showCoverage && <CoverageReportView coverage={coverage} range={range} tooLong={tooLong} plot={plot} />}
+      {status === "error" && (
+        <Notice tone={buckets.length ? "warn" : "err"} role={buckets.length ? "status" : "alert"}>
+          <div className="analysis-notice-content">
+            <span>{buckets.length ? "Stale timeline · refresh failed." : "Traffic timeline could not be loaded."}</span>
+            <button type="button" className="toggle" onClick={retry}>Retry timeline</button>
           </div>
-        )}
-      </div>
+        </Notice>
+      )}
+      {status !== "error" && !buckets.some((bucket) => bucket.entries > 0) && (
+        <div className="timeline-empty" role="status">
+          {status === "loading" ? "Loading traffic timeline…" : "No traffic observed in this timeline window."}
+        </div>
+      )}
 
       {hover && (
         <div className="timeline-tooltip" style={{ left: hover.x + 12, top: hover.y + 12 }}>

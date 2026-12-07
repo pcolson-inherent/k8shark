@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
+import { Notice } from "./ui/Notice";
+import "./coverage-analysis.css";
 
-export function InvestigationStatus({ error, updatedAt, retry }: {
+export function InvestigationStatus({ error, updatedAt, retry, message }: {
   error?: boolean;
   updatedAt?: number | null;
   retry: () => void;
+  message?: string;
 }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -20,10 +23,12 @@ export function InvestigationStatus({ error, updatedAt, retry }: {
         </span>
       )}
       {error && (
-        <div className="traffic-empty">
-          <span className="top-stale" role="alert">{updatedAt == null ? "Request failed." : "Stale results · refresh failed."}</span>
-          <button type="button" className="toggle" onClick={retry}>Retry</button>
-        </div>
+        <Notice tone={updatedAt == null ? "err" : "warn"} role="alert">
+          <div className="analysis-notice-content">
+            <span>{message ?? (updatedAt == null ? "Request failed." : "Stale results · refresh failed.")}</span>
+            <button type="button" className="toggle" onClick={retry}>Retry</button>
+          </div>
+        </Notice>
       )}
     </>
   );

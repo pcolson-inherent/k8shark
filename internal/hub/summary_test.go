@@ -257,3 +257,35 @@ func TestHandleTimelineCoarsensAcrossWholeWindow(t *testing.T) {
 		t.Fatalf("unexpected timeline: %d buckets × %ds, %d bytes", len(got.Buckets), got.BucketSeconds, rec.Body.Len())
 	}
 }
+
+func TestHandleTimelineExclusiveEnd(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	for _, ts := range []int64{120, 239, 240} {
+		s.store.add(mkEntry(time.Unix(ts, 0), api.ProtocolHTTP, "error", 1, api.Endpoint{}, api.Endpoint{}))
+	}
+
+	for _, tc := range []struct {
+		query       string
+		bucketCount int
+		entries     int64
+	}{
+		{query: "since=120&until=240", bucketCount: 3, entries: 3},
+		{query: "since=120&until=240&endExclusive=true", bucketCount: 2, entries: 2},
+		{query: "since=120&until=240", bucketCount: 3, entries: 3},
+	} {
+		rec := httptest.NewRecorder()
+		s.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/timeline?"+tc.query, nil))
+		var got struct{ Buckets []TimelineBucket }
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("%s: status = %d, decode = %v", tc.query, rec.Code, err)
+		}
+		var total int64
+		for _, bucket := range got.Buckets {
+			total += bucket.Entries
+		}
+		if len(got.Buckets) != tc.bucketCount || total != tc.entries {
+			t.Errorf("%s: got %d buckets and %d entries, want %d and %d",
+				tc.query, len(got.Buckets), total, tc.bucketCount, tc.entries)
+		}
+	}
+}

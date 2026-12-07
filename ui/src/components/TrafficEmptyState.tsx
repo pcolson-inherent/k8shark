@@ -1,3 +1,4 @@
+import { CaptureTarget } from "./CaptureTarget";
 import type { CaptureSession } from "../useCaptureSession";
 
 export function TrafficEmptyState({
@@ -39,6 +40,7 @@ export function TrafficEmptyState({
       return (
         <div className="traffic-empty">
           <span role="status">Capture off</span>
+          <CaptureTarget target={session.target} />
           <button type="button" className="toggle" onClick={startCapture}>Start capture</button>
         </div>
       );

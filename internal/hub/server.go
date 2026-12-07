@@ -998,9 +998,10 @@ func (s *Server) handleCaptureSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// Keep a structured state even when the ServiceAccount/API is broken so
 		// the UI can explain why its session controls cannot act.
-		writeJSONStatus(w, CaptureSession{Enabled: true, State: "stopped", Error: err.Error(), DefaultDuration: s.capture.defaultDuration.String(), MaxDuration: s.capture.maxDuration.String()}, http.StatusServiceUnavailable)
+		writeJSONStatus(w, CaptureSession{Target: s.scope.preview(), Enabled: true, State: "stopped", Error: err.Error(), DefaultDuration: s.capture.defaultDuration.String(), MaxDuration: s.capture.maxDuration.String()}, http.StatusServiceUnavailable)
 		return
 	}
+	session.Target = s.scope.preview()
 	writeJSON(w, session)
 }
 
@@ -2107,7 +2108,8 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	if since.IsZero() {
 		since = until.Add(-15 * time.Minute)
 	}
-	if until.Before(since) || since.Year() < 0 || until.Year() > 9999 {
+	endExclusive := r.URL.Query().Get("endExclusive") == "true"
+	if until.Before(since) || (endExclusive && until.Equal(since)) || since.Year() < 0 || until.Year() > 9999 {
 		http.Error(w, "invalid timeline range", http.StatusBadRequest)
 		return
 	}
@@ -2117,14 +2119,18 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	body, err := s.cachedAgg(ctx, aggregateKey(r, "bucket", "filter", "since", "until"), func() ([]byte, error) {
+	lastIncluded := until
+	if endExclusive {
+		lastIncluded = until.Add(-time.Nanosecond)
+	}
+	body, err := s.cachedAgg(ctx, aggregateKey(r, "bucket", "filter", "since", "until", "endExclusive"), func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, whileActive(ctx, func(e *api.Entry) bool {
-			return !e.Timestamp.Before(since) && !e.Timestamp.After(until) && pred(e)
+			return !e.Timestamp.Before(since) && !e.Timestamp.After(lastIncluded) && pred(e)
 		}))
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		buckets, seconds := timeline(entries, since, until, bucket)
+		buckets, seconds := timeline(entries, since, lastIncluded, bucket)
 		return json.Marshal(map[string]any{"bucketSeconds": seconds, "buckets": buckets})
 	})
 	if err != nil {

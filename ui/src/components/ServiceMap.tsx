@@ -3,6 +3,9 @@ import type { Entry, Endpoint } from "../types";
 import type { HistoricalRange } from "../query";
 import { useGraph, type GraphRank } from "../useGraph";
 import { GraphEdges } from "./GraphEdges";
+import { EmptyState } from "./ui/EmptyState";
+import { LoadingState } from "./ui/LoadingState";
+import { Notice } from "./ui/Notice";
 
 interface Node {
   id: string;
@@ -116,7 +119,16 @@ function layoutGraph(edges: Edge[], focus: string) {
   return { nodes: sorted, pos: nodes, maxCount };
 }
 
-const NS_COLORS = ["#4aa8ff", "#b07cff", "#37c98b", "#ffb454", "#ff6b6b", "#22d3ee"];
+// The map keeps namespace identity stable across live updates, but the actual
+// hue belongs to the theme so light mode does not inherit a dark-only palette.
+const NS_COLORS = [
+  "var(--ns-1)",
+  "var(--ns-2)",
+  "var(--ns-3)",
+  "var(--ns-4)",
+  "var(--ns-5)",
+  "var(--ns-6)",
+];
 function nsColor(ns: string): string {
   let h = 0;
   for (let i = 0; i < ns.length; i++) h = (h * 31 + ns.charCodeAt(i)) & 0xffff;
@@ -149,7 +161,7 @@ export function ServiceMap({
   const fixedRange = range !== null;
   const [windowSize, setWindowSize] = useState<number>(800);
   const [rank, setRank] = useState<GraphRank>("volume");
-  const result = useGraph(focus, filter, range, rank);
+  const { result, retry } = useGraph(focus, filter, range, rank);
 
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
@@ -253,7 +265,8 @@ export function ServiceMap({
   const hideTooltip = useCallback(() => setHover(null), []);
 
   if (!hasNodes && !focus) {
-    return <div className="map-empty">{fixedRange ? "No retained traffic in this range." : "No traffic yet — the service map builds itself from live flows."}</div>;
+    return <div className="map-empty"><EmptyState title="No services to map"
+      description={fixedRange ? "No retained traffic in this range." : "No traffic yet — the service map builds itself from live flows."} /></div>;
   }
 
   return (
@@ -292,13 +305,19 @@ export function ServiceMap({
         </button>
       </div>
 
-      {focus && (
+      {focus && result?.data && (
         <div className="map-coverage" role="status">
-          {result?.data
-            ? `Showing ${edges.length} of ${result.data.totalEdges} edges${result.data.truncated ? " (truncated)" : ""}.`
-            : result?.error ? "" : "Loading dependencies…"}
-          {result?.error && (result.data ? " Graph refresh failed." : "Could not load dependencies.")}
+          {`Showing ${edges.length} of ${result.data.totalEdges} edges${result.data.truncated ? " (truncated)" : ""}.`}
         </div>
+      )}
+      {focus && !result && <LoadingState label="Loading dependencies…" />}
+      {focus && result?.error && (
+        <Notice tone={result.data ? "warn" : "err"} role="alert">
+          <div className="analysis-notice-content">
+            <span>{result.data ? "Graph refresh failed." : "Could not load dependencies."}</span>
+            <button type="button" className="toggle" onClick={retry}>Retry</button>
+          </div>
+        </Notice>
       )}
       <div className={focus ? "map-content focused" : "map-content"}>
         {hasNodes && <div className="map-svg-area" ref={wrapRef}>

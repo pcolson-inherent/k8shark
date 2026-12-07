@@ -8,6 +8,7 @@ const SETTLED_POLL_MS = 5_000;
 
 export interface CaptureSession {
   enabled: boolean;
+  target?: { namespaces?: string[]; podName?: string; podSelector?: string; eligiblePods?: number };
   state: "stopped" | "starting" | "running" | "stopping";
   expiresAt?: string;
   desiredWorkers: number;

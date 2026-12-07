@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0c0f17;
   --bg-2: #10141f;
   --bg-3: #151a26;
@@ -16,6 +17,66 @@
   --err: #ff6b6b;
   --mono: "SF Mono", "JetBrains Mono", "Fira Code", ui-monospace, Menlo, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+
+  /* Semantic signal/state colors. Backgrounds and borders are derived from
+     the foreground token so light and dark remain deliberate pairings rather
+     than accidentally sharing one alpha value. */
+  --status-ok: var(--ok);
+  --status-warn: var(--warn);
+  --status-err: var(--err);
+  --status-ok-bg: color-mix(in srgb, var(--ok) 12%, var(--bg));
+  --status-warn-bg: color-mix(in srgb, var(--warn) 12%, var(--bg));
+  --status-err-bg: color-mix(in srgb, var(--err) 12%, var(--bg));
+  --status-ok-border: color-mix(in srgb, var(--ok) 35%, transparent);
+  --status-warn-border: color-mix(in srgb, var(--warn) 35%, transparent);
+  --status-err-border: color-mix(in srgb, var(--err) 35%, transparent);
+
+  --active-bg: color-mix(in srgb, var(--accent) 20%, var(--bg));
+  --row-border: var(--border);
+  --on-accent: #061321;
+  --on-proto: #07111f;
+  --focus: var(--accent);
+  --control-hover-border: #33405a;
+  --shadow-color: #000000;
+  --overlay-color: #000000;
+
+  /* Protocol identity is a data signal, not decoration. These bright values
+     are paired with --on-proto above; the light theme swaps both sides so a
+     badge always keeps at least 4.5:1 contrast. */
+  --proto-default: #aab4c5;
+  --proto-http: #8ec5ff;
+  --proto-dns: #c4a7ff;
+  --proto-redis: #ff9b9b;
+  --proto-valkey: #82c99e;
+  --proto-memcached: #d6a65e;
+  --proto-postgres: #72dced;
+  --proto-mysql: #ff9fbd;
+  --proto-mongodb: #75dfa5;
+  --proto-kafka: #b7a2ff;
+  --proto-amqp: #ffb178;
+  --proto-ws: #f2da78;
+  --proto-tcp: #aab4c5;
+  --proto-udp: #b0c89e;
+  --proto-icmp: #e3b096;
+  --proto-cilium: #ffe066;
+
+  /* Categorical colors for service-map namespaces and namespace crossings. */
+  --ns-1: #8ec5ff;
+  --ns-2: #c4a7ff;
+  --ns-3: #82c99e;
+  --ns-4: #d6a65e;
+  --ns-5: #ff9b9b;
+  --ns-6: #72dced;
+  --flow-direct: #8ec5ff;
+  --flow-ingress: #c4a7ff;
+  --flow-unexpected: var(--warn);
+
+  /* JSON token colors used by the body renderer. */
+  --json-key: var(--accent);
+  --json-string: var(--ok);
+  --json-number: var(--warn);
+  --json-boolean: #c4a7ff;
+  --json-null: #c4a7ff;
 
   /* Chrome colors that were previously hardcoded hex outside the variable
      system — pulled out so the light-theme override below can actually
@@ -38,6 +99,7 @@
    `prefers-color-scheme` alone, so a manual toggle can override the OS
    setting. */
 :root[data-theme="light"] {
+  color-scheme: light;
   --bg: #f4f6f9;
   --bg-2: #eaeef3;
   --bg-3: #dfe4ec;
@@ -45,12 +107,49 @@
   --border: #d3d9e2;
   --text: #1a2233;
   --text-dim: #48526a;
-  /* ~5:1 against --bg, same AA-safe treatment as the dark theme above. */
-  --text-faint: #5f6b82;
+  /* Keep secondary text readable on the deepest light surface, --bg-3. */
+  --text-faint: #526077;
   --accent: #1868c9;
-  --ok: #16875a;
-  --warn: #a15e00;
-  --err: #c73535;
+  --ok: #0e6945;
+  --warn: #844b00;
+  --err: #a92c2c;
+
+  --on-accent: #ffffff;
+  --on-proto: #ffffff;
+  --control-hover-border: #b6c0d0;
+  --shadow-color: #243047;
+  --overlay-color: #1a2233;
+
+  /* Darker identities preserve the same visual separation on white while
+     pairing with white badge text at >= 4.5:1. */
+  --proto-default: #596377;
+  --proto-http: #1868c9;
+  --proto-dns: #7048e8;
+  --proto-redis: #c73535;
+  --proto-valkey: #16875a;
+  --proto-memcached: #8a5a00;
+  --proto-postgres: #087f96;
+  --proto-mysql: #b4235d;
+  --proto-mongodb: #137a50;
+  --proto-kafka: #5b39c7;
+  --proto-amqp: #a94e00;
+  --proto-ws: #806500;
+  --proto-tcp: #5f6b82;
+  --proto-udp: #536c42;
+  --proto-icmp: #99512f;
+  --proto-cilium: #7d6100;
+
+  --ns-1: #1868c9;
+  --ns-2: #7048e8;
+  --ns-3: #16875a;
+  --ns-4: #8a5a00;
+  --ns-5: #c73535;
+  --ns-6: #087f96;
+  --flow-direct: #1868c9;
+  --flow-ingress: #7048e8;
+
+  --json-boolean: #7048e8;
+  --json-null: #7048e8;
 
   --header-grad-1: #eef2f7;
   --header-grad-2: #e4e9f0;
@@ -95,15 +194,15 @@ body {
 .status-chips { display: flex; gap: 8px; }
 .status-chip {
   font-family: var(--mono); font-size: 11px; padding: 2px 9px; border-radius: 20px;
-  border: 1px solid var(--border); background: #0e1320; color: var(--text-dim);
+  border: 1px solid var(--border); background: var(--chip-bg); color: var(--text-dim);
   cursor: pointer; line-height: 1.5;
   transition: background 0.12s ease;
 }
-.status-chip.st-success { color: var(--ok); border-color: rgba(55, 201, 139, 0.35); }
-.status-chip.st-warning { color: var(--warn); border-color: rgba(255, 180, 84, 0.35); }
-.status-chip.st-error { color: var(--err); border-color: rgba(255, 107, 107, 0.35); }
+.status-chip.st-success { color: var(--status-ok); border-color: var(--status-ok-border); background: var(--status-ok-bg); }
+.status-chip.st-warning { color: var(--status-warn); border-color: var(--status-warn-border); background: var(--status-warn-bg); }
+.status-chip.st-error { color: var(--status-err); border-color: var(--status-err-border); background: var(--status-err-bg); }
 .status-chip:hover { background: var(--hover-bg); }
-.status-chip.active { background: #1c2740; }
+.status-chip.active { background: var(--active-bg); }
 .proto-pills { display: flex; gap: 8px; flex-wrap: wrap; flex: 1; }
 .pill {
   display: inline-flex; align-items: center; gap: 6px;
@@ -113,7 +212,7 @@ body {
   transition: background 0.12s ease, color 0.12s ease;
 }
 .pill:hover { background: var(--hover-bg); color: var(--text); }
-.pill.active { background: #1c2740; color: var(--text); }
+.pill.active { background: var(--active-bg); color: var(--text); }
 .pill b { color: var(--text); }
 .pill .dot, .conn-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
 .conn { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-dim); }
@@ -121,8 +220,8 @@ body {
 .conn.on .conn-dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
 .sparkline { flex-shrink: 0; opacity: 0.9; }
 .health-warn {
-  font-size: 11px; color: var(--warn); border: 1px solid rgba(255, 180, 84, 0.35);
-  background: rgba(255, 180, 84, 0.12); border-radius: 20px; padding: 2px 10px; cursor: help;
+  font-size: 11px; color: var(--status-warn); border: 1px solid var(--status-warn-border);
+  background: var(--status-warn-bg); border-radius: 20px; padding: 2px 10px; cursor: help;
 }
 
 /* ---------- filter bar ---------- */
@@ -133,7 +232,7 @@ body {
   background: var(--bg-3); border: 1px solid var(--border); border-radius: 8px;
   padding: 4px 10px;
 }
-.filter-form:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(74, 168, 255, 0.15); }
+.filter-form:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent); }
 .filter-prompt { color: var(--accent); font-family: var(--mono); font-weight: 700; }
 .filter-input {
   flex: 1; background: transparent; border: none; outline: none;
@@ -141,7 +240,7 @@ body {
 }
 .filter-input::placeholder { color: var(--text-faint); }
 .apply-btn {
-  background: var(--accent); color: #041322; border: none; border-radius: 6px;
+  background: var(--accent); color: var(--on-accent); border: none; border-radius: 6px;
   padding: 6px 14px; font-weight: 600; cursor: pointer;
 }
 .apply-btn:hover { filter: brightness(1.1); }
@@ -154,7 +253,7 @@ body {
 .suggest {
   position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 20;
   background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--shadow-color) 35%, transparent);
   max-height: 240px; overflow-y: auto; padding: 4px;
 }
 .suggest-item {
@@ -163,7 +262,7 @@ body {
   font-family: var(--mono); font-size: 12px; color: var(--text);
 }
 .suggest-item:hover { background: var(--suggest-hover-bg); }
-.suggest-item.active { background: rgba(74, 168, 255, 0.16); box-shadow: inset 2px 0 0 var(--accent); }
+.suggest-item.active { background: color-mix(in srgb, var(--accent) 16%, var(--panel)); box-shadow: inset 2px 0 0 var(--accent); }
 .suggest-item.suggest-hint { cursor: default; color: var(--text-faint); font-style: italic; font-family: var(--sans); }
 .suggest-item.suggest-hint:hover { background: transparent; }
 .suggest-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -176,8 +275,8 @@ body {
 
 .filter-error {
   margin-top: 8px; padding: 6px 10px; border-radius: 6px; font-size: 12px;
-  font-family: var(--mono); color: var(--err); background: rgba(255, 107, 107, 0.1);
-  border: 1px solid rgba(255, 107, 107, 0.3);
+  font-family: var(--mono); color: var(--status-err); background: color-mix(in srgb, var(--err) 10%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--err) 30%, transparent);
 }
 .saved-views { position: relative; }
 .saved-views-menu {
@@ -194,25 +293,62 @@ body {
 .history-notice { padding: 8px 18px; border-bottom: 1px solid var(--border); border-left: 3px solid var(--warn); }
 .filter-actions { display: flex; align-items: center; gap: 10px; margin-top: 9px; }
 .count { color: var(--text-faint); font-family: var(--mono); font-size: 11px; margin-right: auto; }
+/* Shared button primitive. `.toggle` remains the stable public class used by
+   the existing views and tests; new call sites can use the explicit `.btn`
+   alias and semantic modifiers without changing those call sites. */
+.btn,
 .toggle {
   background: var(--bg-3); border: 1px solid var(--border); color: var(--text-dim);
   border-radius: 6px; padding: 5px 11px; cursor: pointer; font-size: 12px;
 }
-.toggle:hover { color: var(--text); border-color: #33405a; }
-.toggle.active { color: var(--warn); border-color: var(--warn); }
-.capture-session { display: flex; align-items: center; gap: 6px; font-size: 11px; white-space: nowrap; }
-.capture-session select { background: var(--bg-3); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 4px; }
+.btn:hover,
+.toggle:hover { color: var(--text); border-color: var(--control-hover-border); }
+.btn.active,
+.toggle.active { color: var(--status-warn); border-color: var(--status-warn); }
+.btn--primary {
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent);
+}
+.btn--primary:hover { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.btn--danger { color: var(--status-err); border-color: var(--status-err-border); }
+.btn--ghost { background: transparent; }
+.btn--sm { padding: 3px 8px; font-size: 11px; }
+.btn--md { padding: 5px 11px; font-size: 12px; }
+
+/* Shared observation primitives. These deliberately stay neutral: status
+   colours only appear when the content describes a real warning or error. */
+.notice {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 8px 12px; border: 1px solid var(--border); border-left-width: 3px; border-radius: 6px;
+  background: var(--bg-2); color: var(--text-dim); font-size: 12px; line-height: 1.45;
+}
+.notice > :first-child { margin-top: 0; }
+.notice > :last-child { margin-bottom: 0; }
+.notice--info { border-left-color: var(--accent); }
+.notice--warn { border-left-color: var(--status-warn); background: var(--status-warn-bg); color: var(--status-warn); }
+.notice--err { border-left-color: var(--status-err); background: var(--status-err-bg); color: var(--status-err); }
+.empty-state {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  padding: 28px 20px; color: var(--text-dim); text-align: center;
+}
+.empty-state-title { margin: 0; color: var(--text); font-size: 13px; font-weight: 600; }
+.empty-state-description { margin: 0; max-width: 52ch; font-size: 12px; }
+.empty-state-action { margin-top: 6px; }
 .capture-state { text-transform: capitalize; color: var(--text-dim); }
 .capture-state.running { color: var(--ok); }.capture-state.starting,.capture-state.stopping { color: var(--warn); }
 .capture-detail,.capture-error { color: var(--text-faint); }.capture-error { color: var(--err); }
+/* Segmented control primitive. The current view and time switches keep their
+   `.view-switch` class; `.segmented` is the reusable alias for new navigation
+   or compact option groups. */
+.segmented,
 .view-switch { display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.segmented button,
 .view-switch button {
   background: var(--bg-3); border: none; color: var(--text-dim);
   padding: 5px 14px; cursor: pointer; font-size: 12px;
 }
-.view-switch button.active { background: var(--accent); color: #041322; font-weight: 600; }
+.segmented button.active,
+.view-switch button.active { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 
-.examples { display: flex; gap: 7px; margin-top: 9px; flex-wrap: wrap; }
 .chip {
   background: var(--chip-bg); border: 1px solid var(--border); color: var(--text-dim);
   border-radius: 5px; padding: 3px 9px; font-family: var(--mono); font-size: 11px; cursor: pointer;
@@ -231,7 +367,7 @@ body {
 .timeline-tooltip {
   position: absolute; pointer-events: none; z-index: 10; max-width: 200px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-  padding: 8px 10px; font-size: 11px; color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  padding: 8px 10px; font-size: 11px; color: var(--text); box-shadow: 0 8px 24px color-mix(in srgb, var(--shadow-color) 40%, transparent);
 }
 .timeline-tooltip .tt-title { font-weight: 700; margin-bottom: 4px; font-family: var(--mono); }
 .timeline-tooltip .tt-row { display: flex; justify-content: space-between; gap: 12px; color: var(--text-dim); }
@@ -245,9 +381,9 @@ body {
 .table-wrap-outer { flex: 1; overflow: hidden; display: flex; flex-direction: column; min-width: 0; position: relative; }
 .new-entries-pill {
   position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 4;
-  background: var(--accent); color: #fff; border: none; border-radius: 999px;
+  background: var(--accent); color: var(--on-accent); border: none; border-radius: 999px;
   padding: 5px 14px; font-size: 12px; font-weight: 600; cursor: pointer;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--shadow-color) 35%, transparent);
 }
 .new-entries-pill:hover { filter: brightness(1.1); }
 .table-toolbar {
@@ -287,13 +423,14 @@ table.traffic thead th {
 table.traffic thead th[aria-sort] { color: var(--accent); }
 .sort-arrow { font-size: 9px; }
 .row {
-  cursor: pointer; border-bottom: 1px solid #1a2030;
+  cursor: pointer; border-bottom: 1px solid var(--row-border);
 }
 .row:hover { background: var(--row-hover-bg); }
 .row.sel { background: var(--row-sel-bg); box-shadow: inset 3px 0 0 var(--accent); }
 .row td { padding: 6px 12px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .col-proto { width: 62px; }
 .col-status { width: 66px; }
+.grpc-status { display: block; font-size: 10px; line-height: 11px; }
 .col-src, .col-dst { color: var(--text-dim); }
 .col-lat { width: 74px; color: var(--text-dim); text-align: right; }
 .col-time { width: 118px; color: var(--text-faint); }
@@ -309,7 +446,7 @@ table.traffic thead th[aria-sort] { color: var(--accent); }
 .col-picker-menu {
   position: absolute; top: calc(100% + 4px); left: 0; z-index: 20;
   background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); padding: 6px; min-width: 140px;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--shadow-color) 35%, transparent); padding: 6px; min-width: 140px;
 }
 .col-picker-item {
   display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px;
@@ -324,7 +461,7 @@ table.traffic thead th[aria-sort] { color: var(--accent); }
   width: min(620px, calc(100% - 24px)); padding: 0;
   color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
 }
-.finding-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.finding-dialog::backdrop { background: color-mix(in srgb, var(--overlay-color) 55%, transparent); }
 .finding-dialog h2 { margin: 0; }
 .finding-preview { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 16px; }
 .finding-actions { display: flex; align-items: center; gap: 8px; padding: 0 16px 16px; }
@@ -348,13 +485,13 @@ table.compare-meta th { text-align: left; font-size: 10px; text-transform: upper
 table.compare-meta .diff-row .kv-v { color: var(--warn); }
 .compare-diff { max-height: none; }
 .diff-line { white-space: pre-wrap; word-break: break-all; }
-.diff-line.diff-add { background: rgba(55, 201, 139, 0.14); color: var(--ok); }
-.diff-line.diff-del { background: rgba(255, 107, 107, 0.14); color: var(--err); }
+.diff-line.diff-add { background: color-mix(in srgb, var(--ok) 14%, var(--panel)); color: var(--status-ok); }
+.diff-line.diff-del { background: color-mix(in srgb, var(--err) 14%, var(--panel)); color: var(--status-err); }
 .compare-body-plain { display: flex; gap: 12px; }
 .compare-body-plain pre.body { flex: 1; }
 
 .proto-badge {
-  display: inline-block; color: #05101d; font-weight: 700; font-size: 10px;
+  display: inline-block; color: var(--on-proto); font-weight: 700; font-size: 10px;
   text-transform: uppercase; padding: 2px 7px; border-radius: 4px; letter-spacing: 0.4px;
 }
 .proto-badge.big { font-size: 12px; padding: 4px 10px; }
@@ -367,7 +504,7 @@ table.compare-meta .diff-row .kv-v { color: var(--warn); }
   padding: 1px 3px; border: 1px solid var(--border);
   border-radius: 4px; color: var(--warn); font: 10px var(--mono);
 }
-.row.st-error { background: rgba(255, 107, 107, 0.05); }
+.row.st-error { background: color-mix(in srgb, var(--err) 5%, var(--panel)); }
 
 /* ---------- detail ---------- */
 .detail {
@@ -423,7 +560,7 @@ pre.body {
 pre.body .jk { color: var(--accent); }
 pre.body .js { color: var(--ok); }
 pre.body .jn { color: var(--warn); }
-pre.body .jb, pre.body .jz { color: #b07cff; }
+pre.body .jb, pre.body .jz { color: var(--json-boolean); }
 pre.hex {
   background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
   padding: 10px; font-family: var(--mono); font-size: 11px; line-height: 1.45;
@@ -444,7 +581,7 @@ pre.hex {
 .chip.trunc {
   display: inline-block; margin-left: 8px; padding: 1px 6px; border-radius: 4px;
   font-size: 9px; text-transform: uppercase; letter-spacing: 0.4px;
-  background: rgba(255, 176, 32, 0.16); color: var(--warn); border: 1px solid rgba(255, 176, 32, 0.3);
+  background: var(--status-warn-bg); color: var(--status-warn); border: 1px solid var(--status-warn-border);
 }
 ol.arglist { margin: 4px 0 0; padding-left: 22px; font-size: 12px; color: var(--text); }
 ol.arglist li { padding: 1px 0; word-break: break-all; }
@@ -480,12 +617,12 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 .map-node { cursor: pointer; }
 .map-node circle { transition: stroke-width 0.15s; }
 .map-node:hover circle { stroke-width: 4; }
-.map-empty, .map-wrap:empty { margin: auto; color: var(--text-faint); font-style: italic; }
-.map-empty { display: flex; align-items: center; justify-content: center; width: 100%; }
+.map-wrap:empty { margin: auto; color: var(--text-faint); font-style: italic; }
+.map-empty { margin: auto; display: flex; align-items: center; justify-content: center; width: 100%; }
 .map-tooltip {
   position: absolute; pointer-events: none; z-index: 10; max-width: 240px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-  padding: 8px 10px; font-size: 11px; color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  padding: 8px 10px; font-size: 11px; color: var(--text); box-shadow: 0 8px 24px color-mix(in srgb, var(--shadow-color) 40%, transparent);
 }
 .map-tooltip .tt-title { font-weight: 700; margin-bottom: 4px; font-family: var(--mono); }
 .map-tooltip .tt-row { display: flex; justify-content: space-between; gap: 12px; color: var(--text-dim); }
@@ -532,6 +669,10 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+.segmented button:focus-visible,
+.view-switch button:focus-visible { outline-offset: -2px; }
+.segmented button.active:focus-visible,
+.view-switch button.active:focus-visible { outline-color: var(--on-accent); }
 .map-node:focus-visible { outline: none; }
 .map-node:focus-visible circle { stroke-width: 4; }
 
@@ -564,7 +705,9 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 }
 
 /* Top view (UI-7): top-talkers table over /api/summary. */
-.top-view { flex: 1; overflow: auto; padding: 12px 16px; }
+.top-view { flex: 1; overflow: auto; padding: 0 16px 12px; }
+/* Top spacing scrolls away with content so sticky table headers meet the scrollport edge. */
+.top-view::before { content: ""; display: block; height: 12px; }
 .top-controls { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
 .top-total { color: var(--text-dim); font-size: 12px; }
 .top-table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -576,6 +719,9 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 .th-sort:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .top-row { cursor: pointer; }
 .top-row:hover { background: var(--row-hover-bg); }
+/* Denied policies get the same error signal as status chips instead of
+   rendering identically to allowed rows. */
+.top-row.policy-denied { box-shadow: inset 3px 0 0 var(--status-err); }
 .top-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .top-key { font-family: var(--mono, monospace); }
 .top-table td.has-err { color: var(--err); }
@@ -613,8 +759,8 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 
 /* Cilium policies view + verdict panel */
 .hubble-state { font-size: 12px; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--border); color: var(--text-dim); }
-.hubble-state.on { color: #2ecc71; border-color: #2ecc71; }
-.hubble-state.err { color: #ff6b6b; border-color: #ff6b6b; }
+.hubble-state.on { color: var(--status-ok); border-color: var(--status-ok-border); background: var(--status-ok-bg); }
+.hubble-state.err { color: var(--status-err); border-color: var(--status-err-border); background: var(--status-err-bg); }
 .policies-error { display: block; margin-bottom: 8px; }
 .policy-selector { color: var(--text-dim); font-size: 12px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .policy-kind { color: var(--text-dim); font-size: 11px; }
@@ -718,13 +864,13 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 .namespace-matrix caption { text-align: left; padding: 0.5rem; }
 .namespace-matrix th, .namespace-matrix td { white-space: nowrap; }
 .namespace-cell { display: block; margin: 2px 0; border: 1px solid transparent; border-radius: 4px; padding: 0.2rem 0.4rem; color: inherit; cursor: pointer; }
-.namespace-cell.direct { --flow-color: #3b82f6; }
-.namespace-cell.ingress { --flow-color: #a855f7; }
+.namespace-cell.direct { --flow-color: var(--flow-direct); }
+.namespace-cell.ingress { --flow-color: var(--flow-ingress); }
 .namespace-cell.depth-1 { background: color-mix(in srgb, var(--flow-color) 12%, transparent); }
 .namespace-cell.depth-2 { background: color-mix(in srgb, var(--flow-color) 23%, transparent); }
 .namespace-cell.depth-3 { background: color-mix(in srgb, var(--flow-color) 35%, transparent); }
-.namespace-cell.unexpected { border-color: #d97706; }
-.namespace-unexpected > td:first-child { border-inline-start: 3px solid #d97706; }
+.namespace-cell.unexpected { border-color: var(--flow-unexpected); }
+.namespace-unexpected > td:first-child { border-inline-start: 3px solid var(--flow-unexpected); }
 
 .baseline-form,
 .failure-examples {
@@ -756,3 +902,55 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 }
 .explain-error h3 { font-size: 13px; margin: 12px 0 4px; }
 .explain-error p { font-size: 12px; margin: 6px 0; }
+
+/* ---------- global keyboard focus (audit plan L1) ---------- */
+/* The per-component :focus-visible rules above predate this; the `:where`
+   rule below is the safety net so every focusable element (including new
+   call sites and native <details>/<summary>) always shows a visible ring.
+   Zero specificity: component refinements can still override it. */
+:where(button, a[href], input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* ---------- shared disclosure styling (audit plan L2) ---------- */
+/* Bare <details>/<summary> (ExplainConnection, CaptureCoverageSummary,
+   NamespacesView inventory) previously rendered with default UA styling. */
+details:not(.saved-views) > summary {
+  cursor: pointer;
+  color: var(--text-dim);
+  font-size: 12px;
+  list-style: none;
+}
+details:not(.saved-views) > summary::-webkit-details-marker { display: none; }
+details:not(.saved-views) > summary::before {
+  content: "▸ ";
+  color: var(--text-faint);
+}
+details:not(.saved-views)[open] > summary::before { content: "▾ "; }
+details:not(.saved-views) > summary:hover { color: var(--text); }
+
+/* Trace row in the entry detail: reads as one connected unit with the
+   "Open whole trace" action inline rather than a floating orphan. */
+.detail-trace { align-items: center; }
+.detail-trace .toggle { margin-left: auto; }
+
+/* Range-bar label (live range description) sits next to the preset switch
+   and needs the same subdued treatment as the map-toolbar labels. */
+.range-bar .label {
+  font-size: 11px;
+  color: var(--text-faint);
+  font-family: var(--mono);
+}
+
+/* ---------- prefers-reduced-motion (audit plan L1) ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

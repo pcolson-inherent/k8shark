@@ -216,3 +216,17 @@ func TestTargetedWorkerFramesKeepCompactRevisionsAndRejectOldGeneration(t *testi
 		t.Fatal("retained entries did not match admitted generations")
 	}
 }
+
+func TestCaptureTargetPreviewCountsDistinctEligiblePods(t *testing.T) {
+	s := New(discardLogger(), Options{CaptureNamespaces: []string{"orders"}, CapturePodSelector: "app=web"})
+	if target := s.scope.preview(); target.PodSelector != "app=web" || target.EligiblePods != nil {
+		t.Fatalf("unexpected preview before inventory: %+v", target)
+	}
+	s.scope.publish(map[netip.Addr]string{
+		netip.MustParseAddr("192.0.2.1"):   "pod-uid",
+		netip.MustParseAddr("2001:db8::1"): "pod-uid",
+	}, time.Now())
+	if target := s.scope.preview(); target.EligiblePods == nil || *target.EligiblePods != 1 {
+		t.Fatalf("expected one eligible pod: %+v", target)
+	}
+}
