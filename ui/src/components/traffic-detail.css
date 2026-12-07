@@ -1,0 +1,136 @@
+/* Dedicated sheet for the traffic table and the entry detail / compare
+ * components (TrafficTable, EntryDetail, CompareView).
+ *
+ * main.tsx imports App — and therefore these components' CSS — before
+ * styles.css, so this sheet is bundled BEFORE the global one and equal
+ * specificity loses the cascade. Every override here therefore uses a
+ * higher specificity than the styles.css rule it beats, or !important
+ * where the competing declaration is inline (the persisted detail-panel
+ * width). Follow the navigation.css pattern when adding rules. */
+
+/* ---------- traffic table ---------- */
+
+/* Documents the ROW_HEIGHT ↔ CSS coupling: TrafficTable.tsx's virtualizer
+ * measures rows at 29px. Keep both sides in sync — the scroll-compensation
+ * math depends on it. */
+table.traffic {
+  --row-h: 29px;
+}
+.row td {
+  height: var(--row-h, 29px);
+}
+/* The gRPC status rides beside the HTTP status on one line instead of
+ * forcing a second row line (styles.css .grpc-status is display:block). */
+table.traffic .grpc-status {
+  display: inline;
+  margin-left: 5px;
+}
+/* Numeric columns stay aligned while the live stream re-renders them. */
+.row .col-lat,
+.row .col-time,
+.row .col-bytes,
+.row .col-packets {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- column picker menu ---------- */
+
+.col-picker-item {
+  user-select: none;
+}
+/* Check indicator for the menuitemcheckbox pattern — a fixed-width slot
+  (empty when unchecked) keeps the labels aligned. */
+.col-picker-item::before {
+  content: "";
+  width: 1em;
+  text-align: center;
+  flex-shrink: 0;
+}
+.col-picker-item[aria-checked="true"]::before {
+  content: "✓";
+  color: var(--accent);
+  font-weight: 700;
+}
+
+/* ---------- entry detail ---------- */
+
+/* Visual sentence case on the tabs without relabelling the DOM: the tab
+ * names stay lowercase for tests and screen readers, CSS only restyles.
+ * (0,2,0) beats styles.css's .tab uppercase. */
+.detail .tab {
+  text-transform: capitalize;
+  letter-spacing: 0.3px;
+}
+.detail-head .code {
+  flex-shrink: 0;
+}
+/* At 320px the badge, code, latency and actions would squeeze the title to
+ * nothing; let the actions wrap to a second line instead. (0,2,0) so it
+ * beats styles.css's .detail-head. */
+aside.detail > .detail-head {
+  flex-wrap: wrap;
+}
+.detail-head .detail-title {
+  min-width: 8ch;
+}
+.detail-lat {
+  color: var(--text-dim);
+  font-size: 11px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+/* ---------- compare view ---------- */
+
+/* Request summary under each A·/B· header cell — th cells are uppercase
+ * 10px, the sub line goes back to normal case/weight and truncates. */
+.compare-meta th .compare-sub {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+
+/* ---------- responsive ---------- */
+
+@media (max-width: 860px) {
+  /* Beats the inline style={{ width }} from the persisted-panel-width hook —
+   * the global sheet's stacked layout can't (and must not try to), this can. */
+  .detail {
+    width: 100% !important;
+  }
+  /* The drag handle is meaningless once the panel stacks under the list. */
+  .detail-resize {
+    display: none;
+  }
+}
+@media (max-width: 600px) {
+  /* Full-screen overlay: the sticky detail-head keeps the ✕ close button as
+   * the way back to the list. No <dialog> swap — the focus/width props are
+   * part of the component contract. (0,3,0) beats styles.css's .detail
+   * (position: relative) and its ≤860px .detail (max-height: 50vh,
+   * border-top), which load after this sheet. */
+  .main.split > .detail {
+    position: fixed;
+    inset: 0;
+    width: 100% !important;
+    max-height: none;
+    height: 100dvh;
+    z-index: 40;
+    border: none;
+    border-radius: 0;
+  }
+}

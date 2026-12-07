@@ -35,6 +35,32 @@ describe("PoliciesView", () => {
     expect(screen.getByText("legacy")).toBeTruthy();
     expect(screen.queryByText("shop/allow-frontend")).toBeNull();
   });
+
+  it("reports a request failure and recovers on retry", async () => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(new Response("inventory request unavailable", { status: 503 }))
+      .mockResolvedValueOnce(Response.json(policies)));
+    render(<PoliciesView onApply={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("inventory request unavailable");
+    expect(screen.queryByText("Loading policies…")).not.toBeInTheDocument();
+    expect(screen.queryByText("0 policies")).not.toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("shop/allow-frontend")).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows only the explained empty state, without a header-only table, while loading or empty", async () => {
+    let answer!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { answer = resolve; })));
+    render(<PoliciesView onApply={vi.fn()} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading policies…");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+
+    answer(Response.json({ ...policies, policies: [] }));
+    expect(await screen.findByText("No matching policies")).toBeVisible();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
 });
 
 describe("EntryDetail cilium verdict", () => {

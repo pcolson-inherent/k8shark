@@ -16,6 +16,9 @@ import { effectiveFilter, trafficParams, type HistoricalRange } from "../query";
 import type { Entry } from "../types";
 import { usePollingJson } from "../usePollingJson";
 import { InvestigationStatus } from "./InvestigationStatus";
+import { EmptyState } from "./ui/EmptyState";
+import { LoadingState } from "./ui/LoadingState";
+import { Notice } from "./ui/Notice";
 
 // Bounded page of the most recent DNS entries in scope. The hub clamps limit
 // to the retention capacity; a full page is reported as partial coverage.
@@ -66,10 +69,12 @@ export function DnsView({ filter, range, onOpenEntry }: {
             {all.pods.map((name) => <option key={name} value={name}>{name}</option>)}
           </select>
         </label>
-        <span className="top-total" role="status">
-          {pod ? `${rows.length} of ${all.observations.length} DNS entries from ${pod}` : `${rows.length} DNS entries`}
-          {` · ${sequences.length} inferred sequence${sequences.length === 1 ? "" : "s"}`}
-        </span>
+        {data && (
+          <span className="top-total" role="status">
+            {pod ? `${rows.length} of ${all.observations.length} DNS entries from ${pod}` : `${rows.length} DNS entries`}
+            {` · ${sequences.length} inferred sequence${sequences.length === 1 ? "" : "s"}`}
+          </span>
+        )}
         <InvestigationStatus error={result?.error} updatedAt={result?.updatedAt} retry={retry} />
       </div>
       <p className="top-samples">
@@ -78,15 +83,17 @@ export function DnsView({ filter, range, onOpenEntry }: {
         timeout; a reply the worker stopped tracking is reported separately.
       </p>
       {capped && (
-        <p className="top-total" role="status">
+        <Notice role="status">
           Results are capped at the most recent {DNS_VIEW_LIMIT} DNS entries in scope — narrow the
           filter or time range to see more.
-        </p>
+        </Notice>
       )}
-      {!result && <p role="status">Loading DNS observations…</p>}
-      {data && data.length === 0 && <p role="status">No DNS traffic matches this scope.</p>}
+      {!result && <LoadingState label="Loading DNS observations…" />}
+      {data && data.length === 0 && (
+        <EmptyState title="No DNS observations" description="No DNS traffic matches this scope." />
+      )}
       {data && data.length > 0 && pod && rows.length === 0 && (
-        <p role="status">No DNS entries from {pod} in this sample.</p>
+        <EmptyState title="No observations for this pod" description={`No DNS entries from ${pod} in this sample.`} />
       )}
       {!!sequences.length && (
         <div className="dns-sequences" role="list" aria-label="Inferred DNS sequences">

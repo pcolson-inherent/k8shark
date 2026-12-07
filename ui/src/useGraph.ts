@@ -24,6 +24,7 @@ export function useGraph(focus: string, filter: string, range: HistoricalRange |
   const url = focus ? `/api/graph?${trafficParams(filter, range, { focus, rank, exactFocus: "true" })}` : "";
   const live = range === null;
   const [result, setResult] = useState<{ url: string; data?: GraphResponse; error?: boolean }>();
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!url) return;
@@ -48,7 +49,7 @@ export function useGraph(focus: string, filter: string, range: HistoricalRange |
       controller.abort();
       clearTimeout(timer);
     };
-  }, [url, live]);
+  }, [url, live, attempt]);
 
-  return result?.url === url ? result : undefined;
+  return { result: result?.url === url ? result : undefined, retry: () => setAttempt((previous) => previous + 1) };
 }

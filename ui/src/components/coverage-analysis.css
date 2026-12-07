@@ -1,0 +1,158 @@
+.analysis-loading {
+  display: grid;
+  gap: 4px;
+  margin-block: 8px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.analysis-notice-content {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Sticky headers only where .top-view itself scrolls the table: inside
+   .namespace-matrix (an overflow-x scroller) or .map-edges they would not stick. */
+.top-view > .top-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.top-view > .top-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+}
+
+:is(.top-view, .map-edges) .top-table td.has-err {
+  color: var(--status-err);
+}
+
+.timeline-tools {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.timeline-options { position: relative; }
+
+.timeline-options-panel {
+  position: absolute;
+  z-index: 4;
+  inset: calc(100% + 4px) 0 auto auto;
+  width: max-content;
+  max-width: calc(100vw - 36px);
+  padding: 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.timeline-options .timeline-range {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  justify-items: start;
+}
+
+.timeline-options .timeline-range label {
+  display: grid;
+  gap: 4px;
+}
+
+.timeline-axis-line { stroke: var(--text-faint); }
+.timeline-svg.timeline-svg--empty { cursor: default; height: 24px; }
+
+.timeline-empty {
+  padding: 4px 0;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.capture-coverage-summary { margin-block: 4px 10px; }
+
+.coverage-strip { margin-block: 4px 8px; }
+
+.coverage-track {
+  display: grid;
+  gap: 2px;
+  overflow: hidden;
+  padding-block: 2px;
+  background: var(--bg-3);
+}
+
+.coverage-lane {
+  position: relative;
+  height: 5px;
+}
+
+.coverage-mark {
+  position: absolute;
+  width: 2px;
+  height: 100%;
+  background: var(--coverage-state, var(--text-faint));
+}
+
+.coverage-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  list-style: none;
+  padding: 0;
+  margin: 4px 0 0;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.coverage-legend li::before {
+  content: "";
+  display: inline-block;
+  vertical-align: middle;
+  width: 4px;
+  height: 8px;
+  margin-inline-end: 4px;
+  background: var(--coverage-state, var(--text-faint));
+}
+
+.coverage-strip [data-state="reported_active"] { --coverage-state: var(--status-ok); }
+.coverage-strip [data-state="degraded"] { --coverage-state: var(--status-warn); }
+.coverage-strip [data-state="disconnected"] { --coverage-state: var(--status-err); }
+.coverage-strip [data-state="paused"] { --coverage-state: var(--accent); }
+.coverage-strip [data-state="not_reported_active"] { --coverage-state: var(--text); }
+.coverage-strip [data-state="no_telemetry"] { --coverage-state: var(--text-dim); }
+.coverage-strip [data-state="unavailable"] { --coverage-state: var(--status-err); }
+
+/* Hubble relay marks are outlined so they never read as worker capture. */
+.coverage-mark[data-source="hubble"] {
+  width: 4px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--coverage-state, var(--text-faint));
+}
+
+.coverage-legend li[data-source="hubble"]::before {
+  width: 6px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--text-dim);
+}
+
+.coverage-legend li[data-source="worker"]::before { background: var(--text-dim); }
+
+.coverage-report {
+  display: grid;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.coverage-report p, .coverage-report ul { margin: 0; }
+.coverage-report ul { padding-inline-start: 20px; }
+
+/* Loading placeholder rows (LoadingState). */
+.skeleton-row {
+  height: var(--row-h, 29px); border-bottom: 1px solid var(--row-border);
+  background: linear-gradient(90deg, var(--bg-2), var(--row-hover-bg), var(--bg-2));
+}

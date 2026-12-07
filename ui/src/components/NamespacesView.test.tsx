@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NamespacesView } from "./NamespacesView";
@@ -25,7 +25,10 @@ const data = {
 };
 
 describe("NamespacesView", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
   it("shows readiness, sorts edges, and pivots from the matrix with the current filter and time window", async () => {
     const fetcher = vi.fn<(input: string) => Promise<Response>>(async () => Response.json(data));
@@ -70,5 +73,44 @@ describe("NamespacesView", () => {
     expect(q.get("unexpectedOnly")).toBe("true");
     expect(q.has("since")).toBe(false);
     expect(q.has("until")).toBe(false);
+  });
+
+  it("keeps a failed refresh visible only in its original scope", async () => {
+    vi.useFakeTimers();
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(Response.json(data))
+      .mockResolvedValueOnce(new Response("namespace request unavailable", { status: 503 }))
+      .mockImplementation(() => new Promise(() => {}));
+    vi.stubGlobal("fetch", fetcher);
+    const onApply = vi.fn();
+    const { rerender } = render(<NamespacesView filter="" range={range} onApply={onApply} />);
+    await act(async () => {});
+    expect(screen.getByRole("table", { name: /Namespace edges/ })).toBeVisible();
+
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(screen.getByRole("alert")).toHaveTextContent("Stale results · refresh failed.");
+    expect(screen.getByRole("table", { name: /Namespace edges/ })).toBeVisible();
+
+    rerender(<NamespacesView filter="protocol == http" range={range} onApply={onApply} />);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: /Namespace edges/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Loading namespace flows…");
+  });
+
+  it("reports a request failure and retries the same scope", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response("namespace request unavailable", { status: 503 }));
+    vi.stubGlobal("fetch", fetcher);
+    render(<NamespacesView filter="protocol == http" range={range} onApply={vi.fn()} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("namespace request unavailable");
+    let answer!: (response: Response) => void;
+    fetcher.mockImplementationOnce(() => new Promise<Response>((resolve) => { answer = resolve; }));
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.getByRole("status")).toHaveTextContent("Loading namespace flows…");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    answer(Response.json(data));
+    expect(await screen.findByRole("table", { name: /Namespace edges/ })).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(fetcher.mock.calls[0][0]).toBe(fetcher.mock.calls[1][0]);
   });
 });
