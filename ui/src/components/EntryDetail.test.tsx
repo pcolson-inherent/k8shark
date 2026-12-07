@@ -2,6 +2,7 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { EntryDetail } from "./EntryDetail";
+import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 import type { Entry } from "../types";
 
 const httpEntry: Entry = {
@@ -291,6 +292,40 @@ describe("EntryDetail", () => {
     const { container } = render(<EntryDetail entry={httpEntry} onClose={vi.fn()} />);
     const panel = container.querySelector(".detail") as HTMLElement;
     expect(panel.style.width).toBe("320px");
+  });
+
+  // The head is the entry's compact identity: status and latency used to be
+  // two .detail-meta rows and now live as chips beside the proto badge.
+  it("shows status and latency as head chips, not duplicate meta rows", () => {
+    const { container } = render(<EntryDetail entry={httpEntry} onClose={vi.fn()} />);
+    const head = container.querySelector(".detail-head") as HTMLElement;
+    const meta = container.querySelector(".detail-meta") as HTMLElement;
+    expect(within(head).getByText("200")).toBeInTheDocument();
+    expect(within(head).getByText("42 ms")).toBeInTheDocument();
+    expect(within(meta).queryByText("200")).not.toBeInTheDocument();
+    expect(within(meta).queryByText("42 ms")).not.toBeInTheDocument();
+  });
+
+  it("groups the head actions (curl, Copy finding, close) together", () => {
+    const { container } = render(<EntryDetail entry={httpEntry} onClose={vi.fn()} />);
+    const actions = container.querySelector(".detail-actions") as HTMLElement;
+    expect(within(actions).getByRole("button", { name: /copy this request as a curl command/i })).toBeInTheDocument();
+    expect(within(actions).getByRole("button", { name: "Copy finding" })).toBeInTheDocument();
+    expect(within(actions).getByRole("button", { name: "close" })).toBeInTheDocument();
+  });
+
+  it("paints the head proto badge from the protocol palette with a neutral fallback", () => {
+    const { container, rerender } = render(<EntryDetail entry={httpEntry} onClose={vi.fn()} />);
+    const badge = container.querySelector(".proto-badge.big") as HTMLElement;
+    // The palette moved to CSS variables (theme tokens), so the contract is
+    // "the inline style references the protocol's var()"; jsdom's cssstyle
+    // can't round-trip var() through toHaveStyle, so compare the style
+    // attribute (same pattern as the table badge test).
+    expect(badge.getAttribute("style")).toContain(`background: ${PROTO_COLORS.http}`);
+    // A protocol a newer worker might emit but this front doesn't know a
+    // colour for — the only way to reach the fallback style.
+    rerender(<EntryDetail entry={{ ...httpEntry, protocol: "quic" as Entry["protocol"] }} onClose={vi.fn()} />);
+    expect(badge.getAttribute("style")).toContain(`background: ${UNKNOWN_PROTO_COLOR}`);
   });
 });
 

@@ -6,6 +6,8 @@ import { usePollingJson } from "../usePollingJson";
 import { BaselineControl, type Baseline } from "./BaselineControl";
 import { InvestigationStatus } from "./InvestigationStatus";
 import { ExplainConnection } from "./ExplainConnection";
+import { EmptyState } from "./ui/EmptyState";
+import { LoadingState } from "./ui/LoadingState";
 
 const RANKS = [
   { key: "count", label: "Count" },
@@ -63,15 +65,17 @@ export function FailuresView({ filter, range, onExamples }: {
         <InvestigationStatus error={result?.error} updatedAt={result?.updatedAt} retry={retry} />
       </div>
       {data && (
-        <p className="top-total" role="status">
+        <div className="top-total" role="status">
           {data.clusters.length}{data.truncated ? ` of ${data.totalClusters}` : ""} clusters · {data.scannedEntries} entries scanned
           {data.coverage.oldestRetained && data.coverage.newestRetained
             ? <> · Retained span {seenTime(data.coverage.oldestRetained)} – {seenTime(data.coverage.newestRetained)}</>
             : " · No retained traffic"}
-        </p>
+        </div>
       )}
-      {!result && <p role="status">Loading failure clusters…</p>}
-      {data && data.clusters.length === 0 && <p role="status">No failures match this scope.</p>}
+      {!result && <LoadingState label="Loading failure clusters…" />}
+      {data && data.clusters.length === 0 && (
+        <EmptyState title="No observed failures" description="No failures match this scope." />
+      )}
       {!!data?.clusters.length && (
         <table className="top-table">
           <thead>
@@ -104,7 +108,7 @@ export function FailuresView({ filter, range, onExamples }: {
                   <td>{cluster.protocol}</td>
                   <td>{[cluster.dstNamespace, cluster.dstWorkload].filter(Boolean).join("/") || "—"}</td>
                   <td>{cluster.status}{cluster.statusCode !== 0 ? ` · ${cluster.statusCode}` : ""}</td>
-                  <td className="num">{cluster.count}</td>
+                  <td className={cluster.status === "error" ? "num has-err" : "num"}>{cluster.count}</td>
                   <td className="num" title="Current count minus retained baseline count">
                     {baseline === null ? "—" : change > 0 ? `+${change}` : change}
                   </td>
