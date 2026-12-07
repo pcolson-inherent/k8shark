@@ -43,6 +43,7 @@ it("renders server metrics with signed deltas and sends Live lookback, grouping,
   ]);
   const coverage = screen.getByRole("group", { name: "Window coverage" });
   expect(coverage).toHaveTextContent(/Baseline .* full coverage/);
+  expect(coverage).toHaveTextContent("Retained entry coverage");
   expect(coverage).toHaveTextContent(/Current .* partial coverage/);
   expect(coverage).toHaveTextContent("1 of 24 groups");
   expect(Object.fromEntries(params())).toEqual({

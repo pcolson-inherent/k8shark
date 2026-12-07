@@ -146,6 +146,7 @@ it("offers a retry if Top has never loaded", async () => {
     .mockResolvedValueOnce(Response.json({ total: 7, totalGroups: 1, groups: [group("checkout", 7)] })));
   render(<TopView filter="" onApply={vi.fn()} />);
   expect(await screen.findByRole("alert")).toHaveTextContent("Request failed");
+  expect(screen.queryByText("0 groups · 0 entries")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   expect(await screen.findByText("checkout")).toBeInTheDocument();
 });

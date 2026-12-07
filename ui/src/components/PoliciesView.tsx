@@ -67,10 +67,12 @@ export function PoliciesView({ onApply }: { onApply: (clause: string) => void })
             </button>
           ))}
         </div>
-        <span className="top-total" aria-live="polite">
-          {rows.length} policies
-          {hubble?.enabled ? ` · ${hubble.flows} live verdicts` : ""}
-        </span>
+        {data && (
+          <span className="top-total" aria-live="polite">
+            {rows.length} policies
+            {hubble?.enabled ? ` · ${hubble.flows} live verdicts` : ""}
+          </span>
+        )}
         {hubble && <span
           className={`hubble-state ${!hubble.enabled ? "off" : hubble.connected ? "on" : "err"}`}
           title={hubble.error || hubble.relay || ""}

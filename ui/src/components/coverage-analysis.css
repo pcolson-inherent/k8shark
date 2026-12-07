@@ -13,20 +13,20 @@
   gap: 8px;
 }
 
-.top-view .top-table {
+:is(.top-view, .map-edges) .top-table {
   border-collapse: separate;
   border-spacing: 0;
   font-variant-numeric: tabular-nums;
 }
 
-.top-view .top-table thead {
+:is(.top-view, .map-edges) .top-table thead {
   position: sticky;
   top: 0;
   z-index: 1;
   background: var(--bg);
 }
 
-.top-view .top-table td.has-err {
+:is(.top-view, .map-edges) .top-table td.has-err {
   color: var(--status-err);
 }
 

@@ -43,6 +43,7 @@ describe("PoliciesView", () => {
     render(<PoliciesView onApply={vi.fn()} />);
     expect(await screen.findByRole("alert")).toHaveTextContent("inventory request unavailable");
     expect(screen.queryByText("Loading policies…")).not.toBeInTheDocument();
+    expect(screen.queryByText("0 policies")).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("shop/allow-frontend")).toBeVisible();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();

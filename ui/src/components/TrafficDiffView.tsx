@@ -109,6 +109,7 @@ export function TrafficDiffView({ filter, range, onPivot }: {
       {data && (
         <div className="top-controls top-total" aria-label="Window coverage" role="group">
           <span>{data.groups.length}{data.truncated ? ` of ${data.totalGroups}` : ""} groups</span>
+          <strong>Retained entry coverage</strong>
           <span>Baseline · {rangeLabel(data.windows.baseline)} · <span className="investigation-badge">{data.coverage.baseline} coverage</span></span>
           <span>Current · {rangeLabel(data.windows.current)} · <span className="investigation-badge">{data.coverage.current} coverage</span></span>
         </div>

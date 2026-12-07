@@ -69,10 +69,12 @@ export function DnsView({ filter, range, onOpenEntry }: {
             {all.pods.map((name) => <option key={name} value={name}>{name}</option>)}
           </select>
         </label>
-        <span className="top-total" role="status">
-          {pod ? `${rows.length} of ${all.observations.length} DNS entries from ${pod}` : `${rows.length} DNS entries`}
-          {` · ${sequences.length} inferred sequence${sequences.length === 1 ? "" : "s"}`}
-        </span>
+        {data && (
+          <span className="top-total" role="status">
+            {pod ? `${rows.length} of ${all.observations.length} DNS entries from ${pod}` : `${rows.length} DNS entries`}
+            {` · ${sequences.length} inferred sequence${sequences.length === 1 ? "" : "s"}`}
+          </span>
+        )}
         <InvestigationStatus error={result?.error} updatedAt={result?.updatedAt} retry={retry} />
       </div>
       <p className="top-samples">

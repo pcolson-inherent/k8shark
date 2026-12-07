@@ -80,10 +80,12 @@ export function TopView({
             onChange={(event) => setSampleInput(event.target.value)} />
         </label>
         {onSlowestRequests && <button type="button" className="toggle" onClick={onSlowestRequests}>Slowest requests</button>}
-        <span className="top-total" aria-live="polite">
-          {rows.length}{summary?.truncated ? ` of ${summary.totalGroups}` : ""} groups · {summary?.total ?? 0} entries
-          {summary && !rankedByHub && groups.length > 0 ? ` · ranked among the busiest ${groups.length}` : ""}
-        </span>
+        {summary && (
+          <span className="top-total" aria-live="polite">
+            {rows.length}{summary.truncated ? ` of ${summary.totalGroups}` : ""} groups · {summary.total} entries
+            {!rankedByHub && groups.length > 0 ? ` · ranked among the busiest ${groups.length}` : ""}
+          </span>
+        )}
         <InvestigationStatus error={result?.error} updatedAt={result?.updatedAt} retry={retry} />
       </div>
       <table className="top-table">

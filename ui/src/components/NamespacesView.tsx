@@ -53,7 +53,7 @@ const columns = [
   { label: "Last seen", value: (e: Edge) => Date.parse(e.lastSeen) },
 ];
 
-type Snapshot = { data: Flows; bounds: HistoricalRange | null };
+type Snapshot = { request: string; data?: Flows; updatedAt?: number; error?: string };
 
 export function NamespacesView({ filter, range, onApply }: {
   filter: string;
@@ -62,31 +62,30 @@ export function NamespacesView({ filter, range, onApply }: {
 }) {
   const [unexpectedOnly, setUnexpectedOnly] = useState(false);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [sort, setSort] = useState({ column: 4, descending: true });
 
+  const q = new URLSearchParams({ filter, unexpectedOnly: String(unexpectedOnly) });
+  if (range) {
+    q.set("since", range.since);
+    q.set("until", range.until);
+  }
+  const request = `/api/namespaces/flows?${q}`;
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
-      const q = new URLSearchParams({ filter, unexpectedOnly: String(unexpectedOnly) });
-      if (range) {
-        q.set("since", range.since);
-        q.set("until", range.until);
-      }
       try {
-        const response = await fetch(`/api/namespaces/flows?${q}`, { signal: controller.signal });
+        const response = await fetch(request, { signal: controller.signal });
         if (!response.ok) throw new Error(`Namespace flows: ${await response.text() || response.status}`);
         const data: Flows = await response.json();
         if (!controller.signal.aborted) {
-          setSnapshot({ data, bounds: range });
-          setError("");
+          setSnapshot({ request, data, updatedAt: Date.now() });
         }
       } catch (e) {
         if (!controller.signal.aborted) {
-          setSnapshot(null);
-          setError(e instanceof Error ? e.message : "Could not load namespace flows");
+          const error = e instanceof Error ? e.message : "Could not load namespace flows";
+          setSnapshot((previous) => previous?.request === request ? { ...previous, error } : { request, error });
         }
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(poll, 5000);
@@ -97,9 +96,10 @@ export function NamespacesView({ filter, range, onApply }: {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [filter, range, unexpectedOnly, attempt]);
+  }, [request, attempt]);
 
-  const data = snapshot?.data;
+  const result = snapshot?.request === request ? snapshot : null;
+  const { data, error, updatedAt } = result ?? {};
   const matrix = useMemo(() => {
     const cells = new Map<string, Edge[]>();
     const names = new Set<string>();
@@ -126,9 +126,9 @@ export function NamespacesView({ filter, range, onApply }: {
   }, [data, sort]);
 
   const pivot = (e: Edge) => {
-    const coverage = snapshot?.data.coverage;
+    const coverage = data?.coverage;
     if (!coverage?.retainedSince || !coverage.retainedUntil) return;
-    const bounds = snapshot?.bounds ?? {
+    const bounds = range ?? {
       since: coverage.retainedSince,
       until: new Date(Date.parse(coverage.retainedUntil) + 1).toISOString(),
     };
@@ -147,7 +147,8 @@ export function NamespacesView({ filter, range, onApply }: {
           </span>
         )}
       </div>
-      <InvestigationStatus error={!!error} message={error} retry={() => setAttempt((previous) => previous + 1)} />
+      <InvestigationStatus error={!!error} updatedAt={updatedAt} retry={() => setAttempt((previous) => previous + 1)}
+        message={data && error ? `Stale results · refresh failed. ${error}` : error} />
       {!data && !error && <LoadingState label="Loading namespace flows…" />}
       {data && !data.coverage.enabled && (
         <EmptyState title="Namespace isolation is off"
