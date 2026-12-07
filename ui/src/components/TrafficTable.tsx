@@ -301,6 +301,7 @@ export const TrafficTable = memo(function TrafficTable({
       (row ?? list)?.focus({ preventScroll: true });
     });
   }, [onCompare]);
+  // eslint-disable-next-line react-hooks/incompatible-library -- The table reads TanStack’s virtual rows directly on each render without memoizing its methods.
   const rowVirtualizer = useVirtualizer({
     count: displayEntries.length,
     getScrollElement: () => scrollRef.current,

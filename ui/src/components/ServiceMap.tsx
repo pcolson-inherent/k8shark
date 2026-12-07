@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Entry, Endpoint } from "../types";
 import type { HistoricalRange } from "../query";
 import { useGraph, type GraphRank } from "../useGraph";
@@ -43,9 +43,8 @@ const NODE_R = 22;
 // brand-new identity on every rAF flush from useHub. Keying the graph memo on
 // that array re-walked the whole window and reconciled every SVG element 60
 // times a second (~48k entry-iterations/s at the 800-entry default) — enough
-// to peg a core with the map view open. So the entries are held in a ref and
-// rebuilt on a slow tick instead; 2 Hz is still far quicker than anyone can
-// read a service graph.
+// to peg a core with the map view open. Sample the latest committed entries
+// on a slow tick and build the graph from that snapshot.
 const REBUILD_INTERVAL_MS = 500;
 
 function nodeId(ep: Endpoint): string {
@@ -163,30 +162,30 @@ export function ServiceMap({
   const [rank, setRank] = useState<GraphRank>("volume");
   const { result, retry } = useGraph(focus, filter, range, rank);
 
+  const liveOverview = !fixedRange && !focus;
+  const [liveEntries, setLiveEntries] = useState(entries);
+  const [wasLiveOverview, setWasLiveOverview] = useState(liveOverview);
+  if (liveOverview !== wasLiveOverview) {
+    setWasLiveOverview(liveOverview);
+    if (liveOverview) setLiveEntries(entries);
+  }
+
   const entriesRef = useRef(entries);
-  entriesRef.current = entries;
-  const builtFromRef = useRef<Entry[] | null>(null);
-  const [rebuildTick, setRebuildTick] = useState(0);
-
+  useLayoutEffect(() => { entriesRef.current = entries; }, [entries]);
   useEffect(() => {
-    if (fixedRange || focus) return;
-    const id = setInterval(() => {
-      if (entriesRef.current !== builtFromRef.current) setRebuildTick((t) => t + 1);
-    }, REBUILD_INTERVAL_MS);
+    if (!liveOverview) return;
+    const id = setInterval(() => setLiveEntries(entriesRef.current), REBUILD_INTERVAL_MS);
     return () => clearInterval(id);
-  }, [fixedRange, focus]);
+  }, [liveOverview]);
 
-  const snapshot = fixedRange && !focus ? entries : null;
+  const overviewEntries = focus ? null : fixedRange ? entries : liveEntries;
   const serverEdges = result?.data?.edges;
   const { nodes, edges, pos, maxCount } = useMemo(() => {
-    const edges = focus
-      ? (serverEdges ?? []).map(({ src, dst, count, errors, p95Ms }) => ({ from: src, to: dst, count, errors, p95Ms }))
-      : buildOverview(entriesRef.current, snapshot ? snapshot.length : windowSize);
-    builtFromRef.current = entriesRef.current;
+    const edges = overviewEntries
+      ? buildOverview(overviewEntries, fixedRange ? overviewEntries.length : windowSize)
+      : (serverEdges ?? []).map(({ src, dst, count, errors, p95Ms }) => ({ from: src, to: dst, count, errors, p95Ms }));
     return { edges, ...layoutGraph(edges, focus) };
-    // rebuildTick paces the aggregation of live entries.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rebuildTick, snapshot, windowSize, focus, serverEdges]);
+  }, [overviewEntries, fixedRange, windowSize, focus, serverEdges]);
 
   const nsList = useMemo(() => [...new Set(nodes.map((n) => n.ns))].sort(), [nodes]);
 
@@ -293,7 +292,11 @@ export function ServiceMap({
         <span className="label">window</span>
         <div className="view-switch">
           {WINDOW_OPTIONS.map((w) => (
-            <button key={w} className={windowSize === w ? "active" : ""} onClick={() => setWindowSize(w)}>
+            <button key={w} className={windowSize === w ? "active" : ""} onClick={() => {
+              if (w === windowSize) return;
+              setWindowSize(w);
+              setLiveEntries(entries);
+            }}>
               {w}
             </button>
           ))}

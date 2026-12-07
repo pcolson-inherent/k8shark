@@ -109,6 +109,7 @@ describe("ServiceMap", () => {
         ...first,
       ];
       rerender(<ServiceMap entries={withCache} />);
+      expect(screen.queryByText("cache.shop")).not.toBeInTheDocument();
 
       act(() => {
         vi.advanceTimersByTime(600);

@@ -258,6 +258,24 @@ describe("useHub", () => {
     expect(latest?.entries).toEqual([corrected]);
   });
 
+  it("reconnects with the current filter when the subscription changes during backoff", () => {
+    const first = FakeWebSocket.instances[0];
+    act(() => first.onclose?.());
+
+    const filter = "protocol == http";
+    act(() => root.render(<Harness filter={filter} />));
+    const filtered = FakeWebSocket.instances[1];
+    expect(new URL(filtered.url).searchParams.get("filter")).toBe(filter);
+
+    act(() => vi.advanceTimersByTime(2_000));
+    expect(FakeWebSocket.instances).toHaveLength(2);
+
+    act(() => filtered.onclose?.());
+    act(() => vi.advanceTimersByTime(3_000));
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    expect(FakeWebSocket.instances[2].url).toBe(filtered.url);
+  });
+
   it("upserts a correction in place, retracts rows, and keeps cleared rows cleared", () => {
     const ws = FakeWebSocket.instances[0];
     const at = (id: string, seq: number, rev?: number): Entry => ({ ...fakeEntry(id), seq, rev });

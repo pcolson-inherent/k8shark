@@ -80,6 +80,29 @@ describe("StatsHeader capture session", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/capture/session/stop", expect.objectContaining({ method: "POST" }));
   });
 
+  it("resets the stop confirmation when the popover closes or the session changes state", () => {
+    mockHub({});
+    const start = vi.fn();
+    const stop = vi.fn();
+    const header = (state: CaptureSession["state"]) => (
+      <StatsHeader stats={null} statsHistory={[]} connected
+        capture={{ session: { ...base, state }, error: "", start, stop }} />
+    );
+    const { rerender } = render(header("running"));
+    const trigger = screen.getByRole("button", { name: "running" });
+
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", { name: /stop capture/ }));
+    fireEvent.click(trigger);
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("button", { name: "confirm stop" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /stop capture/ }));
+    rerender(header("stopping"));
+    expect(screen.queryByRole("button", { name: "confirm stop" })).toBeNull();
+    expect(screen.getByRole("button", { name: /stop capture/ })).toBeDisabled();
+  });
+
   it("closes the popover on an outside click", async () => {
     mockHub({ ...base, state: "stopped" });
     const { container } = render(<HeaderWithCapture />);

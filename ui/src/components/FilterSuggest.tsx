@@ -30,26 +30,28 @@ export function useSuggestItems(
   byName: Map<string, FieldMeta>,
   lazyValues: (field: string, prefix: string) => Promise<FieldValue[]>
 ): { items: SuggestItem[]; hint?: string } {
-  const [asyncValues, setAsyncValues] = useState<FieldValue[] | null>(null);
+  const { kind, fieldName, prefix } = ctx;
+  const request = useMemo(() => {
+    if (kind !== "value" || !fieldName || !prefix || !byName.get(fieldName)?.values) return null;
+    return { fieldName, prefix, load: lazyValues };
+  }, [kind, fieldName, prefix, byName, lazyValues]);
+  const [result, setResult] = useState<{ request: NonNullable<typeof request>; values: FieldValue[] } | null>(null);
 
   useEffect(() => {
-    setAsyncValues(null);
-    if (ctx.kind !== "value" || !ctx.fieldName || !ctx.prefix) return;
-    const field = byName.get(ctx.fieldName);
-    if (!field || !field.values) return; // freetext/untracked: nothing to fetch
-
+    if (!request) return;
     let cancelled = false;
     const id = setTimeout(() => {
-      lazyValues(ctx.fieldName as string, ctx.prefix).then((vals) => {
-        if (!cancelled) setAsyncValues(vals);
+      request.load(request.fieldName, request.prefix).then((values) => {
+        if (!cancelled) setResult({ request, values });
       });
     }, VALUE_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       clearTimeout(id);
     };
-  }, [ctx.kind, ctx.fieldName, ctx.prefix, byName, lazyValues]);
+  }, [request]);
 
+  const asyncValues = result?.request === request ? result.values : null;
   return useMemo(() => buildItems(ctx, fields, byName, asyncValues), [ctx, fields, byName, asyncValues]);
 }
 

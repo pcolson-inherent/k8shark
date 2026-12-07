@@ -166,7 +166,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [noMoreHistory, setNoMoreHistory] = useState(false);
   const [statsHistory, setStatsHistory] = useState<StatsPoint[]>([]);
-  const [loadingRange, setLoadingRange] = useState(false);
+  const [loadingRange, setLoadingRange] = useState(useSnapshot);
   const [snapshotRequest, setSnapshotRequest] = useState(0);
   const [requestError, setRequestError] = useState<string | null>(null);
   const [olderError, setOlderError] = useState<string | null>(null);
@@ -189,7 +189,6 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
 
   const wsRef = useRef<WebSocket | null>(null);
   const pausedRef = useRef(paused);
-  pausedRef.current = paused;
   const restRef = useRef<AbortController | null>(null);
   const historyRef = useRef<AbortController | null>(null);
   const backoffRef = useRef(BACKOFF_BASE);
@@ -220,7 +219,11 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   // between frames, so in practice it isn't), which would only delay the
   // "showing latest N" note by a frame.
   const entriesLenRef = useRef(0);
-  entriesLenRef.current = entries.length;
+  const entriesLength = entries.length;
+  useLayoutEffect(() => {
+    pausedRef.current = paused;
+    entriesLenRef.current = entriesLength;
+  }, [paused, entriesLength]);
 
   const cancelScheduledFlush = useCallback(() => {
     if (frameRef.current === null) return;
@@ -229,11 +232,15 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     frameRef.current = null;
   }, []);
 
-  const resetEntries = useCallback(() => {
+  const resetBuffers = useCallback(() => {
     cancelScheduledFlush();
     bufRef.current.clear();
     correctionsRef.current.clear();
     bufTruncatedRef.current = false;
+    capRef.current = MAX_ENTRIES;
+  }, [cancelScheduledFlush]);
+
+  const resetEntryState = useCallback(() => {
     setEntries([]);
     setTruncated(false);
     setFilterError(null);
@@ -241,8 +248,20 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     setLoadingOlder(false);
     setRequestError(null);
     setOlderError(null);
-    capRef.current = MAX_ENTRIES;
-  }, [cancelScheduledFlush]);
+  }, []);
+
+  const resetEntries = useCallback(() => {
+    resetBuffers();
+    resetEntryState();
+  }, [resetBuffers, resetEntryState]);
+
+  const [previousQuery, setPreviousQuery] = useState({ filter, range, ranked, snapshotRequest });
+  if (filter !== previousQuery.filter || range !== previousQuery.range || ranked !== previousQuery.ranked ||
+      snapshotRequest !== previousQuery.snapshotRequest) {
+    setPreviousQuery({ filter, range, ranked, snapshotRequest });
+    resetEntryState();
+    setLoadingRange(useSnapshot);
+  }
 
   const scheduleFlush = useCallback(() => {
     if (frameRef.current !== null) return;
@@ -306,7 +325,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     setEntries((prev) => retractEntries(prev, retracted));
   }, []);
 
-  const connect = useCallback((filter: string) => {
+  const connect = useCallback(function connectSocket(filter: string) {
     wsRef.current?.close();
     setConnected(false);
     const ws = new WebSocket(wsURL(filter));
@@ -327,7 +346,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       const delay = backoffRef.current + Math.random() * BACKOFF_BASE;
       backoffRef.current = Math.min(backoffRef.current * BACKOFF_FACTOR, BACKOFF_MAX);
       setTimeout(() => {
-        if (wsRef.current === ws) connect(filter);
+        if (wsRef.current === ws) connectSocket(filter);
       }, delay);
     };
     ws.onmessage = (ev) => {
@@ -465,8 +484,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   useLayoutEffect(() => {
     const controller = new AbortController();
     restRef.current = controller;
-    resetEntries();
-    setLoadingRange(useSnapshot);
+    resetBuffers();
 
     if (useSnapshot) {
       const q = trafficParams(filter, range, ranked
@@ -485,7 +503,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     }
 
     return () => restRef.current?.abort();
-  }, [filter, range, ranked, snapshotRequest, useSnapshot, resetEntries]);
+  }, [filter, range, ranked, snapshotRequest, useSnapshot, resetBuffers]);
 
   const clear = useCallback(() => {
     restRef.current?.abort();

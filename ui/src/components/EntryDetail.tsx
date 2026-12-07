@@ -106,9 +106,12 @@ export function EntryDetail({
   const closeRef = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (focusOnOpen) closeRef.current?.focus(); }, [focusOnOpen, entry.id]);
 
-
-  // Reset to Overview when switching entries so we never land on a now-empty tab.
-  useEffect(() => setTab("overview"), [entry.id]);
+  // A new entry starts on Overview. A detail update to the same entry keeps the tab.
+  const [previousId, setPreviousId] = useState(entry.id);
+  if (entry.id !== previousId) {
+    setPreviousId(entry.id);
+    setTab("overview");
+  }
   const active = tabs.includes(tab) ? tab : "overview";
   const finding = findingId === entry.id ? findingText(entry, incidentLink("", entry.id).href) : "";
 
@@ -116,7 +119,7 @@ export function EntryDetail({
   // these are simple "select on move" tabs), Home/End jump to the ends.
   const onTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const idx = tabs.indexOf(active);
-    let next = -1;
+    let next: number;
     if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
     else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
     else if (e.key === "Home") next = 0;
