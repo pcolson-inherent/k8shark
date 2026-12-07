@@ -131,3 +131,9 @@
 
 .coverage-report p, .coverage-report ul { margin: 0; }
 .coverage-report ul { padding-inline-start: 20px; }
+
+/* Loading placeholder rows (LoadingState). */
+.skeleton-row {
+  height: var(--row-h, 29px); border-bottom: 1px solid var(--row-border);
+  background: linear-gradient(90deg, var(--bg-2), var(--row-hover-bg), var(--bg-2));
+}
