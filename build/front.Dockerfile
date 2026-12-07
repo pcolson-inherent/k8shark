@@ -1,6 +1,6 @@
 # k8shark front image — builds the React dashboard and serves it via nginx,
 # which reverse-proxies /api and /ws to the hub service.
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS build
+FROM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS build
 WORKDIR /ui
 COPY ui/package.json ui/package-lock.json* ./
 # The npm cache mount needs BuildKit (default builder since Docker 23, always
@@ -22,7 +22,10 @@ COPY --from=build /ui/dist /usr/share/nginx/html
 # The chart runs this container as the non-root `nginx` user (uid 101) with
 # all capabilities dropped, so it can't chown these at startup like the
 # stock image does when started as root — pre-own them at build time instead.
-RUN chown -R nginx:nginx /var/cache/nginx /etc/nginx/conf.d /run
+# Pull Alpine security fixes that land before a new nginx base image does
+# (e.g. brotli-libs CVE-2026-111497, fixed in 1.2.1-r0).
+RUN apk upgrade --no-cache && \
+    chown -R nginx:nginx /var/cache/nginx /etc/nginx/conf.d /run
 ENV HUB_HOST=k8shark-hub HUB_PORT=8898 HUB_SCHEME=http HUB_TOKEN="" HUB_CAPTURE_TOKEN=""
 ENV HUB_TLS_SERVER_NAME='$proxy_host' HUB_TLS_CA_FILE=/etc/ssl/certs/ca-certificates.crt
 EXPOSE 80
