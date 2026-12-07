@@ -6,6 +6,8 @@ import type { TrafficDiffGroup, TrafficDiffResponse, TrafficDiffWindows } from "
 import { usePollingJson } from "../usePollingJson";
 import { BaselineControl, type Baseline } from "./BaselineControl";
 import { InvestigationStatus } from "./InvestigationStatus";
+import { EmptyState } from "./ui/EmptyState";
+import { LoadingState } from "./ui/LoadingState";
 
 // Go's time.Duration stores signed 64-bit nanoseconds.
 const MAX_LOOKBACK_MINUTES = Math.floor(2 ** 63 / 60_000_000_000);
@@ -107,6 +109,7 @@ export function TrafficDiffView({ filter, range, onPivot }: {
       {data && (
         <div className="top-controls top-total" aria-label="Window coverage" role="group">
           <span>{data.groups.length}{data.truncated ? ` of ${data.totalGroups}` : ""} groups</span>
+          <strong>Retained entry coverage</strong>
           <span>Baseline · {rangeLabel(data.windows.baseline)} · <span className="investigation-badge">{data.coverage.baseline} coverage</span></span>
           <span>Current · {rangeLabel(data.windows.current)} · <span className="investigation-badge">{data.coverage.current} coverage</span></span>
         </div>
@@ -117,8 +120,10 @@ export function TrafficDiffView({ filter, range, onPivot }: {
           <CaptureCoverageSummary range={data.windows.current} label="Current capture coverage" />
         </>
       )}
-      {!result && <p role="status">Loading traffic comparison…</p>}
-      {data && data.groups.length === 0 && <p role="status">No groups meet the current filter and sample minimum.</p>}
+      {!result && <LoadingState label="Loading traffic comparison…" />}
+      {data && data.groups.length === 0 && (
+        <EmptyState title="No comparable groups" description="No groups meet the current filter and sample minimum." />
+      )}
       {!!data?.groups.length && (
         <table className="top-table traffic-diff-table">
           <colgroup />
@@ -154,7 +159,9 @@ export function TrafficDiffView({ filter, range, onPivot }: {
                   <Fragment key={metric.key}>
                     <td className="num">{data.coverage.baseline === "none" ? "—" : formatMetric(group.baseline[metric.key], metric)}</td>
                     <td className="num">{data.coverage.current === "none" ? "—" : formatMetric(group.current[metric.key], metric)}</td>
-                    <td className="num">{data.coverage.baseline === "none" || data.coverage.current === "none"
+                    <td className={metric.key === "errorRate" && group.delta.errorRate > 0 &&
+                      data.coverage.baseline !== "none" && data.coverage.current !== "none" ? "num has-err" : "num"}>
+                      {data.coverage.baseline === "none" || data.coverage.current === "none"
                       ? "—" : formatMetric(group.delta[metric.key], metric, true)}</td>
                   </Fragment>
                 ))}

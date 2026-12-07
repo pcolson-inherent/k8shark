@@ -11,13 +11,15 @@ import type { ReactNode } from "react";
  */
 export function Notice({
   tone = "info",
+  role = tone === "err" ? "alert" : undefined,
   children,
 }: {
   tone?: "info" | "warn" | "err";
+  role?: "status" | "alert";
   children: ReactNode;
 }) {
   return (
-    <div className={`notice notice--${tone}`} role={tone === "err" ? "alert" : undefined}>
+    <div className={`notice notice--${tone}`} role={role}>
       {children}
     </div>
   );
