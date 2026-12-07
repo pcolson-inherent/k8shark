@@ -1,10 +1,17 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach } from "vitest";
 import { cleanup } from "@testing-library/react";
+import { __resetLocaleForTests } from "./i18n";
 
 // Explicit rather than relying on @testing-library/react's auto-cleanup
 // detection, since this project doesn't enable vitest's `globals` option.
 afterEach(cleanup);
+
+// The i18n locale store is module-level state shared by every test in a file;
+// reset it to the English default after each test so a locale choice never
+// leaks sideways. (Imported here so the module also initialises <html lang>
+// before any component test runs.)
+afterEach(() => __resetLocaleForTests());
 
 // Recent Node versions ship their own experimental global `localStorage`
 // (throws without --localstorage-file) that shadows jsdom's real

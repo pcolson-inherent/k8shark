@@ -5,6 +5,8 @@ import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 import { Sparkline } from "./Sparkline";
 import { useTheme } from "../useTheme";
 import { useWorkers } from "../useWorkers";
+import { useI18n } from "../i18n";
+import { LanguageSwitcher } from "../i18n/LanguageSwitcher";
 import type { useCaptureSession } from "../useCaptureSession";
 
 const STATUS_ORDER = ["success", "warning", "error"] as const;
@@ -33,6 +35,8 @@ export const StatsHeader = memo(function StatsHeader({
   onStatusClick?: (status: string) => void;
   activeStatus?: string | null;
 }) {
+  const { locale, t, fmt } = useI18n();
+  const h = t.header;
   const { theme, toggleTheme } = useTheme();
   const { workers, setCapturePaused } = useWorkers();
   const { session, error: captureError, start, stop } = capture;
@@ -87,6 +91,8 @@ export const StatsHeader = memo(function StatsHeader({
   const connectedWorkers = workers.filter((w) => w.connected);
   const capturePaused = connectedWorkers.length > 0 && connectedWorkers.every((w) => w.capturePaused);
 
+  const nodes = h.connectedNodes(connectedWorkers.length, fmt.number(connectedWorkers.length));
+
   return (
     <header className="header">
       <div className="brand">
@@ -99,9 +105,9 @@ export const StatsHeader = memo(function StatsHeader({
           mutates anything — the mutations live in .header-capture. */}
       <div className="header-health">
         <div className="stat-group">
-          <Stat label="entries" value={stats ? fmt(stats.totalEntries) : "—"} />
-          <Stat label="entries/s" value={stats ? stats.entriesPerSec.toFixed(1) : "—"} />
-          <Stat label="workers" value={stats ? String(stats.workers) : "—"} />
+          <Stat label={h.entries} value={stats ? fmt.compact(stats.totalEntries) : "—"} />
+          <Stat label={h.entriesPerSecond} value={stats ? (locale === "en" ? stats.entriesPerSec.toFixed(1) : fmt.number(stats.entriesPerSec, 1)) : "—"} />
+          <Stat label={h.workers} value={stats ? fmt.number(stats.workers) : "—"} />
         </div>
 
         <Sparkline points={statsHistory} />
@@ -114,10 +120,10 @@ export const StatsHeader = memo(function StatsHeader({
                 type="button"
                 className={`status-chip st-${s}${activeStatus === s ? " active" : ""}`}
                 onClick={() => onStatusClick?.(s)}
-                title={`Filter: status == ${s}`}
+                title={h.filter(`status == ${s}`)}
                 aria-pressed={activeStatus === s}
               >
-                {fmt(stats.byStatus[s])} {s}
+                {fmt.compact(stats.byStatus[s])} {t.common.status[s] ?? s}
               </button>
             ))}
           </div>
@@ -134,11 +140,11 @@ export const StatsHeader = memo(function StatsHeader({
                   className={`pill${activeProto === p ? " active" : ""}`}
                   style={{ borderColor: PROTO_COLORS[p] ?? UNKNOWN_PROTO_COLOR }}
                   onClick={() => onProtoClick?.(p)}
-                  title={`Filter: protocol == ${p}`}
+                  title={h.filter(`protocol == ${p}`)}
                   aria-pressed={activeProto === p}
                 >
                   <span className="dot" style={{ background: PROTO_COLORS[p] ?? UNKNOWN_PROTO_COLOR }} />
-                  {p} <b>{fmt(n)}</b>
+                  {p} <b>{fmt.compact(n)}</b>
                 </button>
               ))}
         </div>
@@ -146,15 +152,15 @@ export const StatsHeader = memo(function StatsHeader({
         {!!stats?.broadcastDropped && (
           <span
             className="health-warn"
-            title={`${stats.broadcastDropped} entries dropped from live WebSocket delivery across dashboard clients since the hub started.`}
+            title={h.droppedDetails(fmt.number(stats.broadcastDropped))}
           >
-            ⚠ {fmt(stats.broadcastDropped)} dropped
+            ⚠ {h.dropped(fmt.compact(stats.broadcastDropped))}
           </span>
         )}
 
         <div className={`conn ${connected ? "on" : "off"}`} aria-live="polite">
           <span className="conn-dot" />
-          {connected ? "live" : "reconnecting…"}
+          {connected ? h.live : h.reconnecting}
         </div>
       </div>
 
@@ -174,46 +180,44 @@ export const StatsHeader = memo(function StatsHeader({
                 aria-haspopup="dialog"
                 aria-controls={popOpen ? "capture-session-popover" : undefined}
                 title={
-                  session.state === "stopped"
-                    ? "capture is off: no worker pod is scheduled on any node, and the hub stops re-listing cluster pods — open to start one"
-                    : "open the capture session controls"
+                  session.state === "stopped" ? h.captureOffOpenDetails : h.openCaptureControls
                 }
               >
                 <span className={`capture-state ${session.state}`} aria-live="polite">
-                  {session.state === "stopped" ? "capture off" : session.state}
+                  {h.captureState[session.state] ?? session.state}
                 </span>{" "}
                 <span aria-hidden="true">▾</span>
               </button>
               {popOpen && (
-                <div className="capture-pop-menu" id="capture-session-popover" role="dialog" aria-label="capture session">
+                <div className="capture-pop-menu" id="capture-session-popover" role="dialog" aria-label={h.captureSession}>
                   {session.state === "stopped" ? (
                     <>
                       <div className="capture-pop-row">
                         <CaptureTarget target={session.target} />
                       </div>
                       <div className="capture-pop-row">
-                        <select aria-label="capture duration" value={duration} onChange={(e) => setDuration(e.target.value)}>
+                        <select aria-label={h.captureDuration} value={duration} onChange={(e) => setDuration(e.target.value)}>
                           <option value={session.defaultDuration}>{session.defaultDuration}</option>
                           <option value="30m">30m</option>
                           <option value={session.maxDuration}>{session.maxDuration}</option>
                         </select>
-                        <button type="button" className="toggle" onClick={() => start(duration)}>start capture</button>
+                        <button type="button" className="toggle" onClick={() => start(duration)}>{h.startCapture}</button>
                       </div>
                     </>
                   ) : (
                     <>
                       <span
                         className="capture-detail"
-                        title={session.idleTimeout ? `stops on its own after ${session.idleTimeout} with no dashboard, API or MCP client` : undefined}
-                      >{session.readyWorkers}/{session.desiredWorkers} workers{session.expiresAt ? ` · ${remaining(session.expiresAt)} left` : ""}{session.idleTimeout ? ` · auto-off after ${session.idleTimeout} idle` : ""}</span>
+                        title={session.idleTimeout ? h.idleDetails(session.idleTimeout) : undefined}
+                      >{h.captureWorkers(fmt.number(session.readyWorkers), fmt.number(session.desiredWorkers))}{session.expiresAt ? ` · ${h.timeLeft(fmt.durationMinSec(secondsLeft(session.expiresAt)))}` : ""}{session.idleTimeout ? ` · ${h.autoOff(session.idleTimeout)}` : ""}</span>
                       {confirmStop ? (
                         <div className="capture-pop-row">
                           <button
                             type="button"
                             className="toggle confirm-stop"
                             onClick={() => { setConfirmStop(false); stop(); }}
-                          >confirm stop</button>
-                          <button type="button" className="toggle" onClick={() => setConfirmStop(false)}>cancel</button>
+                          >{h.confirmStop}</button>
+                          <button type="button" className="toggle" onClick={() => setConfirmStop(false)}>{h.cancel}</button>
                         </div>
                       ) : (
                         <button
@@ -221,15 +225,15 @@ export const StatsHeader = memo(function StatsHeader({
                           className="toggle active"
                           onClick={() => setConfirmStop(true)}
                           disabled={session.state === "stopping"}
-                          title="stop now: removes every worker pod (no CPU or memory used on the nodes)"
-                        >⏻ stop capture</button>
+                          title={h.stopDetails}
+                        >⏻ {h.stopCapture}</button>
                       )}
                     </>
                   )}
                 </div>
               )}
             </div>
-            {captureError && <span className="capture-error" title={captureError}>⚠ capture unavailable</span>}
+            {captureError && <span className="capture-error" title={captureError}>⚠ {h.captureUnavailable}</span>}
           </>
         ) : <button
           type="button"
@@ -238,23 +242,22 @@ export const StatsHeader = memo(function StatsHeader({
           disabled={connectedWorkers.length === 0}
           title={
             connectedWorkers.length === 0
-              ? "no workers connected"
-              : capturePaused
-                ? `resume capture on ${connectedWorkers.length === 1 ? "the connected node" : `all ${connectedWorkers.length} connected nodes`}`
-                : `pause capture on ${connectedWorkers.length === 1 ? "the connected node" : `all ${connectedWorkers.length} connected nodes`} — closes the packet socket, but the worker pods keep running; enable capture.onDemand in the Helm chart to remove them entirely`
+              ? h.noWorkers
+              : capturePaused ? h.resumeDetails(nodes) : h.pauseDetails(nodes)
           }
         >
-          {capturePaused ? "▶ resume capture" : "⏸ pause capture"}
+          {capturePaused ? `▶ ${h.resumeCapture}` : `⏸ ${h.pauseCapture}`}
         </button>}
       </div>
 
+      <LanguageSwitcher />
       <button
         type="button"
         className="icon-btn theme-toggle"
         onClick={toggleTheme}
         aria-pressed={theme === "dark"}
-        aria-label="dark mode"
-        title={theme === "dark" ? "switch to light mode" : "switch to dark mode"}
+        aria-label={h.darkModeLabel}
+        title={theme === "dark" ? h.lightMode : h.darkMode}
       >
         {theme === "dark" ? <SunIcon /> : <MoonIcon />}
       </button>
@@ -271,15 +274,9 @@ function Stat({ label, value }: { label: string; value: string }) {
   );
 }
 
-function fmt(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
-  if (n >= 1_000) return (n / 1_000).toFixed(1) + "k";
-  return String(n);
-}
-
-function remaining(expiresAt: string): string {
-  const seconds = Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 1_000));
-  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+// Whole seconds left before expiresAt, never negative.
+function secondsLeft(expiresAt: string): number {
+  return Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 1_000));
 }
 
 function SunIcon() {

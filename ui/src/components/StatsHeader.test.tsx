@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { LOCALE_STORAGE_KEY } from "../i18n";
 import { StatsHeader } from "./StatsHeader";
 import { useCaptureSession, type CaptureSession } from "../useCaptureSession";
 
@@ -32,6 +33,24 @@ describe("StatsHeader capture session", () => {
     fireEvent.click(trigger);
     expect(trigger).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("button", { name: "start capture" })).toBeTruthy();
+  });
+
+  it("switches the header to French and persists the choice", async () => {
+    mockHub({ ...base, state: "stopped", target: { namespaces: ["app"], eligiblePods: 1 } });
+    render(<HeaderWithCapture />);
+    // The capture target and start controls live in the session popover.
+    fireEvent.click(await screen.findByRole("button", { name: "capture off" }));
+
+    expect(await screen.findByText("Target: app · 1 eligible pods")).toBeVisible();
+    fireEvent.change(screen.getByRole("combobox", { name: "Language" }), { target: { value: "fr" } });
+
+    expect(screen.getByRole("combobox", { name: "Langue" })).toHaveValue("fr");
+    expect(screen.getByRole("combobox", { name: "durée de capture" })).toHaveValue("15m");
+    expect(screen.getByRole("button", { name: "démarrer la capture" })).toBeVisible();
+    expect(screen.getByText("Cible : app · 1 pod éligible")).toBeVisible();
+    expect(screen.getByText("en direct")).toBeVisible();
+    expect(screen.getByRole("button", { name: "capture arrêtée" })).toHaveAttribute("aria-expanded", "true");
+    expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBe("fr");
   });
 
   it("tells a running session when it will switch itself off", async () => {
