@@ -333,12 +333,6 @@ body {
 .empty-state-title { margin: 0; color: var(--text); font-size: 13px; font-weight: 600; }
 .empty-state-description { margin: 0; max-width: 52ch; font-size: 12px; }
 .empty-state-action { margin-top: 6px; }
-.skeleton-row {
-  height: var(--row-h, 29px); border-bottom: 1px solid var(--row-border);
-  background: linear-gradient(90deg, var(--bg-2), var(--row-hover-bg), var(--bg-2));
-}
-.capture-session { display: flex; align-items: center; gap: 6px; font-size: 11px; white-space: nowrap; }
-.capture-session select { background: var(--bg-3); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 4px; }
 .capture-state { text-transform: capitalize; color: var(--text-dim); }
 .capture-state.running { color: var(--ok); }.capture-state.starting,.capture-state.stopping { color: var(--warn); }
 .capture-detail,.capture-error { color: var(--text-faint); }.capture-error { color: var(--err); }
@@ -355,7 +349,6 @@ body {
 .segmented button.active,
 .view-switch button.active { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 
-.examples { display: flex; gap: 7px; margin-top: 9px; flex-wrap: wrap; }
 .chip {
   background: var(--chip-bg); border: 1px solid var(--border); color: var(--text-dim);
   border-radius: 5px; padding: 3px 9px; font-family: var(--mono); font-size: 11px; cursor: pointer;
@@ -437,7 +430,6 @@ table.traffic thead th[aria-sort] { color: var(--accent); }
 .row td { padding: 6px 12px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .col-proto { width: 62px; }
 .col-status { width: 66px; }
-.row td.col-status:has(.grpc-status) { padding-block: 2px; }
 .grpc-status { display: block; font-size: 10px; line-height: 11px; }
 .col-src, .col-dst { color: var(--text-dim); }
 .col-lat { width: 74px; color: var(--text-dim); text-align: right; }

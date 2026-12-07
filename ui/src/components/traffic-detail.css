@@ -11,8 +11,7 @@
 /* ---------- traffic table ---------- */
 
 /* Documents the ROW_HEIGHT ↔ CSS coupling: TrafficTable.tsx's virtualizer
- * measures rows at 29px, and styles.css's .skeleton-row reads this token
- * (with a 29px fallback). Keep both sides in sync — the scroll-compensation
+ * measures rows at 29px. Keep both sides in sync — the scroll-compensation
  * math depends on it. */
 table.traffic {
   --row-h: 29px;
@@ -65,6 +64,15 @@ table.traffic .grpc-status {
 .detail-head .code {
   flex-shrink: 0;
 }
+/* At 320px the badge, code, latency and actions would squeeze the title to
+ * nothing; let the actions wrap to a second line instead. (0,2,0) so it
+ * beats styles.css's .detail-head. */
+aside.detail > .detail-head {
+  flex-wrap: wrap;
+}
+.detail-head .detail-title {
+  min-width: 8ch;
+}
 .detail-lat {
   color: var(--text-dim);
   font-size: 11px;
@@ -112,8 +120,10 @@ table.traffic .grpc-status {
 @media (max-width: 600px) {
   /* Full-screen overlay: the sticky detail-head keeps the ✕ close button as
    * the way back to the list. No <dialog> swap — the focus/width props are
-   * part of the component contract. */
-  .detail {
+   * part of the component contract. (0,3,0) beats styles.css's .detail
+   * (position: relative) and its ≤860px .detail (max-height: 50vh,
+   * border-top), which load after this sheet. */
+  .main.split > .detail {
     position: fixed;
     inset: 0;
     width: 100% !important;

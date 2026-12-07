@@ -29,16 +29,12 @@
   letter-spacing: 0.5px;
   color: var(--text-faint);
 }
-/* Examples are <button>s styled to sit flush with the option rows above
-   them (.suggest-item supplies the row layout); reset the UA button chrome. */
-.filterbar .suggest-example {
-  width: 100%;
-  text-align: left;
-  background: transparent;
-  border: 0;
-  color: var(--text-dim);
-}
-.filterbar .suggest-example:hover { color: var(--text); }
+/* Examples are listbox options like the recent-filter rows above them
+   (.suggest-item supplies the row layout and the hover/active surfaces);
+   they only read a shade dimmer until hovered or highlighted. */
+.filterbar .suggest-example { color: var(--text-dim); }
+.filterbar .suggest-example:hover,
+.filterbar .suggest-example.active { color: var(--text); }
 
 /* ---------- header groups (L6) ---------- */
 .app > .header .header-health {
@@ -75,7 +71,9 @@
   background: var(--bg-3); color: var(--text);
   border: 1px solid var(--border); border-radius: 5px; padding: 4px;
 }
-.confirm-stop { color: var(--err); border-color: var(--err); }
+/* (0,3,0) beats styles.css' .toggle / .toggle:hover (0,1,0 / 0,2,0), which
+   load after this sheet. */
+.capture-pop-menu .toggle.confirm-stop { color: var(--err); border-color: var(--err); }
 
 /* Theme icon button (SVG instead of the emoji). */
 .theme-toggle svg { display: block; }
@@ -99,7 +97,10 @@
 /* ---------- responsive (L10) ---------- */
 @media (max-width: 860px) {
   .app > .header { flex-wrap: wrap; row-gap: 8px; }
-  .app > .header .header-health { gap: 14px; }
+  /* styles.css' phone rules (.proto-pills flex-basis:100% + order, .conn
+     margin-left:auto) now land inside .header-health: let it wrap so they
+     drop to their own line instead of overflowing the header. */
+  .app > .header .header-health { gap: 14px; flex-wrap: wrap; row-gap: 8px; }
   /* The action row wraps: live controls and saved/export stay on the first
      line, the 8-tab nav drops to its own scrollable line underneath. */
   .filterbar .filter-actions { flex-wrap: wrap; row-gap: 8px; }
