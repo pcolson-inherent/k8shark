@@ -87,8 +87,43 @@ describe("FilterBar", () => {
     // Examples live in the dropdown that an empty focused input opens
     // (audit plan L4), not in a permanent chip row under the filter bar.
     await user.click(screen.getByRole("combobox", { name: /ifl filter/i }));
-    await user.click(await screen.findByRole("button", { name: 'response.status >= 500' }));
+    await user.click(await screen.findByRole("option", { name: 'response.status >= 500' }));
     expect(onApply).toHaveBeenCalledWith("response.status >= 500");
+  });
+
+  it("applies an example from the keyboard with ArrowDown + Enter", async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    render(<FilterBar {...baseProps} onApply={onApply} />);
+
+    const input = screen.getByRole("combobox", { name: /ifl filter/i });
+    await user.click(input);
+    await user.keyboard("{ArrowDown}");
+    // The first example is highlighted via aria-activedescendant; focus never
+    // leaves the input.
+    const first = screen.getByRole("option", { name: 'http.method == "POST"' });
+    expect(input).toHaveAttribute("aria-activedescendant", first.id);
+    expect(first).toHaveAttribute("aria-selected", "true");
+    expect(input).toHaveFocus();
+
+    await user.keyboard("{Enter}");
+    expect(onApply).toHaveBeenCalledWith('http.method == "POST"');
+  });
+
+  it("keeps the examples out of the tab order, so Tab out of an empty input moves on normally", async () => {
+    const user = userEvent.setup();
+    render(<FilterBar {...baseProps} />);
+
+    const input = screen.getByRole("combobox", { name: /ifl filter/i });
+    await user.click(input);
+    const options = await screen.findAllByRole("option");
+    expect(options.length).toBeGreaterThan(0);
+    for (const o of options) expect(o).not.toHaveAttribute("tabindex");
+
+    await user.tab();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByRole("button", { name: /apply/i })).toHaveFocus();
+    expect(screen.queryByRole("listbox")).toBeNull();
   });
 
   it("offers a previously applied filter in the recent-history dropdown, and applies it on click", async () => {
@@ -97,7 +132,7 @@ describe("FilterBar", () => {
     render(<FilterBar {...baseProps} onApply={onApply} />);
 
     await user.click(screen.getByRole("combobox", { name: /ifl filter/i }));
-    await user.click(await screen.findByRole("button", { name: 'dst.namespace == "shop"' }));
+    await user.click(await screen.findByRole("option", { name: 'dst.namespace == "shop"' }));
     onApply.mockClear();
 
     // value stays "" in this isolated test (nothing re-flows the applied
@@ -105,7 +140,8 @@ describe("FilterBar", () => {
     // empty -- focusing it should now offer the just-used filter as history
     // (alongside the examples again).
     await user.click(screen.getByRole("combobox", { name: /ifl filter/i }));
-    const option = await screen.findByRole("option", { name: 'dst.namespace == "shop"' });
+    const recent = await screen.findByRole("group", { name: "recent filters" });
+    const option = within(recent).getByRole("option", { name: 'dst.namespace == "shop"' });
 
     await user.click(option);
     expect(onApply).toHaveBeenCalledWith('dst.namespace == "shop"');
@@ -116,12 +152,17 @@ describe("FilterBar", () => {
     render(<FilterBar {...baseProps} />);
 
     await user.click(screen.getByRole("combobox", { name: /ifl filter/i }));
-    const chip = await screen.findByRole("button", { name: 'response.status >= 500' });
-    await user.click(chip);
-    await user.click(chip);
+    const example = await screen.findByRole("option", { name: 'response.status >= 500' });
+    await user.click(example);
+    // Second pick from the examples group (the first one now also sits in
+    // the recent-history group above it).
+    await user.click(
+      within(screen.getByRole("group", { name: "Examples" })).getByRole("option", { name: 'response.status >= 500' })
+    );
 
     await user.click(screen.getByRole("combobox", { name: /ifl filter/i }));
-    expect(await screen.findAllByRole("option", { name: "response.status >= 500" })).toHaveLength(1);
+    const recent = await screen.findByRole("group", { name: "recent filters" });
+    expect(within(recent).getAllByRole("option", { name: "response.status >= 500" })).toHaveLength(1);
   });
 
   it("renders the eight views as a nav landmark with a pressed state on every tab", () => {

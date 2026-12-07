@@ -128,7 +128,13 @@ export function FilterBar({
   // suggestions for whatever is being typed.
   const examplesMode = draft === "";
   const showingRecent = examplesMode && recentFilters.length > 0;
-  const activeCount = examplesMode ? recentFilters.length : items.length;
+  // Recent filters then EXAMPLES form one keyboard-navigable option list, so
+  // the examples are reachable with ArrowDown/Enter like any suggestion.
+  const examplesList = useMemo(
+    () => (examplesMode ? [...recentFilters, ...EXAMPLES] : []),
+    [examplesMode, recentFilters],
+  );
+  const activeCount = examplesMode ? examplesList.length : items.length;
 
   // Applies f (a full IFL expression, not a token) and records it as the most
   // recently used filter — shared by the recent-history list, Enter/Tab on a
@@ -147,6 +153,24 @@ export function FilterBar({
     setHighlightIndex(-1);
     setOpen(focused && (examplesMode || activeCount > 0 || !!hint));
   }, [focused, examplesMode, activeCount, hint]);
+
+  const renderExampleOption = (f: string, i: number, example: boolean) => (
+    <div
+      key={`${example ? "ex" : "recent"}-${f}`}
+      id={`filter-suggest-opt-${i}`}
+      role="option"
+      aria-selected={i === highlightIndex}
+      className={`suggest-item${example ? " suggest-example" : ""}${i === highlightIndex ? " active" : ""}`}
+      onMouseDown={(e) => {
+        // mousedown (not click) fires before the input's blur handler, and
+        // preventDefault keeps the input focused.
+        e.preventDefault();
+        applyAndRecord(f);
+      }}
+    >
+      {example ? f : <span className="suggest-label mono">{f}</span>}
+    </div>
+  );
 
   const updateCaretFrom = (el: HTMLInputElement) => setCaret(el.selectionStart ?? el.value.length);
 
@@ -184,8 +208,8 @@ export function FilterBar({
         // the form's onSubmit so a fully-typed, valid filter applies on
         // Enter like any other text input, instead of silently picking
         // whatever suggestion happens to be listed first.
-        if (showingRecent) {
-          const f = recentFilters[highlightIndex];
+        if (examplesMode) {
+          const f = examplesList[highlightIndex];
           if (f) {
             e.preventDefault();
             setOpen(false);
@@ -202,8 +226,8 @@ export function FilterBar({
         return;
       }
       case "Tab": {
-        if (showingRecent) {
-          const f = recentFilters[highlightIndex];
+        if (examplesMode) {
+          const f = examplesList[highlightIndex];
           if (f) {
             setOpen(false);
             applyAndRecord(f);
@@ -250,7 +274,7 @@ export function FilterBar({
           aria-expanded={open}
           aria-controls={open ? "filter-suggest-listbox" : undefined}
           aria-activedescendant={
-            open && (showingRecent ? recentFilters[highlightIndex] : items[highlightIndex])
+            open && (examplesMode ? examplesList[highlightIndex] : items[highlightIndex])
               ? `filter-suggest-opt-${highlightIndex}`
               : undefined
           }
@@ -270,49 +294,26 @@ export function FilterBar({
         {open && examplesMode && (
           // Empty-input dropdown (audit plan L4): recent filter history on top,
           // then the static examples that used to live in a permanent chip row
-          // under the filter bar. The examples are plain buttons, not listbox
-          // options — they aren't keyboard-navigated candidates, and the
-          // recent-history options keep the option list uncluttered.
+          // under the filter bar. Both are options of one listbox, navigated
+          // from the input via aria-activedescendant (never focusable, so Tab
+          // out of the input doesn't land on a node that blur then removes).
           <div
             className="suggest"
             role="listbox"
             id="filter-suggest-listbox"
             aria-label={showingRecent ? "recent filters and examples" : "examples"}
           >
-            {showingRecent &&
-              recentFilters.map((f, i) => (
-                <div
-                  key={f}
-                  id={`filter-suggest-opt-${i}`}
-                  role="option"
-                  aria-selected={i === highlightIndex}
-                  className={`suggest-item${i === highlightIndex ? " active" : ""}`}
-                  onMouseDown={(e) => {
-                    // mousedown (not click) fires before the input's blur handler.
-                    e.preventDefault();
-                    applyAndRecord(f);
-                  }}
-                >
-                  <span className="suggest-label mono">{f}</span>
-                </div>
-              ))}
-            <div className="suggest-heading">Examples</div>
-            {EXAMPLES.map((ex) => (
-              <button
-                type="button"
-                key={ex}
-                className="suggest-item suggest-example"
-                onMouseDown={(e) => {
-                  // preventDefault keeps the input focused so the dropdown stays
-                  // open for the next pick; applying is otherwise identical to
-                  // picking a recent filter.
-                  e.preventDefault();
-                  applyAndRecord(ex);
-                }}
-              >
-                {ex}
-              </button>
-            ))}
+            {showingRecent && (
+              <div role="group" aria-label="recent filters">
+                {recentFilters.map((f, i) => renderExampleOption(f, i, false))}
+              </div>
+            )}
+            <div role="group" aria-labelledby="filter-suggest-examples-heading">
+              <div className="suggest-heading" id="filter-suggest-examples-heading" role="presentation">
+                Examples
+              </div>
+              {EXAMPLES.map((ex, j) => renderExampleOption(ex, recentFilters.length + j, true))}
+            </div>
           </div>
         )}
         {open && !examplesMode && (
