@@ -25,6 +25,10 @@ metadata:
      shipped in the TLS secret (cert-manager includes one). Only the ca.crt
      key is projected — the DaemonSet must never see the hub's private key. */}}
 {{- $hubCA := and .Values.hub.tls.enabled .Values.hub.tls.caFromSecret }}
+{{- $debugfs := .Values.worker.tls.debugfs }}
+{{- if not (or (kindIs "invalid" $debugfs) (kindIs "bool" $debugfs)) }}
+{{- fail "worker.tls.debugfs must be a boolean or null" }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -102,7 +106,11 @@ spec:
             {{- if .Values.worker.httpPorts }}
             - --http-ports={{ join "," .Values.worker.httpPorts }}
             {{- end }}
-            {{- if not .Values.worker.capture.redactHeaders }}
+            {{- $redactHeaders := .Values.worker.capture.redactHeaders }}
+            {{- if not (or (kindIs "invalid" $redactHeaders) (kindIs "bool" $redactHeaders)) }}
+            {{- fail "worker.capture.redactHeaders must be a boolean or null" }}
+            {{- end }}
+            {{- if and (kindIs "bool" $redactHeaders) (not $redactHeaders) }}
             - --redact-headers=false
             {{- end }}
             {{- if .Values.worker.capture.redactPGParams }}
@@ -223,7 +231,7 @@ spec:
             - { name: bpffs, mountPath: /sys/fs/bpf, mountPropagation: HostToContainer }
             - { name: btf, mountPath: /sys/kernel/btf, readOnly: true }
             - { name: hostproc, mountPath: /host/proc, readOnly: true }
-            {{- if .Values.worker.tls.debugfs }}
+            {{- if $debugfs }}
             - { name: debugfs, mountPath: /sys/kernel/debug }
             {{- end }}
             {{- end }}
@@ -239,7 +247,7 @@ spec:
         - { name: bpffs, hostPath: { path: /sys/fs/bpf, type: DirectoryOrCreate } }
         - { name: btf, hostPath: { path: /sys/kernel/btf, type: Directory } }
         - { name: hostproc, hostPath: { path: /proc, type: Directory } }
-        {{- if .Values.worker.tls.debugfs }}
+        {{- if $debugfs }}
         - { name: debugfs, hostPath: { path: /sys/kernel/debug, type: Directory } }
         {{- end }}
         {{- end }}
