@@ -200,7 +200,7 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		case 0:
 			e.Response = api.Payload{Summary: "NXDOMAIN", DNS: &api.DNSDetail{
 				ID: id, Rcode: "NXDOMAIN", Transport: "udp", Outcome: "nxdomain", RecursionAvl: true,
-				Authority: []api.DNSRecord{{Name: "cluster.local", Type: "SOA", TTL: dnsTTL(30), Data: "ns.dns.svc.cluster.local. hostmaster. 1 3600 600 86400 30"}},
+				Authority: []api.DNSRecord{{Name: "cluster.local", Type: "SOA", TTL: 30, Data: "ns.dns.svc.cluster.local. hostmaster. 1 3600 600 86400 30"}},
 			}}
 			e.Status, e.StatusCode = "error", 0
 		case 1:
@@ -211,7 +211,7 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 			answer := fmt.Sprintf("10.0.%d.%d", rnd.Intn(4), rnd.Intn(255))
 			e.Response = api.Payload{Answer: answer, Summary: "answer", DNS: &api.DNSDetail{
 				ID: id, Rcode: "NOERROR", Transport: "udp", Outcome: "answer", RecursionAvl: true,
-				Answers: []api.DNSRecord{{Name: q, Type: "A", TTL: dnsTTL(uint32(30 + rnd.Intn(300))), Data: answer}},
+				Answers: []api.DNSRecord{{Name: q, Type: "A", TTL: uint32(30 + rnd.Intn(300)), Data: answer}},
 			}}
 			e.Status, e.StatusCode = "success", 0
 		}
@@ -754,5 +754,3 @@ func statusText(code int) string {
 	}
 	return ""
 }
-
-func dnsTTL(ttl uint32) *uint32 { return &ttl }
