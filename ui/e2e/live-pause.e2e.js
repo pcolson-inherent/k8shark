@@ -43,8 +43,8 @@ test('a burst between mouse press and release keeps the targeted row', async ({ 
   // A selected detail must not retain a pause acquired by a cancelled press.
   await next.click();
   await page.getByRole('button', { name: /Resume/ }).click();
-  const other = page.locator('[data-entry-id="301"]');
-  const otherBox = await other.boundingBox();
+  await expect(row).toBeVisible();
+  const otherBox = await row.boundingBox();
   await page.mouse.move(otherBox.x + otherBox.width / 2, otherBox.y + otherBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(1, 1);
