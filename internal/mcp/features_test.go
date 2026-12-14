@@ -64,17 +64,6 @@ func TestGetNamespaceFlows(t *testing.T) {
 // from the shortened array (issue #180). Older hubs without the field must
 // keep the array-based behavior.
 func TestGetNamespaceFlowsTotalEdges(t *testing.T) {
-	edgesJSON := func(n int) string {
-		var b strings.Builder
-		b.WriteByte('[')
-		for i := range n {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			fmt.Fprintf(&b, `{"src":"ns-a","dst":"ns-b","expected":false,"count":%d}`, n-i)
-		}
-		return b.String() + "]"
-	}
 	for _, tc := range []struct {
 		name        string
 		totalEdges  int // coverage.totalEdges; negative omits the field (older hub)
@@ -95,16 +84,26 @@ func TestGetNamespaceFlowsTotalEdges(t *testing.T) {
 		{name: "older hub without totalEdges", totalEdges: -1, sent: 3, limit: 2, wantEdges: 2, wantTotal: 3, wantTrunc: true, wantOmitted: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cov := `{"enabled":true`
+			cov := map[string]any{"enabled": true}
 			if tc.totalEdges >= 0 {
-				cov += fmt.Sprintf(`,"totalEdges":%d`, tc.totalEdges)
+				cov["totalEdges"] = tc.totalEdges
 			}
-			body := `{"edges":` + edgesJSON(tc.sent) + `,"namespaces":["ns-a"],"coverage":` + cov + `,"inventory":{"ready":true}}`
+			edges := make([]map[string]any, tc.sent)
+			for i := range edges {
+				edges[i] = map[string]any{"src": "ns-a", "dst": "ns-b", "expected": false, "count": tc.sent - i}
+			}
+			body, err := json.Marshal(map[string]any{
+				"edges": edges, "namespaces": []string{"ns-a"}, "coverage": cov,
+				"inventory": map[string]bool{"ready": true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			s, ts := fakeHub(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/api/namespaces/flows" {
 					t.Errorf("hub request %s", r.URL)
 				}
-				_, _ = io.WriteString(w, body)
+				_, _ = w.Write(body)
 			}, "")
 			defer ts.Close()
 			m, isErr := callToolResult(t, s, "get_namespace_flows", map[string]any{"limit": tc.limit})
