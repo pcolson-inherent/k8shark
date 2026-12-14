@@ -461,7 +461,7 @@ func (s *Server) registerTools() {
 				"description": "Only entries at/after this time: " + timeFormatDesc,
 			}, map[string]any{
 				"type":        "string",
-				"description": "Only entries at/before this time (same formats as since).",
+				"description": "Only entries before this time (exclusive; same formats as since).",
 			}
 	}
 	sinceProp, untilProp := timeProps()
@@ -577,10 +577,10 @@ func (s *Server) registerTools() {
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"baseline_since": map[string]any{"type": "string", "description": "Start of the baseline (\"before\") window: " + timeFormatDesc},
-					"baseline_until": map[string]any{"type": "string", "description": "End of the baseline window (same formats as baseline_since)."},
-					"current_since":  map[string]any{"type": "string", "description": "Start of the current (\"during\"/\"after\") window: " + timeFormatDesc},
-					"current_until":  map[string]any{"type": "string", "description": "End of the current window (same formats as current_since)."},
+					"baseline_since": map[string]any{"type": "string", "description": "Inclusive start of the baseline (\"before\") window: " + timeFormatDesc},
+					"baseline_until": map[string]any{"type": "string", "description": "Exclusive end of the baseline window (same formats as baseline_since)."},
+					"current_since":  map[string]any{"type": "string", "description": "Inclusive start of the current (\"during\"/\"after\") window: " + timeFormatDesc},
+					"current_until":  map[string]any{"type": "string", "description": "Exclusive end of the current window (same formats as current_since)."},
 					"group_by":       map[string]any{"type": "string", "description": groupByDesc},
 					"filter":         map[string]any{"type": "string", "description": filterDesc},
 					"lookback":       map[string]any{"type": "string", "description": "Length of each adjacent window, e.g. 10m. Omit the four explicit bounds when using this."},
@@ -903,7 +903,7 @@ func (s *Server) handleGetServiceGraph(ctx context.Context, args map[string]any)
 // handleTimeline proxies /api/timeline: zero-filled per-bucket entry/error
 // counts across the requested window (default: last 15 minutes).
 func (s *Server) handleTimeline(ctx context.Context, args map[string]any) (string, error) {
-	q := url.Values{}
+	q := url.Values{"endExclusive": {"true"}}
 	if f := argString(args, "filter"); f != "" {
 		q.Set("filter", f)
 	}
