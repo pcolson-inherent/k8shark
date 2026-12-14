@@ -578,6 +578,31 @@ describe("TrafficTable", () => {
       expect(summaries()).toEqual(["measured", "zero", "open", "unpaired", "unknown"]);
     });
 
+    it("shows legacy standalone latency as unavailable and keeps those rows last in both directions", async () => {
+      const user = userEvent.setup();
+      const rows = [
+        entry({ id: "amqp", protocol: "amqp", elapsedMs: 80, request: { summary: "amqp event" } }),
+        entry({ id: "zero", elapsedMs: 0, request: { summary: "measured zero" } }),
+        entry({ id: "ws", protocol: "ws", elapsedMs: 5, request: { summary: "ws event" } }),
+        entry({ id: "positive", elapsedMs: 25, request: { summary: "measured positive" } }),
+        entry({ id: "icmp", protocol: "icmp", elapsedMs: 0, request: { summary: "icmp event" } }),
+        entry({ id: "cilium", protocol: "cilium", elapsedMs: 40, request: { summary: "cilium event" } }),
+      ];
+      render(<TrafficTable {...baseProps} entries={rows} />);
+
+      const latencyButton = screen.getByRole("button", { name: "latency" });
+      const latencies = () => Array.from(document.querySelectorAll("td.col-lat"), (cell) => cell.textContent);
+      const standalone = ["amqp event", "ws event", "icmp event", "cilium event"];
+
+      await user.click(latencyButton);
+      expect(summaries()).toEqual(["measured zero", "measured positive", ...standalone]);
+      expect(latencies()).toEqual(["0ms", "25ms", "—", "—", "—", "—"]);
+
+      await user.click(latencyButton);
+      expect(summaries()).toEqual(["measured positive", "measured zero", ...standalone]);
+      expect(latencies()).toEqual(["25ms", "0ms", "—", "—", "—", "—"]);
+    });
+
     it("keeps the sorted order stable across a re-render that does not change entries", async () => {
       const user = userEvent.setup();
       const entries = bySpeed();

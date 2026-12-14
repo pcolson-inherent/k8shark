@@ -48,8 +48,8 @@ function EdgeTable({ direction, edges, onApply }: {
               <td className="num">{edge.count}</td>
               <td className="num">{edge.errors}</td>
               <td className="num">{errorPercent > 0 && errorPercent < 0.1 ? "<0.1" : errorPercent.toFixed(1)}%</td>
-              <td className="num">{edge.p50Ms}</td>
-              <td className="num">{edge.p95Ms}</td>
+              <td className="num">{edge.latencySamples === 0 ? "—" : edge.p50Ms}</td>
+              <td className="num">{edge.latencySamples === 0 ? "—" : edge.p95Ms}</td>
               <td>
                 <div className="map-edge-actions">
                   <button type="button" className="toggle" aria-label={`View calls for ${pair}`} onClick={() => onApply(clause)}>View calls</button>

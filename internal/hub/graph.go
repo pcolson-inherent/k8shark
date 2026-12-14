@@ -71,14 +71,15 @@ func parseGraphOptions(q url.Values) (graphOptions, error) {
 // GraphEdge is one row of /api/graph: all buffered traffic from one source
 // node to one destination node, with latency percentiles from ElapsedMs.
 type GraphEdge struct {
-	Src      string `json:"src"`
-	Dst      string `json:"dst"`
-	Count    int64  `json:"count"`
-	Errors   int64  `json:"errors"`
-	Warnings int64  `json:"warnings"`
-	P50Ms    int64  `json:"p50Ms"`
-	P95Ms    int64  `json:"p95Ms"`
-	MaxMs    int64  `json:"maxMs"`
+	Src            string `json:"src"`
+	Dst            string `json:"dst"`
+	Count          int64  `json:"count"`
+	Errors         int64  `json:"errors"`
+	Warnings       int64  `json:"warnings"`
+	LatencySamples int    `json:"latencySamples"` // zero means the percentiles are unavailable
+	P50Ms          int64  `json:"p50Ms"`
+	P95Ms          int64  `json:"p95Ms"`
+	MaxMs          int64  `json:"maxMs"`
 	// Protocols counts the edge's entries per protocol.
 	Protocols map[api.Protocol]int64 `json:"protocols,omitempty"`
 	// ExampleID (only with examples=true) is the newest error entry on the
@@ -187,6 +188,7 @@ func buildGraph(entries []*api.Entry, o graphOptions) ([]GraphEdge, []FocusCandi
 	out := make([]GraphEdge, 0, len(edges))
 	for _, a := range edges {
 		sort.Slice(a.elapsed, func(i, j int) bool { return a.elapsed[i] < a.elapsed[j] })
+		a.LatencySamples = len(a.elapsed)
 		a.P50Ms = percentile(a.elapsed, 50)
 		a.P95Ms = percentile(a.elapsed, 95)
 		if n := len(a.elapsed); n > 0 {
@@ -198,8 +200,13 @@ func buildGraph(entries []*api.Entry, o graphOptions) ([]GraphEdge, []FocusCandi
 		if o.rank == "errors" && out[i].Errors != out[j].Errors {
 			return out[i].Errors > out[j].Errors
 		}
-		if o.rank == "p95" && out[i].P95Ms != out[j].P95Ms {
-			return out[i].P95Ms > out[j].P95Ms
+		if o.rank == "p95" {
+			if (out[i].LatencySamples == 0) != (out[j].LatencySamples == 0) {
+				return out[i].LatencySamples > 0
+			}
+			if out[i].P95Ms != out[j].P95Ms {
+				return out[i].P95Ms > out[j].P95Ms
+			}
 		}
 		if out[i].Count != out[j].Count {
 			return out[i].Count > out[j].Count

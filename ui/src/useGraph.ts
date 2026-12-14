@@ -9,6 +9,7 @@ export interface GraphEdge {
   count: number;
   errors: number;
   warnings: number;
+  latencySamples?: number;
   p50Ms: number;
   p95Ms: number;
   maxMs: number;

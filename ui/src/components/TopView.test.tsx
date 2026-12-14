@@ -9,6 +9,7 @@ function group(key: string, count: number, errors = 0, p50 = 10, p95 = 20): Grou
     count,
     errors,
     warnings: 0,
+    latencySamples: count,
     p50Ms: p50,
     p95Ms: p95,
     maxMs: p95,

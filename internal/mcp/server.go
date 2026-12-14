@@ -514,7 +514,8 @@ func (s *Server) registerTools() {
 		{
 			name: "get_traffic_summary",
 			description: "Aggregate the buffered traffic per group: entry count, error/warning counts, protocols and " +
-				"latency percentiles (p50/p95/max) per workload, namespace, or any filter field. total counts matching " +
+				"latency percentiles (p50/p95/max) per workload, namespace, or any filter field. A latencySamples count of zero means " +
+				"percentiles are unavailable. total counts matching " +
 				"entries once. For workload and namespace, an entry contributes once to each distinct known endpoint " +
 				"group, so cross-group traffic counts in both groups. Use totalContributions (sum of group counts before " +
 				"the limit) as the denominator for shares of grouped traffic. The fastest way to answer " +
@@ -541,7 +542,8 @@ func (s *Server) registerTools() {
 			name: "get_service_graph",
 			description: "Get the service dependency graph from buffered traffic: one directed src→dst edge per " +
 				"workload pair (falling back to pod/service name, then IP) with call count, error/warning counts, " +
-				"per-protocol counts and latency percentiles (p50/p95/max), ranked by rank_by. totalEdges counts all " +
+				"per-protocol counts and latency percentiles (p50/p95/max), ranked by rank_by. A latencySamples count of zero means " +
+				"percentiles are unavailable. totalEdges counts all " +
 				"matching edges before the limit; truncated is true if only a subset is returned. Use it to walk the call " +
 				"chain around an incident before assigning blame to a single hop: focus on a service, then direction=" +
 				"inbound for its callers or outbound for its dependencies. If an unqualified focus names several " +
@@ -573,6 +575,7 @@ func (s *Server) registerTools() {
 			name: "diff_traffic",
 			description: "Compare two traffic windows over one retained snapshot. Returns per-group counts, errors, " +
 				"error rates and latency percentiles with deltas, window coverage and whether a group appeared, disappeared or exists in both. " +
+				"Each side reports latencySamples. When latencyDeltaUnavailable is true, the p50 and p95 deltas are unavailable. " +
 				"Use lookback for adjacent windows of equal length or provide all four explicit bounds.",
 			inputSchema: map[string]any{
 				"type": "object",

@@ -416,7 +416,7 @@ func (p *parser) parseComparison() (Predicate, error) {
 	if err != nil {
 		return nil, err
 	}
-	return func(e *api.Entry) bool { return match(getter(e)) }, nil
+	return matchFieldValue(fieldLower, getter, match), nil
 }
 
 func isRelational(op string) bool {
@@ -498,7 +498,16 @@ func buildFieldPredicate(field string, match func(actual string) bool) (Predicat
 	if getter == nil {
 		return nil, fmt.Errorf("unknown filter field %q (GET /api/fields lists the catalog)", field)
 	}
-	return func(e *api.Entry) bool { return match(getter(e)) }, nil
+	return matchFieldValue(fieldLower, getter, match), nil
+}
+
+func matchFieldValue(field string, getter func(*api.Entry) string, match func(string) bool) Predicate {
+	switch field {
+	case "elapsedms", "elapsed", "latency":
+		return func(e *api.Entry) bool { return e.HasLatency() && match(getter(e)) }
+	default:
+		return func(e *api.Entry) bool { return match(getter(e)) }
+	}
 }
 
 // valueMatcher compiles "<field value> op want" into a closure that tests one

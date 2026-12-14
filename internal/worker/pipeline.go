@@ -1235,13 +1235,14 @@ func (p *pipeline) emitWSFrame(src, dst api.Endpoint, opcode byte, payload []byt
 		}
 	}
 	p.emit(&api.Entry{
-		ID:          p.node + "-ws-" + strconv.FormatUint(p.seq.Add(1), 36),
-		Protocol:    api.ProtocolWS,
-		Timestamp:   time.Now(),
-		Node:        p.node,
-		NodeIP:      p.nodeIP,
-		Source:      src,
-		Destination: dst,
+		ID:             p.node + "-ws-" + strconv.FormatUint(p.seq.Add(1), 36),
+		Protocol:       api.ProtocolWS,
+		LatencyUnknown: true,
+		Timestamp:      time.Now(),
+		Node:           p.node,
+		NodeIP:         p.nodeIP,
+		Source:         src,
+		Destination:    dst,
 		Request: api.Payload{
 			WSOpcode:  name,
 			Summary:   summary,

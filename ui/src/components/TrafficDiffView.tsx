@@ -157,11 +157,12 @@ export function TrafficDiffView({ filter, range, onPivot }: {
                 <th scope="row" className="top-key"><button type="button" className="top-pivot">{group.key}</button></th>
                 {METRICS.map((metric) => (
                   <Fragment key={metric.key}>
-                    <td className="num">{data.coverage.baseline === "none" ? "—" : formatMetric(group.baseline[metric.key], metric)}</td>
-                    <td className="num">{data.coverage.current === "none" ? "—" : formatMetric(group.current[metric.key], metric)}</td>
+                    <td className="num">{data.coverage.baseline === "none" || (metric.key === "p95" && group.baseline.latencySamples === 0) ? "—" : formatMetric(group.baseline[metric.key], metric)}</td>
+                    <td className="num">{data.coverage.current === "none" || (metric.key === "p95" && group.current.latencySamples === 0) ? "—" : formatMetric(group.current[metric.key], metric)}</td>
                     <td className={metric.key === "errorRate" && group.delta.errorRate > 0 &&
                       data.coverage.baseline !== "none" && data.coverage.current !== "none" ? "num has-err" : "num"}>
-                      {data.coverage.baseline === "none" || data.coverage.current === "none"
+                      {data.coverage.baseline === "none" || data.coverage.current === "none" ||
+                        (metric.key === "p95" && group.latencyDeltaUnavailable)
                       ? "—" : formatMetric(group.delta[metric.key], metric, true)}</td>
                   </Fragment>
                 ))}

@@ -58,7 +58,7 @@ Which operators a given field accepts depends on its **type**:
 | `status` | enum (`success` `warning` `error`) |
 | `pairing` | enum (`unpaired-request` `unpaired-response`; absent for normal entries) |
 | `node` | string |
-| `elapsedMs` | number |
+| `elapsedMs` | number (measured timing only. Standalone AMQP, WebSocket, ICMP and Cilium events have no latency.) |
 | `namespace` | string (either endpoint's namespace) |
 | `bytes` / `packets` | number |
 | `flags` | string |
