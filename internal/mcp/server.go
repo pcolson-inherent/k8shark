@@ -661,7 +661,8 @@ func (s *Server) registerTools() {
 			description: "Namespace-to-namespace crossings classified by the hub: per edge via (direct|ingress), " +
 				"expected or unexpected against the allow-list, evidence signals, protocol counts, Cilium " +
 				"forwarded/dropped/audit counts and example IDs, unexpected edges first, plus coverage. " +
-				"Says enabled=false when isolation analysis is off.",
+				"totalEdges counts all matching edges before the hub's 500-edge cap; truncated is true if " +
+				"only a subset is returned. Says enabled=false when isolation analysis is off.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
