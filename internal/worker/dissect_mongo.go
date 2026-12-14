@@ -61,6 +61,8 @@ type mongoPending struct {
 	ts                            time.Time
 	raw                           *api.RawView
 	charge                        int // see pendingReq.charge
+	failed                        bool
+	incomplete                    bool
 }
 
 // consumeMongoID dissects one direction of a MongoDB connection. Direction
@@ -132,6 +134,9 @@ func readMongoBody(br *bufio.Reader, length, cap int) ([]byte, error) {
 func (p *pipeline) mongoOpMsg(key connTuple, src, dst api.Endpoint, requestID, responseTo int32, body []byte, raw *api.RawView) {
 	doc := opMsgBodyDoc(body)
 	if doc == nil {
+		if responseTo != 0 && len(body) >= 4 {
+			p.mongoCompleteMsg(key, responseTo, requestID, binary.LittleEndian.Uint32(body[:4])&2 != 0, false, false, false, "", raw)
+		}
 		return
 	}
 	if responseTo == 0 {
@@ -139,14 +144,20 @@ func (p *pipeline) mongoOpMsg(key connTuple, src, dst api.Endpoint, requestID, r
 		if command == "" {
 			return
 		}
-		p.mongoStore(key, requestID, mongoPendingFor(command, collection, database, src, dst, raw))
+		pend := mongoPendingFor(command, collection, database, src, dst, raw)
+		if binary.LittleEndian.Uint32(body[:4])&2 != 0 {
+			e := p.mongoEntry(pend, "", "")
+			e.LatencyUnknown = true
+			p.emit(e)
+		} else {
+			p.mongoStore(key, requestID, pend)
+		}
 		return
 	}
 	ok, hasOK, errmsg := mongoParseReply(doc)
-	if !hasOK {
-		ok = true
-	}
-	p.mongoComplete(key, responseTo, ok, errmsg, raw)
+	failed := !ok && hasOK || errmsg != "" || mongoWriteFailure(doc)
+	known := hasOK && mongoBSONComplete(doc)
+	p.mongoCompleteMsg(key, responseTo, requestID, binary.LittleEndian.Uint32(body[:4])&2 != 0, ok, known, failed, errmsg, raw)
 }
 
 // mongoOpQuery handles a legacy OP_QUERY request. Layout after the header:
@@ -294,6 +305,88 @@ func (p *pipeline) mongoComplete(key connTuple, respTo int32, ok bool, errmsg st
 	}
 	e.Status = status
 	p.emit(e)
+}
+
+// mongoCompleteMsg retains exhaust operations under the preceding reply ID.
+func (p *pipeline) mongoCompleteMsg(key connTuple, responseTo, requestID int32, more, ok, known, failed bool, errmsg string, raw *api.RawView) {
+	p.mu.Lock()
+	old := reqKey{key, responseTo}
+	pend := p.mongo[old]
+	if pend == nil {
+		p.mu.Unlock()
+		return
+	}
+	delete(p.mongo, old)
+	pend.failed = pend.failed || failed
+	pend.incomplete = pend.incomplete || !known
+	if more {
+		next := reqKey{key, requestID}
+		if previous := p.mongo[next]; previous != nil {
+			p.releasePendingLocked(&previous.charge)
+		}
+		p.mongo[next] = pend
+		p.mu.Unlock()
+		return
+	}
+	p.releasePendingLocked(&pend.charge)
+	p.mu.Unlock()
+	e := p.mongoEntry(pend, "", "")
+	e.ElapsedMs = time.Since(pend.ts).Milliseconds()
+	summary := "unknown"
+	if pend.failed {
+		e.Status, summary = "error", "write or command error"
+		if errmsg != "" {
+			summary = errmsg
+		}
+	} else if !pend.incomplete {
+		e.Status, summary = "success", "ok"
+	}
+	e.Response = api.Payload{Summary: summary, Raw: raw, Mongo: &api.MongoDetail{OK: ok && !pend.incomplete, ErrMsg: errmsg}}
+	p.emit(e)
+}
+
+// A complete scan is required before interpreting the absence of an error as success.
+func mongoBSONComplete(doc []byte) bool {
+	if len(doc) < 5 {
+		return false
+	}
+	n := int(int32(binary.LittleEndian.Uint32(doc[:4])))
+	if n < 5 || n > len(doc) {
+		return false
+	}
+	b := doc[4:n]
+	for len(b) > 0 {
+		typ := b[0]
+		b = b[1:]
+		if typ == 0 {
+			return len(b) == 0
+		}
+		i := bytes.IndexByte(b, 0)
+		if i < 0 {
+			return false
+		}
+		b = b[i+1:]
+		size, ok := bsonValueLen(typ, b)
+		if !ok || size > len(b) {
+			return false
+		}
+		b = b[size:]
+	}
+	return false
+}
+
+func mongoWriteFailure(doc []byte) bool {
+	failed := false
+	scanBSON(doc, func(key string, typ byte, val []byte) bool {
+		if key == "writeErrors" && typ == 0x04 && len(val) > 5 {
+			failed = true
+		}
+		if key == "writeConcernError" && typ == 0x03 {
+			failed = true
+		}
+		return true
+	})
+	return failed
 }
 
 // opMsgBodyDoc returns the section-0 (body) BSON document of an OP_MSG body
