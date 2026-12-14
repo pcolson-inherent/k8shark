@@ -447,6 +447,7 @@ func (p *pipeline) emitAMQP(c connID, req, resp api.Payload, status string) {
 	p.emit(&api.Entry{
 		ID:             p.sink.nextEntryID(),
 		Protocol:       api.ProtocolAMQP,
+		OneWay:         true,
 		LatencyUnknown: true,
 		Timestamp:      time.Now(),
 		Node:           p.node,

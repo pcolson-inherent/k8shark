@@ -938,6 +938,7 @@ func (p *pipeline) emitRedisPush(src, dst api.Endpoint, v respVal, proto api.Pro
 	kind, payload := redisPushDesc(v)
 	p.emit(&api.Entry{
 		ID:          p.sink.nextEntryID(),
+		OneWay:      true,
 		Protocol:    proto,
 		Timestamp:   time.Now(),
 		Node:        p.node,
