@@ -455,6 +455,11 @@ func (e *Entry) HTTPResponseOpen() bool {
 
 // HasLatency reports whether ElapsedMs represents a complete timing observation.
 func (e *Entry) HasLatency() bool {
+	switch e.Protocol {
+	case ProtocolAMQP, ProtocolWS, ProtocolICMP, ProtocolCilium:
+		// Older standalone entries do not carry LatencyUnknown.
+		return false
+	}
 	return !e.LatencyUnknown && e.Pairing == "" && !e.HTTPResponseOpen()
 }
 

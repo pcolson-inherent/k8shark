@@ -743,16 +743,17 @@ func (f hubbleFlow) entry(node string, seq uint64) *api.Entry {
 		ts = time.Now().UTC()
 	}
 	return &api.Entry{
-		ID:          "cilium-" + f.node + "-" + strconv.FormatUint(seq, 36),
-		Protocol:    api.ProtocolCilium,
-		Timestamp:   ts,
-		Node:        f.node,
-		Source:      src,
-		Destination: dst,
-		Request:     api.Payload{Summary: flow},
-		Response:    api.Payload{Summary: verdictSummary(pv)},
-		Status:      status,
-		Policy:      pv,
+		ID:             "cilium-" + f.node + "-" + strconv.FormatUint(seq, 36),
+		Protocol:       api.ProtocolCilium,
+		LatencyUnknown: true,
+		Timestamp:      ts,
+		Node:           f.node,
+		Source:         src,
+		Destination:    dst,
+		Request:        api.Payload{Summary: flow},
+		Response:       api.Payload{Summary: verdictSummary(pv)},
+		Status:         status,
+		Policy:         pv,
 	}
 }
 

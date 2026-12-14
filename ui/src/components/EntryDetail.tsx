@@ -1,3 +1,4 @@
+import { hasMeasuredLatency } from "../entryLatency";
 import { ExplainError } from "./ExplainError";
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -163,7 +164,7 @@ export function EntryDetail({
         </span>
         {entry.protocol !== "amqp" && (
           <span className="detail-lat">
-            {entry.latencyUnknown || entry.pairing || entry.response.http?.bodyState === "open" ? "—" : `${entry.elapsedMs} ms`}
+            {hasMeasuredLatency(entry) ? `${entry.elapsedMs} ms` : "—"}
           </span>
         )}
         <span className="detail-title mono">

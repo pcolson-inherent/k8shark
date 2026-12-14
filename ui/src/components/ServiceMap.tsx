@@ -189,7 +189,7 @@ export function ServiceMap({
   const { nodes, edges, pos, maxCount } = useMemo(() => {
     const edges = overviewEntries
       ? buildOverview(overviewEntries, fixedRange ? overviewEntries.length : windowSize)
-      : (serverEdges ?? []).map(({ src, dst, count, errors, p95Ms }) => ({ from: src, to: dst, count, errors, p95Ms }));
+      : (serverEdges ?? []).map(({ src, dst, count, errors, p95Ms, latencySamples }) => ({ from: src, to: dst, count, errors, p95Ms, latencySamples }));
     return { edges, ...layoutGraph(edges, focus) };
   }, [overviewEntries, fixedRange, windowSize, focus, serverEdges]);
 
@@ -433,7 +433,8 @@ const MapEdge = memo(function MapEdge({
 }) {
   const err = edge.errors > 0;
   const w = 0.6 + (edge.count / maxCount) * 4;
-  const latency = edge.p95Ms ?? (edge.latencySamples ? Math.round((edge.totalLatencyMs ?? 0) / edge.latencySamples) : undefined);
+  const latency = edge.latencySamples === 0 ? undefined : edge.p95Ms ??
+    (edge.latencySamples ? Math.round((edge.totalLatencyMs ?? 0) / edge.latencySamples) : undefined);
   const rows: Array<[string, string]> = [
     ["calls", String(edge.count)],
     [edge.p95Ms === undefined ? "avg latency" : "p95 latency", latency === undefined ? "—" : `${latency} ms`],

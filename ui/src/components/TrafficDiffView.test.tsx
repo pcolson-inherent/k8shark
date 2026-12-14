@@ -190,3 +190,23 @@ it.each(["Fixed", "Live"])("pivots %s comparison routes into List and switches t
   fireEvent.click(screen.getByRole("button", { name: `Remove filter ${clause}` }));
   expect(screen.queryByRole("button", { name: "Switch to baseline window" })).not.toBeInTheDocument();
 });
+
+it("shows a measured zero and hides unavailable latency even when both windows are covered", async () => {
+  const group = fixture.groups[0];
+  stubDiff({
+    ...fixture,
+    coverage: { baseline: "full", current: "full" },
+    groups: [{
+      ...group,
+      baseline: { ...group.baseline, p50: 0, p95: 0, latencySamples: 1 },
+      current: { ...group.current, p50: 0, p95: 0, latencySamples: 0 },
+      delta: { ...group.delta, p50: 0, p95: 0, latencySamples: -1 },
+      latencyDeltaUnavailable: true,
+    }],
+  });
+  render(<TrafficDiffView filter="" range={current} onPivot={vi.fn()} />);
+  const row = (await screen.findByRole("rowheader", { name: group.key })).closest("tr")!;
+  expect(within(row).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
+    "8", "12", "+4", "25%", "50%", "+25 pp", "0 ms", "—", "—", "Seen in both",
+  ]);
+});

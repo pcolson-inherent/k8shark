@@ -362,6 +362,7 @@ export interface GroupSummary {
   errors: number;
   warnings: number;
   protocols?: string[];
+  latencySamples?: number;
   p50Ms: number;
   p95Ms: number;
   maxMs: number;
@@ -462,6 +463,7 @@ export interface TrafficDiffMetrics {
   count: number;
   errors: number;
   errorRate: number;
+  latencySamples?: number;
   p50: number;
   p95: number;
 }
@@ -471,6 +473,7 @@ export interface TrafficDiffGroup {
   baseline: TrafficDiffMetrics;
   current: TrafficDiffMetrics;
   delta: TrafficDiffMetrics;
+  latencyDeltaUnavailable?: boolean;
   novelty: "appeared" | "disappeared" | "unknown" | "both";
 }
 

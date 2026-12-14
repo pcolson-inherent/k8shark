@@ -445,16 +445,17 @@ func amqpPayload(info amqpMethodInfo, summary, body string, size int) api.Payloa
 func (p *pipeline) emitAMQP(c connID, req, resp api.Payload, status string) {
 	src, dst := c.endpoints()
 	p.emit(&api.Entry{
-		ID:          p.node + "-amqp-" + strconv.FormatUint(p.seq.Add(1), 36),
-		Protocol:    api.ProtocolAMQP,
-		Timestamp:   time.Now(),
-		Node:        p.node,
-		NodeIP:      p.nodeIP,
-		Source:      src,
-		Destination: dst,
-		Request:     req,
-		Response:    resp,
-		Status:      status,
+		ID:             p.node + "-amqp-" + strconv.FormatUint(p.seq.Add(1), 36),
+		Protocol:       api.ProtocolAMQP,
+		LatencyUnknown: true,
+		Timestamp:      time.Now(),
+		Node:           p.node,
+		NodeIP:         p.nodeIP,
+		Source:         src,
+		Destination:    dst,
+		Request:        req,
+		Response:       resp,
+		Status:         status,
 	})
 }
 

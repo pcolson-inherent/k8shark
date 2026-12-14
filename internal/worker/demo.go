@@ -320,6 +320,7 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 	case 5: // AMQP (RabbitMQ 0-9-1)
 		op := amqpOps[rnd.Intn(len(amqpOps))]
 		e.Protocol = api.ProtocolAMQP
+		e.LatencyUnknown = true
 		e.Destination = api.Endpoint{IP: "10.0.2.25", Port: 5672, Name: "rabbitmq", Namespace: "platform"}
 		detail := &api.AMQPDetail{Channel: new(uint16(1))}
 		switch op.method {
@@ -582,6 +583,8 @@ var l4Targets = []struct {
 func genL4(rnd *rand.Rand, e *api.Entry) {
 	if rnd.Intn(5) == 0 { // ICMP
 		e.Protocol = api.ProtocolICMP
+		e.LatencyUnknown = true
+		e.ElapsedMs = 0
 		e.Destination = api.Endpoint{IP: "10.0.2.9"}
 		if rnd.Intn(4) != 0 {
 			e.Request = api.Payload{Summary: "EchoRequest"}

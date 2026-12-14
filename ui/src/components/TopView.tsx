@@ -51,6 +51,10 @@ export function TopView({
     if (rankedByHub) return groups;
     const col = COLUMNS.find((c) => c.key === sort)!;
     return groups.filter((group) => group.count >= minCount).sort((a, b) => {
+      if (sort === "p50" || sort === "p95") {
+        const availability = Number(b.latencySamples !== 0) - Number(a.latencySamples !== 0);
+        if (availability) return availability;
+      }
       const diff = (col.value(a) - col.value(b)) * (order === "asc" ? 1 : -1);
       return diff || b.count - a.count || b.errors - a.errors || a.key.localeCompare(b.key);
     });
@@ -111,6 +115,8 @@ export function TopView({
           {rows.map((g) => {
             const errPct = g.count ? (g.errors / g.count) * 100 : 0;
             const samples = <small className="top-samples" title={`${g.count} samples`}>n={g.count}</small>;
+            const timingSamples = g.latencySamples === undefined ? null
+              : <small className="top-samples" title={`${g.latencySamples} latency samples`}>n={g.latencySamples}</small>;
             return (
               <tr key={g.key} className="top-row" onClick={() => onApply(groupClause(groupBy, g.key))}>
                 <td className="top-key"><button type="button" className="top-pivot">{g.key}</button></td>
@@ -119,8 +125,8 @@ export function TopView({
                 <td className={"num" + (errPct > 0 ? " has-err" : "")}>
                   {errPct.toFixed(errPct > 0 && errPct < 1 ? 1 : 0)}% {samples}
                 </td>
-                <td className="num">{g.p50Ms} {samples}</td>
-                <td className="num">{g.p95Ms} {samples}</td>
+                <td className="num">{g.latencySamples === 0 ? "—" : g.p50Ms} {timingSamples}</td>
+                <td className="num">{g.latencySamples === 0 ? "—" : g.p95Ms} {timingSamples}</td>
               </tr>
             );
           })}

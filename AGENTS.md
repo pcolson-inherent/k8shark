@@ -139,7 +139,8 @@ user-visible capability.
   (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded;
   `direction=outbound|inbound` around `focus`, `examples=true`, per-edge `protocols`, `focusCandidates`),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/policy-verdicts`, `/api/appsec`,
-  `/api/namespaces/flows`, capture session endpoints.
+  `/api/namespaces/flows`, capture session endpoints. Summary, graph and diff report latency
+  sample counts separately from volume. Diff marks percentile deltas unavailable when either group has no timing samples.
 - **Observation coverage history** (`GET /api/coverage`): bounded worker heartbeat/lifecycle and relay-wide
   Hubble evidence, with separate entry-buffer occupancy. Requires an API token; see `docs/observation-coverage.md`.
 - **Kubernetes change timeline** (`GET /api/changes`, opt-in `changes.enabled`/`--change-timeline`):

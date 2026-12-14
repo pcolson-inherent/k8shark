@@ -1,3 +1,4 @@
+import { hasMeasuredLatency } from "../entryLatency";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -156,7 +157,7 @@ function cellContent(key: string, e: Entry): ReactNode {
     case "destination":
       return endpoint(e.dst);
     case "latency":
-      return e.latencyUnknown || e.pairing || e.response.http?.bodyState === "open" ? "—" : `${e.elapsedMs}ms`;
+      return hasMeasuredLatency(e) ? `${e.elapsedMs}ms` : "—";
     case "time":
       return time(e.timestamp);
     case "node":
@@ -269,7 +270,13 @@ export const TrafficTable = memo(function TrafficTable({
   const sortedFrozen = useMemo(() => {
     if (!sort || !frozenBase) return null;
     const copy = frozenBase.slice();
-    copy.sort((a, b) => compareEntries(a, b, sort.key) * (sort.dir === "asc" ? 1 : -1));
+    copy.sort((a, b) => {
+      if (sort.key === "latency") {
+        const availability = Number(hasMeasuredLatency(b)) - Number(hasMeasuredLatency(a));
+        if (availability) return availability;
+      }
+      return compareEntries(a, b, sort.key) * (sort.dir === "asc" ? 1 : -1);
+    });
     return copy;
   }, [sort, frozenBase]);
 

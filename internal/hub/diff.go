@@ -23,19 +23,21 @@ type diffCoverage struct {
 }
 
 type diffMetrics struct {
-	Count     int64   `json:"count"`
-	Errors    int64   `json:"errors"`
-	ErrorRate float64 `json:"errorRate"`
-	P50       int64   `json:"p50"`
-	P95       int64   `json:"p95"`
+	Count          int64   `json:"count"`
+	Errors         int64   `json:"errors"`
+	ErrorRate      float64 `json:"errorRate"`
+	P50            int64   `json:"p50"`
+	P95            int64   `json:"p95"`
+	LatencySamples int     `json:"latencySamples"`
 }
 
 type diffGroup struct {
-	Key      string      `json:"key"`
-	Baseline diffMetrics `json:"baseline"`
-	Current  diffMetrics `json:"current"`
-	Delta    diffMetrics `json:"delta"`
-	Novelty  string      `json:"novelty"`
+	Key                     string      `json:"key"`
+	Baseline                diffMetrics `json:"baseline"`
+	Current                 diffMetrics `json:"current"`
+	Delta                   diffMetrics `json:"delta"`
+	LatencyDeltaUnavailable bool        `json:"latencyDeltaUnavailable,omitempty"`
+	Novelty                 string      `json:"novelty"`
 }
 
 type diffResponse struct {
@@ -168,7 +170,12 @@ func compareTraffic(entries []*api.Entry, pred Predicate, windows diffWindows, g
 		}
 		d.Delta = diffMetrics{
 			Count: c.Count - b.Count, Errors: c.Errors - b.Errors, ErrorRate: c.ErrorRate - b.ErrorRate,
-			P50: c.P50 - b.P50, P95: c.P95 - b.P95,
+			LatencySamples: c.LatencySamples - b.LatencySamples,
+		}
+		d.LatencyDeltaUnavailable = b.LatencySamples == 0 || c.LatencySamples == 0
+		if !d.LatencyDeltaUnavailable {
+			d.Delta.P50 = c.P50 - b.P50
+			d.Delta.P95 = c.P95 - b.P95
 		}
 		switch {
 		case coverage.Baseline == "none" || coverage.Current == "none":
@@ -186,7 +193,7 @@ func compareTraffic(entries []*api.Entry, pred Predicate, windows diffWindows, g
 	slices.SortFunc(groups, func(a, b diffGroup) int {
 		switch rank {
 		case "p95Delta":
-			if n := cmp.Compare(b.Delta.P95, a.Delta.P95); n != 0 {
+			if n := compareP95Delta(a, b); n != 0 {
 				return n
 			}
 		case "volumeDelta":
@@ -197,7 +204,7 @@ func compareTraffic(entries []*api.Entry, pred Predicate, windows diffWindows, g
 		if n := cmp.Compare(b.Delta.ErrorRate, a.Delta.ErrorRate); n != 0 {
 			return n
 		}
-		if n := cmp.Compare(b.Delta.P95, a.Delta.P95); n != 0 {
+		if n := compareP95Delta(a, b); n != 0 {
 			return n
 		}
 		if n := cmp.Compare(b.Delta.Count, a.Delta.Count); n != 0 {
@@ -208,6 +215,16 @@ func compareTraffic(entries []*api.Entry, pred Predicate, windows diffWindows, g
 	return diffResponse{Windows: windows, Coverage: coverage, Groups: groups, TotalGroups: len(groups)}
 }
 
+func compareP95Delta(a, b diffGroup) int {
+	if a.LatencyDeltaUnavailable != b.LatencyDeltaUnavailable {
+		if a.LatencyDeltaUnavailable {
+			return 1
+		}
+		return -1
+	}
+	return cmp.Compare(b.Delta.P95, a.Delta.P95)
+}
+
 func summaryMetrics(g GroupSummary) diffMetrics {
-	return diffMetrics{Count: g.Count, Errors: g.Errors, ErrorRate: g.errorRate(), P50: g.P50Ms, P95: g.P95Ms}
+	return diffMetrics{Count: g.Count, Errors: g.Errors, ErrorRate: g.errorRate(), P50: g.P50Ms, P95: g.P95Ms, LatencySamples: g.LatencySamples}
 }
