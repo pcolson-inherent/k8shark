@@ -2,78 +2,136 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { WorkerInfo } from "./types";
 
 const POLL_MS = 5_000;
+const SEND_TIMEOUT_MS = 20_000;
+// Workers report capture state on their own roughly 10-second heartbeat.
+const CONFIRM_TIMEOUT_MS = 20_000;
 
-// How long to keep showing the just-requested pause/resume state over what
-// polls report, before giving up and trusting the poll regardless. Generous:
-// each worker only self-reports its capturePaused field on its own ~10s
-// stats heartbeat (sinkStatsInterval, independent of this poll's cadence and
-// of when the user clicked), so the first poll or two after a click almost
-// always still carries pre-command data.
-const PENDING_CONFIRM_TIMEOUT_MS = 20_000;
+type CaptureCommand =
+  | { status: "sending" }
+  | { status: "pending"; paused: boolean; nodes: string[] }
+  | { status: "partial"; sent: number; expected: number }
+  | { status: "failed"; httpStatus?: number }
+  | { status: "no-delivery" }
+  | { status: "unconfirmed" }
+  | { status: "unknown"; paused: boolean; nodes: string[] }
+  | { status: "confirmed"; paused: boolean };
 
 export interface WorkersState {
   workers: WorkerInfo[];
+  command: CaptureCommand | null;
   setCapturePaused: (paused: boolean) => void;
 }
 
-// useWorkers polls GET /api/workers so the header's capture toggle reflects
-// real registry state (including another client's toggle), and posts to
-// POST /api/workers/capture to flip it. The hub relays that to every
-// connected worker (see server.go's sendWorkerCommand) — pausing/resuming
-// is a display-layer decision (route()/consumeTLS/runDemo stop turning
-// capture into entries) rather than a process start/stop, so it's instant.
+async function fetchWorkers(signal: AbortSignal): Promise<WorkerInfo[] | undefined> {
+  try {
+    const response = await fetch("/api/workers", { signal });
+    if (response.ok) return await response.json();
+  } catch {
+    // Retain the last observation when a poll fails.
+  }
+}
+
 export function useWorkers(): WorkersState {
   const [workers, setWorkers] = useState<WorkerInfo[]>([]);
+  const [command, setCommand] = useState<CaptureCommand | null>(null);
+  const lifecycle = useRef<AbortController | null>(null);
+  const cancelSend = useRef<(() => void) | null>(null);
+  const sequence = useRef(0);
+  const pollWatermark = useRef(0);
 
-  // Tracks a just-issued pause/resume intent that the next poll(s) haven't
-  // confirmed yet. Without this, a poll landing shortly after a click almost
-  // always overwrites the optimistic toggle with the workers' pre-command
-  // capturePaused values (see PENDING_CONFIRM_TIMEOUT_MS above) — the click
-  // visibly "does nothing," worse the more workers there are to catch up.
-  const pendingRef = useRef<{ paused: boolean; since: number } | null>(null);
+  const load = useCallback((signal: AbortSignal) => {
+    const id = ++sequence.current;
+    void fetchWorkers(signal).then((data) => {
+      if (!data || signal.aborted || id <= pollWatermark.current) return;
+      pollWatermark.current = id;
+      setWorkers(data);
+      const connected = data.filter((worker) => worker.connected);
+      setCommand((current) => {
+        if ((current?.status === "pending" || current?.status === "unknown") &&
+          current.nodes.every((node) => connected.some((worker) => worker.node === node)) &&
+          connected.every((worker) => worker.capturePaused === current.paused)) {
+          return { status: "confirmed", paused: current.paused };
+        }
+        if (current?.status === "confirmed" &&
+          (connected.length === 0 || connected.some((worker) => worker.capturePaused !== current.paused))) {
+          return null;
+        }
+        return current;
+      });
+    });
+  }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    const load = () => {
-      fetch("/api/workers")
-        .then((r) => (r.ok ? r.json() : []))
-        .then((data: WorkerInfo[]) => {
-          if (cancelled) return;
-          const pending = pendingRef.current;
-          if (pending) {
-            const connected = data.filter((w) => w.connected);
-            const confirmed = connected.length > 0 && connected.every((w) => w.capturePaused === pending.paused);
-            if (confirmed || Date.now() - pending.since > PENDING_CONFIRM_TIMEOUT_MS) {
-              pendingRef.current = null;
-            } else {
-              data = data.map((w) => ({ ...w, capturePaused: pending.paused }));
-            }
-          }
-          setWorkers(data);
-        })
-        .catch(() => {});
-    };
-    load();
-    const id = setInterval(load, POLL_MS);
+    const controller = new AbortController();
+    lifecycle.current = controller;
+    load(controller.signal);
+    const id = setInterval(() => load(controller.signal), POLL_MS);
     return () => {
-      cancelled = true;
+      controller.abort();
+      cancelSend.current?.();
+      lifecycle.current = null;
       clearInterval(id);
     };
-  }, []);
+  }, [load]);
+
+  useEffect(() => {
+    if (command?.status !== "pending") return;
+    const id = setTimeout(() => {
+      setCommand((current) => current === command ? { status: "unconfirmed" } : current);
+    }, CONFIRM_TIMEOUT_MS);
+    return () => clearTimeout(id);
+  }, [command]);
 
   const setCapturePaused = useCallback((paused: boolean) => {
-    // Optimistic: flips the button immediately rather than waiting out the
-    // next poll. pendingRef keeps it flipped across the next several polls
-    // too, until the workers themselves confirm it (or the timeout above
-    // gives up and defers to whatever polls are actually reporting).
-    pendingRef.current = { paused, since: Date.now() };
-    setWorkers((prev) => prev.map((w) => ({ ...w, capturePaused: paused })));
-    fetch("/api/workers/capture", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ paused }),
-    }).catch(() => {});
-  }, []);
+    const pollSignal = lifecycle.current?.signal;
+    const nodes = workers.filter((worker) => worker.connected).map((worker) => worker.node);
+    if (!pollSignal || nodes.length === 0 || cancelSend.current ||
+      command?.status === "sending" || command?.status === "pending") return;
 
-  return { workers, setCapturePaused };
+    const controller = new AbortController();
+    const cancel = () => {
+      cancelSend.current = null;
+      clearTimeout(timer);
+      controller.abort();
+    };
+    const finish = (outcome: CaptureCommand) => {
+      if (cancelSend.current !== cancel) return;
+      cancel();
+      // Reconcile against a fresh poll after the send completes or times out.
+      pollWatermark.current = sequence.current;
+      setCommand(outcome);
+      load(pollSignal);
+    };
+    const timer = setTimeout(() => finish({ status: "unknown", paused, nodes }), SEND_TIMEOUT_MS);
+    cancelSend.current = cancel;
+    setCommand({ status: "sending" });
+    void (async () => {
+      let outcome: CaptureCommand = { status: "failed" };
+      try {
+        const response = await fetch("/api/workers/capture", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paused }),
+          signal: controller.signal,
+        });
+        if (response.ok) {
+          const { sent } = await response.json();
+          if (sent === 0) {
+            outcome = { status: "no-delivery" };
+          } else if (Number.isInteger(sent) && sent > 0) {
+            outcome = sent < nodes.length
+              ? { status: "partial", sent, expected: nodes.length }
+              : { status: "pending", paused, nodes };
+          }
+        } else {
+          outcome = { status: "failed", httpStatus: response.status };
+        }
+      } catch {
+        // Network failures and invalid response bodies are failed requests.
+      }
+      finish(outcome);
+    })();
+  }, [command, load, workers]);
+
+  return { workers, command, setCapturePaused };
 }

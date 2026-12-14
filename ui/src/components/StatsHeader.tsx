@@ -38,7 +38,7 @@ export const StatsHeader = memo(function StatsHeader({
   const { locale, t, fmt } = useI18n();
   const h = t.header;
   const { theme, toggleTheme } = useTheme();
-  const { workers, setCapturePaused } = useWorkers();
+  const { workers, command, setCapturePaused } = useWorkers();
   const { session, error: captureError, start, stop } = capture;
   const defaultDuration = session?.defaultDuration;
   const [duration, setDuration] = useState(defaultDuration || "15m");
@@ -100,6 +100,21 @@ export const StatsHeader = memo(function StatsHeader({
 
   const connectedWorkers = workers.filter((w) => w.connected);
   const capturePaused = connectedWorkers.length > 0 && connectedWorkers.every((w) => w.capturePaused);
+
+  const commandPending = command?.status === "sending" || command?.status === "pending";
+  let commandMessage = "";
+  switch (command?.status) {
+    case "sending": commandMessage = h.workerCommandSending; break;
+    case "pending": commandMessage = h.workerCommandPending; break;
+    case "partial": commandMessage = h.workerCommandPartial(fmt.number(command.sent), fmt.number(command.expected)); break;
+    case "failed":
+      commandMessage = command.httpStatus ? h.workerCommandHttpError(String(command.httpStatus)) : h.workerCommandFailed;
+      break;
+    case "no-delivery": commandMessage = h.workerCommandNoDelivery; break;
+    case "unconfirmed": commandMessage = h.workerCommandUnconfirmed; break;
+    case "unknown": commandMessage = h.workerCommandUnknown; break;
+    case "confirmed": commandMessage = command.paused ? h.workerCommandPaused : h.workerCommandResumed; break;
+  }
 
   const nodes = h.connectedNodes(connectedWorkers.length, fmt.number(connectedWorkers.length));
 
@@ -246,19 +261,24 @@ export const StatsHeader = memo(function StatsHeader({
             </div>
             {captureError && <span className="capture-error" title={captureError}>⚠ {h.captureUnavailable}</span>}
           </>
-        ) : <button
-          type="button"
-          className={`toggle capture-toggle${capturePaused ? " active" : ""}`}
-          onClick={() => setCapturePaused(!capturePaused)}
-          disabled={connectedWorkers.length === 0}
-          title={
-            connectedWorkers.length === 0
-              ? h.noWorkers
-              : capturePaused ? h.resumeDetails(nodes) : h.pauseDetails(nodes)
-          }
-        >
-          {capturePaused ? `▶ ${h.resumeCapture}` : `⏸ ${h.pauseCapture}`}
-        </button>}
+        ) : (
+          <>
+            <button
+              type="button"
+              className={`toggle capture-toggle${capturePaused ? " active" : ""}`}
+              onClick={() => setCapturePaused(!capturePaused)}
+              disabled={connectedWorkers.length === 0 || commandPending}
+              title={
+                connectedWorkers.length === 0
+                  ? h.noWorkers
+                  : capturePaused ? h.resumeDetails(nodes) : h.pauseDetails(nodes)
+              }
+            >
+              {capturePaused ? `▶ ${h.resumeCapture}` : `⏸ ${h.pauseCapture}`}
+            </button>
+            <span role="status">{commandMessage}</span>
+          </>
+        )}
       </div>
 
       <LanguageSwitcher />

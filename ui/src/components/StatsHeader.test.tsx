@@ -196,3 +196,119 @@ describe("StatsHeader capture countdown", () => {
     expect(vi.getTimerCount()).toBe(closed);
   });
 });
+
+describe("StatsHeader worker capture", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function setup() {
+    vi.useFakeTimers();
+    const polls: Array<(response: Response) => void> = [];
+    let completePost!: (response: Response) => void;
+    let rejectPost!: (error: Error) => void;
+    const fetchMock = vi.fn((url: string) => new Promise<Response>((resolve, reject) => {
+      if (url === "/api/workers/capture") {
+        completePost = resolve;
+        rejectPost = reject;
+      } else {
+        expect(url).toBe("/api/workers");
+        polls.push(resolve);
+      }
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<StatsHeader stats={null} statsHistory={[]} connected
+      capture={{ session: null, error: "", start: vi.fn(), stop: vi.fn() }} />);
+
+    const observe = (index: number, paused: boolean[]) => act(async () => {
+      polls[index](new Response(JSON.stringify(paused.map((capturePaused, node) => ({
+        node: String(node), connected: true, capturePaused,
+      })))));
+    });
+    const pause = () => fireEvent.click(screen.getByRole("button", { name: /pause capture/ }));
+    const tick = () => act(() => vi.advanceTimersByTime(5_000));
+    const reply = (sent: number, status = 200) => act(async () => {
+      completePost(new Response(JSON.stringify({ sent }), { status }));
+    });
+    return { polls, observe, pause, tick, reply, reject: () => act(async () => rejectPost(new Error("offline"))) };
+  }
+
+  it("shows delivery and confirmation separately and bounds the confirmation wait", async () => {
+    const { observe, pause, tick, reply } = setup();
+    await observe(0, [false, false]);
+    pause();
+    expect(screen.getByText("Sending capture command…")).toBeVisible();
+    expect(screen.getByRole("button", { name: /pause capture/ })).toBeDisabled();
+
+    await reply(2);
+    await observe(1, [true, false]);
+    expect(screen.getByText("Waiting for workers to confirm…")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /resume capture/ })).toBeNull();
+
+    await act(async () => { vi.advanceTimersByTime(20_000); });
+    expect(screen.getByText("Workers did not confirm the capture change in time.")).toBeVisible();
+    expect(screen.getByRole("button", { name: /pause capture/ })).toBeEnabled();
+
+    pause();
+    await reply(2);
+    await observe(6, [false, false]);
+    tick();
+    await observe(7, [true, true]);
+    expect(screen.getByText("Workers confirmed capture is paused.")).toBeVisible();
+    expect(screen.getByRole("button", { name: /resume capture/ })).toBeEnabled();
+  });
+
+  it.each([
+    { sent: 1, status: 200, message: "Command queued for 1 of 2 workers." },
+    { sent: 0, status: 200, message: "The hub queued the command for zero workers." },
+    { sent: 0, status: 403, message: "Capture command failed (HTTP 403)." },
+    { sent: 0, status: 0, message: "Capture command failed." },
+  ])("reports $message and refreshes the worker state", async ({ sent, status, message }) => {
+    const hub = setup();
+    await hub.observe(0, [false, false]);
+    hub.pause();
+    if (status === 0) await hub.reject();
+    else await hub.reply(sent, status);
+
+    expect(screen.getByText(message)).toBeVisible();
+    expect(screen.getByRole("button", { name: /pause capture/ })).toBeEnabled();
+    expect(hub.polls).toHaveLength(2);
+    await hub.observe(1, [true, true]);
+    expect(screen.getByRole("button", { name: /resume capture/ })).toBeEnabled();
+  });
+
+  it("allows another command when the capture request times out", async () => {
+    const { observe, pause, polls } = setup();
+    await observe(0, [false]);
+    pause();
+
+    await act(async () => { vi.advanceTimersByTime(20_000); });
+    expect(screen.getByText("The capture request timed out. Its outcome is unknown.")).toBeVisible();
+    expect(screen.getByRole("button", { name: /pause capture/ })).toBeEnabled();
+
+    await observe(polls.length - 1, [true]);
+    expect(screen.getByText("Workers confirmed capture is paused.")).toBeVisible();
+    expect(screen.getByRole("button", { name: /resume capture/ })).toBeEnabled();
+  });
+
+  it("keeps the newest observation across stale and failed responses and follows another viewer", async () => {
+    const { polls, observe, pause, tick, reply } = setup();
+    await observe(0, [false]);
+    pause();
+    await reply(1);
+    tick();
+    await observe(2, [true]);
+    expect(screen.getByText("Workers confirmed capture is paused.")).toBeVisible();
+    await observe(1, [false]);
+    expect(screen.getByRole("button", { name: /resume capture/ })).toBeEnabled();
+
+    tick();
+    tick();
+    await observe(4, [false]);
+    expect(screen.getByRole("button", { name: /pause capture/ })).toBeEnabled();
+    expect(screen.queryByText("Workers confirmed capture is paused.")).toBeNull();
+    await act(async () => { polls[3](new Response(null, { status: 503 })); });
+    expect(screen.getByRole("button", { name: /pause capture/ })).toBeEnabled();
+  });
+});
