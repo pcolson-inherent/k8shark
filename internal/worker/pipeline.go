@@ -1402,7 +1402,17 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 	}
 	p.mu.Lock()
 	previous := p.dns[key]
-	if previous != nil && dnsQuestionsMatch(previous.questions, dns.Questions) {
+	expired := false
+	if previous != nil {
+		// Capture timestamps age timestamped queries; missing timestamps use
+		// the insertion clock, independently of replay capture time.
+		if previous.ts.IsZero() {
+			expired = previous.fallbackAge.Before(now.Add(-unansweredTimeout))
+		} else if !age.IsZero() {
+			expired = previous.ts.Before(age.Add(-unansweredTimeout))
+		}
+	}
+	if previous != nil && !expired && dnsQuestionsMatch(previous.questions, dns.Questions) {
 		p.mu.Unlock()
 		return // retransmission of the same transaction
 	}
@@ -1416,7 +1426,7 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 		p.extendDNSStrictLocked(age, now)
 		p.mu.Unlock()
 		if previous != nil {
-			p.emitDNSNoReply(previous, "transaction ID reused; no reply observed")
+			p.emitDNSNoReply(previous, dnsReplacedReason(expired))
 		}
 		p.emitDNSQueryOnly(pend, pairingBudget) // not "no-reply": we stop looking
 		return
@@ -1433,11 +1443,18 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 	}
 	p.mu.Unlock()
 	if previous != nil {
-		p.emitDNSNoReply(previous, "transaction ID reused; no reply observed")
+		p.emitDNSNoReply(previous, dnsReplacedReason(expired))
 	}
 	if evicted != nil {
 		p.emitDNSNoReply(evicted, "pending query evicted; no reply observed")
 	}
+}
+
+func dnsReplacedReason(expired bool) string {
+	if expired {
+		return "no reply observed"
+	}
+	return "transaction ID reused; no reply observed"
 }
 
 // Keep untimestamped replay evictions on a separate clock so they cannot
