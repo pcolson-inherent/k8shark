@@ -165,6 +165,9 @@ type Server struct {
 
 	resolver *resolver // k8s IP -> pod/service name enrichment (no-op off-cluster)
 
+	// httpFinalMu keeps snapshot consumption and history completion together
+	// so a duplicate final cannot correct history ahead of the export owner.
+	httpFinalMu sync.Mutex
 	httpExports pendingHTTPExports
 	exporter    *exporter // optional EXT-4 export sink (nil when unconfigured)
 	appSec      *appSecMirror
@@ -700,6 +703,8 @@ func (s *Server) completeHTTPStream(final *api.Entry) {
 	default:
 		return
 	}
+	s.httpFinalMu.Lock()
+	defer s.httpFinalMu.Unlock()
 	if !s.scope.accepts(final.HubCaptureGeneration) {
 		return
 	}
@@ -712,7 +717,7 @@ func (s *Server) completeHTTPStream(final *api.Entry) {
 
 	old := s.store.get(final.ID)
 	if old != nil && (pending.seq == 0 || old.Seq == pending.seq) {
-		updated, _, err := s.correct(final.ID, old.Seq, func(e *api.Entry) bool {
+		updated, raw, err := s.correct(final.ID, old.Seq, func(e *api.Entry) bool {
 			if !e.HTTPResponseOpen() || httpExportIdentity(e) != key {
 				return false
 			}
@@ -724,15 +729,19 @@ func (s *Server) completeHTTPStream(final *api.Entry) {
 		}
 		if updated != nil {
 			s.store.facets.observeHTTPBodyState(updated.Response.HTTP.BodyState)
+			if pending.raw != nil {
+				s.exporter.export(raw)
+			}
 			s.appSec.enqueue(updated)
+			return
 		}
 	}
 	if pending.raw == nil {
 		return
 	}
 
-	// Compose the export from the original capture, independently of any
-	// late enrichment and without inserting anything into history.
+	// When history cannot be corrected, complete the original capture
+	// snapshot without inserting it into history.
 	var captured api.Entry
 	err := json.Unmarshal(pending.raw, &captured)
 	if err == nil {

@@ -1,14 +1,59 @@
 package hub
 
 import (
+	"bytes"
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/pablocolson/k8shark/pkg/api"
 )
+
+func TestHTTPStreamExportPreservesLateEnrichment(t *testing.T) {
+	s := newLateServer(Options{ExportFile: "unused.jsonl", Isolation: IsolationOptions{Enabled: true}})
+	open := lateEntry("stream")
+	open.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyOpen}
+	s.ingest(open)
+	learnLatePod(s)
+
+	enriched := s.store.get(open.ID)
+	if enriched == nil || enriched.Rev != 1 || enriched.Source.Name != "cart-xyz" ||
+		enriched.Destination.Name != "pg-0" || len(enriched.Crossings) != 1 ||
+		enriched.Crossings[0].Via != crossingDirect {
+		t.Fatalf("expected a late-enriched open row, got %+v", enriched)
+	}
+
+	final := *open
+	final.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyComplete}
+	final.Response.Body = "final event"
+	start := make(chan struct{})
+	var finals sync.WaitGroup
+	for range 2 {
+		finals.Go(func() {
+			<-start
+			s.completeHTTPStream(&final)
+		})
+	}
+	close(start)
+	finals.Wait()
+
+	if got := len(s.exporter.ch); got != 1 {
+		t.Fatalf("queued %d exports, want 1", got)
+	}
+	rows, raw := s.store.snapshotRaw(1)
+	if len(rows) != 1 || rows[0].ID != open.ID || rows[0].Rev != 2 ||
+		rows[0].Response.Body != final.Response.Body || !rows[0].HTTPStreamRevision ||
+		rows[0].Source != enriched.Source || rows[0].Destination != enriched.Destination ||
+		len(rows[0].Crossings) != 1 || rows[0].Crossings[0].Via != crossingDirect {
+		t.Fatalf("wrong final history row: %+v", s.store.get(open.ID))
+	}
+	if exported := <-s.exporter.ch; !bytes.Equal(exported, raw[0]) {
+		t.Fatalf("export differs from final history\nexport: %s\nhistory: %s", exported, raw[0])
+	}
+}
 
 func TestHTTPStreamExportAfterHistoryEviction(t *testing.T) {
 	for _, tc := range []struct {
