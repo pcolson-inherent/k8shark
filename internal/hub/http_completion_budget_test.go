@@ -2,11 +2,10 @@ package hub
 
 import (
 	"bytes"
-	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -149,12 +148,11 @@ func TestHTTPCompletionPreservesHistoryAndExports(t *testing.T) {
 						t.Fatalf("retraction: %+v", batch)
 					}
 				} else if len(batch.Entries) != 1 || !batch.Entries[0].Response.Truncated {
-						t.Fatalf("terminal: %+v", batch)
-					}
+					t.Fatalf("terminal: %+v", batch)
+				}
 			}
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			s.exporter.run(ctx)
+			stopExporter := runExporter(s.exporter)
+			stopExporter()
 			data, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
