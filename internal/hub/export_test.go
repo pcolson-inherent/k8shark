@@ -29,12 +29,11 @@ func rawEntry(id string) []byte {
 }
 
 // runExporter starts e.run on a fresh context and returns a stop func that
-// cancels it and blocks until the final flush completes (e.done closed).
+// seals admission and waits until the final flush completes.
 func runExporter(e *exporter) func() {
-	ctx, cancel := context.WithCancel(context.Background())
-	go e.run(ctx)
+	go e.run(context.Background())
 	return func() {
-		cancel()
+		e.seal()
 		<-e.done
 	}
 }
@@ -207,8 +206,8 @@ func TestExportWebhookDoesNotFollowRedirect(t *testing.T) {
 	defer srv.Close()
 
 	e := newExporter(discardLogger(), ExportOptions{Webhook: srv.URL})
-	e.batch = append(e.batch, rawEntry("fixture"))
-	e.flushWebhook()
+	e.export(rawEntry("fixture"))
+	runExporter(e)()
 	if e.drops() != 1 {
 		t.Fatalf("drops=%d, want the rejected batch counted", e.drops())
 	}
@@ -252,4 +251,103 @@ func splitLines(b []byte) [][]byte {
 		out = append(out, b[start:])
 	}
 	return out
+}
+
+type webhookTransportFunc func(*http.Request) (*http.Response, error)
+
+func (f webhookTransportFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestExportByteBudgetIncludesBlockedWebhookBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		abort     bool
+		wantDrops uint64
+	}{
+		{name: "delivered", status: http.StatusNoContent, wantDrops: 2},
+		{name: "delivery failed", status: http.StatusServiceUnavailable, wantDrops: 2 + exportWebhookMaxBatch},
+		{name: "shutdown deadline", abort: true, wantDrops: 3 + exportWebhookMaxBatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte("{}")
+			entryBytes := int64(cap(raw) + len(raw) + 2)
+			budget := entryBytes * (exportWebhookMaxBatch + 1)
+			e := newExporter(discardLogger(), ExportOptions{
+				Webhook: "https://export.example/entries", WebhookInterval: time.Hour, BufferBytes: budget,
+			})
+			started := make(chan int, 1)
+			release := make(chan struct{})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var posts int
+			e.client.Transport = webhookTransportFunc(func(req *http.Request) (*http.Response, error) {
+				posts++
+				body, err := io.ReadAll(req.Body)
+				_ = req.Body.Close()
+				if err != nil {
+					return nil, err
+				}
+				status := http.StatusNoContent
+				if posts == 1 {
+					started <- len(body)
+					select {
+					case <-release:
+						status = tc.status
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+				}
+				return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+			})
+
+			e.export(make([]byte, budget+1))
+			for i := 0; i < exportWebhookMaxBatch; i++ {
+				e.export(raw)
+			}
+			go e.run(ctx)
+			defer e.seal()
+			select {
+			case size := <-started:
+				if want := exportWebhookMaxBatch*(len(raw)+1) + 1; size != want {
+					t.Fatalf("webhook body size = %d, want %d", size, want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("webhook batch did not start")
+			}
+
+			e.export(raw) // One entry fits behind the blocked batch.
+			e.export(raw) // This one exceeds the byte limit before the queue is full.
+			e.mu.Lock()
+			reserved, queued := e.reserved, len(e.ch)
+			e.mu.Unlock()
+			if reserved != budget || queued != 1 || e.drops() != 2 {
+				t.Fatalf("while blocked: reserved=%d want=%d queued=%d drops=%d", reserved, budget, queued, e.drops())
+			}
+
+			if tc.abort {
+				// Model an expired shutdown deadline with the POST still blocked.
+				shutdownCtx, expire := context.WithCancel(context.Background())
+				expire()
+				(&Server{log: discardLogger(), exporter: e}).stopExporter(shutdownCtx, cancel)
+				if got := e.drops(); got != tc.wantDrops {
+					t.Fatalf("drops at shutdown return = %d, want %d", got, tc.wantDrops)
+				}
+			} else {
+				e.seal()
+				close(release)
+			}
+
+			select {
+			case <-e.done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("exporter did not finish")
+			}
+			if e.reserved != 0 || e.outstanding != 0 || e.drops() != tc.wantDrops {
+				t.Fatalf("after drain: reserved=%d outstanding=%d drops=%d want drops=%d",
+					e.reserved, e.outstanding, e.drops(), tc.wantDrops)
+			}
+		})
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExportRotationPreservesArchivesOnFailure(t *testing.T) {
@@ -28,19 +29,33 @@ func TestExportRotationPreservesArchivesOnFailure(t *testing.T) {
 		}
 	}
 	var log bytes.Buffer
-	var webhook bytes.Buffer
+	webhook := make(chan []byte, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(&webhook, r.Body)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read webhook body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		webhook <- body
 	}))
 	defer srv.Close()
-	s := New(slog.New(slog.NewTextHandler(&log, nil)), Options{ExportFile: path, ExportFileMaxBytes: 1, ExportWebhook: srv.URL})
+	s := New(slog.New(slog.NewTextHandler(&log, nil)), Options{
+		ExportFile: path, ExportFileMaxBytes: 1, ExportWebhook: srv.URL, ExportWebhookInterval: time.Hour,
+	})
 	e := s.exporter
-	if err := e.openFile(); err != nil {
-		t.Fatal(err)
+	first, second := []byte(`{"id":"first"}`), []byte(`{"id":"second"}`)
+	e.export(first)
+	e.export(second)
+	wantReserved := int64(cap(first) + cap(second) + len(first) + len(second) + 4)
+	if e.reserved != wantReserved || e.outstanding != 2 {
+		t.Fatalf("before drain: reserved=%d want=%d outstanding=%d want=2", e.reserved, wantReserved, e.outstanding)
 	}
-	e.consume([]byte(`{"id":"first"}`))
-	e.consume([]byte(`{"id":"second"}`))
-	e.flushWebhook()
+	stop := runExporter(e)
+	stop()
+	if e.reserved != 0 || e.outstanding != 0 || e.drops() != 0 {
+		t.Errorf("after drain: reserved=%d outstanding=%d drops=%d, want all zero", e.reserved, e.outstanding, e.drops())
+	}
 	for name, want := range map[string]string{path: "{\"id\":\"first\"}\n", path + ".1": "previous archive\n"} {
 		got, err := os.ReadFile(name)
 		if err != nil || string(got) != want {
@@ -55,8 +70,13 @@ func TestExportRotationPreservesArchivesOnFailure(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "\nk8shark_hub_export_file_disabled 1\n") {
 		t.Error("file-disabled metric not set")
 	}
-	if got := webhook.String(); got != `[{"id":"first"},{"id":"second"}]` {
-		t.Errorf("webhook body = %q", got)
+	select {
+	case got := <-webhook:
+		if string(got) != `[{"id":"first"},{"id":"second"}]` {
+			t.Errorf("webhook body = %q", got)
+		}
+	default:
+		t.Error("webhook did not receive a batch")
 	}
 }
 

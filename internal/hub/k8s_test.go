@@ -3,11 +3,13 @@ package hub
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,7 +143,7 @@ func TestResolverRefreshFailureCounted(t *testing.T) {
 // catch-up only while it still carries a bare endpoint IP; a fully resolved
 // entry is not tracked.
 func TestResolverEnrichTracksOnlyUnresolved(t *testing.T) {
-	r := newTestResolver(map[string]ref{"10.0.0.1": {name: "web", namespace: "shop"}})
+	r := newTestResolver(map[string]ref{"10.0.0.1": {name: "web", namespace: "shop", workload: "web"}})
 
 	// Both endpoints resolvable at ingest -> nothing to catch up.
 	r.enrich(&api.Entry{ID: "a", Source: api.Endpoint{IP: "10.0.0.1"}, Destination: api.Endpoint{IP: "10.0.0.1"}})
@@ -282,7 +284,7 @@ func TestResolverPendingCap(t *testing.T) {
 func TestTrackPendingSkipsRegistryForResolvedEntries(t *testing.T) {
 	r := &resolver{}
 	r.pmu.Lock() // a resolved entry must return without needing the lock
-	r.trackPending(&api.Entry{ID: "resolved", Source: api.Endpoint{IP: "10.0.0.1", Name: "web"}})
+	r.trackPending(&api.Entry{ID: "resolved", Source: api.Endpoint{IP: "10.0.0.1", Name: "web", Namespace: "shop", Workload: "web"}})
 	r.trackPending(&api.Entry{ID: "no-ips"})
 	r.pmu.Unlock()
 	if len(r.pending) != 0 {
@@ -433,9 +435,7 @@ func TestResolverListRequestShape(t *testing.T) {
 	}
 }
 
-// workloadOf resolves pod owners: ReplicaSet -> Deployment (via the RS map,
-// or by stripping the pod-template hash when the map is missing), direct
-// controllers by name, bare pods to themselves.
+// Workload names follow known Deployment ownership or the direct controller.
 func TestWorkloadOf(t *testing.T) {
 	owner := func(kind, name string) objMeta {
 		m := objMeta{Name: "pod-x", Namespace: "shop"}
@@ -450,8 +450,13 @@ func TestWorkloadOf(t *testing.T) {
 	if got := workloadOf(owner("ReplicaSet", "web-7d9f4b"), rsOwners); got != "web" {
 		t.Errorf("RS via map = %q, want web", got)
 	}
-	if got := workloadOf(owner("ReplicaSet", "api-5c9d8e"), nil); got != "api" {
-		t.Errorf("RS via hash-strip = %q, want api", got)
+	for _, name := range []string{"batch-jobs-blue", "batch-jobs-green"} {
+		if got := workloadOf(owner("ReplicaSet", name), rsOwners); got != name {
+			t.Errorf("standalone ReplicaSet %q resolved to %q", name, got)
+		}
+	}
+	if got := workloadOf(owner("ReplicaSet", "api-5c9d8e"), nil); got != "api-5c9d8e" {
+		t.Errorf("ReplicaSet with unavailable inventory = %q, want api-5c9d8e", got)
 	}
 	if got := workloadOf(owner("StatefulSet", "pg"), nil); got != "pg" {
 		t.Errorf("StatefulSet = %q, want pg", got)
@@ -461,5 +466,75 @@ func TestWorkloadOf(t *testing.T) {
 	}
 	if got := workloadOf(objMeta{Name: "one-off", Namespace: "shop"}, nil); got != "one-off" {
 		t.Errorf("bare pod = %q, want one-off", got)
+	}
+}
+
+func TestResolverRetainsLastCompleteServiceList(t *testing.T) {
+	var cycle atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		stage := cycle.Load()
+		switch req.URL.Path {
+		case "/apis/apps/v1/replicasets":
+			_, _ = io.WriteString(w, `{"items":[]}`)
+		case "/api/v1/pods":
+			// A Pod temporarily overlaps a Service IP during the first failure.
+			if stage == 1 {
+				_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"pod","namespace":"work"},"status":{"podIP":"10.0.0.1"}}]}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"items":[]}`)
+		case "/api/v1/services":
+			switch {
+			case stage == 1 || req.URL.Query().Get("continue") != "":
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case stage == 2:
+				_, _ = io.WriteString(w, `{"metadata":{"continue":"next"},"items":[{"metadata":{"name":"partial","namespace":"work"},"spec":{"clusterIP":"10.0.0.3"}}]}`)
+			case stage == 4:
+				_, _ = io.WriteString(w, `{"items":[]}`)
+			default:
+				name := "original"
+				if stage == 3 {
+					name = "recovered"
+				}
+				_, _ = fmt.Fprintf(w, `{"items":[{"metadata":{"name":%q,"namespace":"work"},"spec":{"clusterIPs":["10.0.0.1","10.0.0.2"]}}]}`, name)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	s := New(discardLogger(), Options{})
+	r := s.resolver
+	r.client, r.api = srv.Client(), srv.URL
+	for i, tc := range []struct {
+		name      string
+		wantNames [2]string
+		failures  int64
+	}{
+		{"initial", [2]string{"original", "original"}, 0},
+		{"first page failure", [2]string{"pod", "original"}, 1},
+		{"later page failure", [2]string{"original", "original"}, 2},
+		{"recovery", [2]string{"recovered", "recovered"}, 2},
+		{"removal", [2]string{}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cycle.Store(int32(i))
+			r.refresh(context.Background())
+			for j, want := range tc.wantNames {
+				ip := fmt.Sprintf("10.0.0.%d", j+1)
+				if got, ok := r.ipRef(ip); got.name != want || ok != (want != "") {
+					t.Errorf("lookup %s = %+v, %v; want name %q", ip, got, ok, want)
+				}
+			}
+			if _, ok := r.ipRef("10.0.0.3"); ok {
+				t.Error("published a Service from a failed paginated list")
+			}
+			w := httptest.NewRecorder()
+			s.handleMetrics(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			if want := fmt.Sprintf("k8shark_hub_k8s_enrich_failures_total %d\n", tc.failures); !strings.Contains(w.Body.String(), want) {
+				t.Errorf("metrics missing %q", want)
+			}
+		})
 	}
 }
