@@ -53,7 +53,10 @@ describe("entriesToPcap", () => {
   });
 
   it("emits one packet record per side (request + response) with recoverable payload bytes", () => {
-    const out = entriesToPcap([entry({ id: "a" })]);
+    // protocol "tcp": HTTP entries never use the raw sample (it is
+    // connection-scoped — see payloadBytes), so this raw-recovery check rides a
+    // non-HTTP protocol.
+    const out = entriesToPcap([entry({ id: "a", protocol: "tcp" })]);
     let off = 24;
     const frames: Uint8Array[] = [];
     while (off < out.length) {
@@ -114,13 +117,14 @@ describe("entriesToPcap", () => {
   }
 
   // The raw hexdump and the body are capped independently worker-side, so raw
-  // is not always the bigger sample of an exchange.
+  // is not always the bigger sample of an exchange. (Non-HTTP protocol: HTTP
+  // entries never consult the raw sample — see payloadBytes.)
   it("exports the body when the raw sample is shorter than it", () => {
     const body = "GET /health HTTP/1.1\r\nHost: svc\r\nAccept: */*\r\n\r\n";
     const out = entriesToPcap([
       // Raw truncated to 8 bytes while the entry still carries the whole body:
       // a lowered raw-capture cap must not silently shrink the export.
-      entry({ id: "a", request: { body, summary: "GET /health", raw: { hex: hexDumpOf(body.slice(0, 8)), bytes: 8 } }, response: {} }),
+      entry({ id: "a", protocol: "tcp", request: { body, summary: "GET /health", raw: { hex: hexDumpOf(body.slice(0, 8)), bytes: 8 } }, response: {} }),
     ]);
     expect(firstFramePayload(out)).toBe(body);
   });
@@ -134,7 +138,7 @@ describe("entriesToPcap", () => {
 
   it("keeps raw's precedence on a tie — it is the byte-exact capture", () => {
     const out = entriesToPcap([
-      entry({ id: "a", request: { body: "xxxxxx", raw: { hex: hexDumpOf("PING\r\n"), bytes: 6 } }, response: {} }),
+      entry({ id: "a", protocol: "tcp", request: { body: "xxxxxx", raw: { hex: hexDumpOf("PING\r\n"), bytes: 6 } }, response: {} }),
     ]);
     expect(firstFramePayload(out)).toBe("PING\r\n");
   });
@@ -144,5 +148,59 @@ describe("entriesToPcap", () => {
       entry({ id: "a", src: { ip: "fe80::1", port: 1 }, response: {} }),
     ]);
     expect(out.length).toBe(24);
+  });
+
+  // allFramePayloads concatenates every packet record's application bytes, so
+  // a leaked byte from any direction of any frame is caught.
+  function allFramePayloads(out: Uint8Array): string {
+    const decoder = new TextDecoder();
+    let text = "";
+    let off = 24; // global header
+    while (off < out.length) {
+      const inclLen = readU32LE(out, off + 8);
+      const frame = out.slice(off + 16, off + 16 + inclLen);
+      text += decoder.decode(frame.slice(14 + 20 + 20)); // Ethernet + IPv4 + TCP
+      off += 16 + inclLen;
+    }
+    return text;
+  }
+
+  // Issue #177 regression: on a keep-alive connection the worker's capReader
+  // records the connection head once and every entry on the connection shares
+  // that raw sample — for the second request it contains the first request's
+  // bytes (plus any read-ahead of the next one). HTTP exports must not reuse
+  // it: their payload comes from message-local body/summary only, both sides.
+  it("does not reuse the connection raw prefix for HTTP entries (issue #177)", () => {
+    const reqPrefix = "GET /first HTTP/1.1\r\nHost: svc\r\n\r\nGET /second HTTP/1.1\r\nHost: svc\r\n\r\n";
+    const respPrefix = "HTTP/1.1 200 OK\r\n\r\nfirst-bodyHTTP/1.1 200 OK\r\n\r\nsecond-body";
+    const sharedRaw = (text: string) => ({ hex: hexDumpOf(text), bytes: 200, truncated: true });
+    const first = entry({
+      id: "ka1",
+      request: { path: "/first", summary: "GET /first", raw: sharedRaw(reqPrefix) },
+      response: { body: "first-body", summary: "200", raw: sharedRaw(respPrefix) },
+    });
+    const second = entry({
+      id: "ka2",
+      timestamp: "2026-01-01T00:00:05.000Z",
+      request: { path: "/second", summary: "GET /second", raw: sharedRaw(reqPrefix) },
+      response: { body: "second-body", summary: "200", raw: sharedRaw(respPrefix) },
+    });
+
+    // Exported on its own (as a filter to the second entry would): the export
+    // carries that message's own bytes — and none of the first request's,
+    // which the shared connection prefix would otherwise leak.
+    const secondBlob = allFramePayloads(entriesToPcap([second]));
+    expect(secondBlob).toContain("GET /second");
+    expect(secondBlob).toContain("second-body");
+    expect(secondBlob).not.toContain("/first");
+    expect(secondBlob).not.toContain("first-body");
+
+    // Symmetrically, the first entry's export must not carry read-ahead bytes
+    // of the second request either.
+    const firstBlob = allFramePayloads(entriesToPcap([first]));
+    expect(firstBlob).toContain("GET /first");
+    expect(firstBlob).toContain("first-body");
+    expect(firstBlob).not.toContain("/second");
+    expect(firstBlob).not.toContain("second-body");
   });
 });

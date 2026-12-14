@@ -240,41 +240,66 @@ func pcapHexDumpOf(b []byte) string {
 // The raw hexdump and the body are capped independently, so raw is not always
 // the bigger sample: the export must take whichever direction carries more
 // bytes, and keep raw on a tie (byte-exact capture beats decompressed text).
+// HTTP entries are excluded — their raw sample is connection-scoped and never
+// used (see pcapPayloadBytes) — so the comparison cases ride a non-HTTP
+// protocol.
 func TestPcapPayloadBytesPrefersLongerSource(t *testing.T) {
 	body := "GET /health HTTP/1.1\r\nHost: svc\r\nAccept: */*\r\n\r\n"
+	redisEntry := func(p api.Payload) *api.Entry {
+		return &api.Entry{Protocol: api.ProtocolRedis, Request: p}
+	}
 	tests := []struct {
 		name string
-		p    api.Payload
+		e    *api.Entry
 		want string
 	}{{
 		// The regression: a raw-capture cap lowered below the body cap must not
 		// silently shrink the export down to the truncated raw sample.
 		name: "raw shorter than body -> body",
-		p:    api.Payload{Body: body, Raw: &api.RawView{Hex: pcapHexDumpOf([]byte(body[:8])), Bytes: 8}},
+		e:    redisEntry(api.Payload{Body: body, Raw: &api.RawView{Hex: pcapHexDumpOf([]byte(body[:8])), Bytes: 8}}),
 		want: body,
 	}, {
 		// Generic L4 / DNS entries carry raw bytes and no decoded body at all.
 		name: "raw only -> raw",
-		p:    api.Payload{Raw: &api.RawView{Hex: pcapHexDumpOf([]byte("PING\r\n")), Bytes: 6}},
+		e:    redisEntry(api.Payload{Raw: &api.RawView{Hex: pcapHexDumpOf([]byte("PING\r\n")), Bytes: 6}}),
 		want: "PING\r\n",
 	}, {
 		// Equal lengths: raw wins — it never went through decompression/text
 		// handling, so it's the more faithful of two same-sized views.
 		name: "equal length -> raw",
-		p:    api.Payload{Body: "xxxxxx", Raw: &api.RawView{Hex: pcapHexDumpOf([]byte("PING\r\n")), Bytes: 6}},
+		e:    redisEntry(api.Payload{Body: "xxxxxx", Raw: &api.RawView{Hex: pcapHexDumpOf([]byte("PING\r\n")), Bytes: 6}}),
 		want: "PING\r\n",
 	}, {
 		name: "neither -> summary",
-		p:    api.Payload{Summary: "A example.com"},
+		e:    redisEntry(api.Payload{Summary: "A example.com"}),
 		want: "A example.com",
 	}, {
 		name: "empty payload -> nothing",
-		p:    api.Payload{},
+		e:    redisEntry(api.Payload{}),
 		want: "",
+	}, {
+		// HTTP never consults RawView: the sample is the connection head shared
+		// by every entry on a keep-alive connection (issue #177), so even a raw
+		// sample longer than the body is ignored in favor of message-local data.
+		name: "http -> raw ignored, body used",
+		e: &api.Entry{Protocol: api.ProtocolHTTP, Request: api.Payload{
+			Body: body,
+			Raw:  &api.RawView{Hex: pcapHexDumpOf([]byte("GET /first HTTP/1.1\r\nHost: svc\r\n\r\nGET /second HTTP/1.1\r\nHost: svc\r\n\r\n")), Bytes: 75},
+		}},
+		want: body,
+	}, {
+		// HTTP with no body falls back to the synthesized summary, not the
+		// connection-scoped raw sample.
+		name: "http -> raw ignored, summary used",
+		e: &api.Entry{Protocol: api.ProtocolHTTP, Request: api.Payload{
+			Summary: "GET /second",
+			Raw:     &api.RawView{Data: []byte("GET /first HTTP/1.1\r\n\r\n"), Bytes: 24},
+		}},
+		want: "GET /second",
 	}}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := pcapPayloadBytes(&tc.p); string(got) != tc.want {
+			if got := pcapPayloadBytes(tc.e, &tc.e.Request); string(got) != tc.want {
 				t.Errorf("pcapPayloadBytes = %q, want %q", got, tc.want)
 			}
 		})
@@ -282,16 +307,18 @@ func TestPcapPayloadBytesPrefersLongerSource(t *testing.T) {
 }
 
 // End-to-end: the exported frame for an entry whose raw sample is shorter than
-// its body carries the full body bytes, not the truncated raw sample.
+// its body carries the full body bytes, not the truncated raw sample. (A
+// non-HTTP protocol: HTTP entries never consult RawView at all — see
+// TestPcapPayloadBytesPrefersLongerSource.)
 func TestHandlePcapPrefersLongerBodyOverShortRaw(t *testing.T) {
 	s := New(slog.Default(), Options{})
 	body := "GET /health HTTP/1.1\r\nHost: svc\r\n\r\n"
 	s.store.add(&api.Entry{
 		ID:          "short-raw",
-		Protocol:    api.ProtocolHTTP,
+		Protocol:    api.ProtocolRedis,
 		Timestamp:   time.Now(),
 		Source:      api.Endpoint{IP: "10.2.0.1", Port: 5000},
-		Destination: api.Endpoint{IP: "10.2.0.2", Port: 80},
+		Destination: api.Endpoint{IP: "10.2.0.2", Port: 6379},
 		// Raw capped at 8 bytes while the hub still holds the whole body.
 		Request: api.Payload{Body: body, Raw: &api.RawView{Hex: pcapHexDumpOf([]byte(body[:8])), Bytes: 8}},
 	})
@@ -329,42 +356,138 @@ func TestParseHexDump(t *testing.T) {
 // TestPcapPayloadBytesPrefersDataOverHex covers the RawView wire migration:
 // current workers ship raw bytes in Data, older ones pre-rendered them into
 // Hex, and the hub must read both — Data first, since it is the authoritative
-// form and needs no parsing at all.
+// form and needs no parsing at all. (Non-HTTP entries: HTTP never consults
+// RawView — see TestPcapPayloadBytesPrefersLongerSource.)
 func TestPcapPayloadBytesPrefersDataOverHex(t *testing.T) {
 	want := []byte("GET / HTTP/1.1\r\n\r\n")
+	redisEntry := func(p api.Payload) *api.Entry {
+		return &api.Entry{Protocol: api.ProtocolRedis, Request: p}
+	}
 
 	t.Run("data is used directly", func(t *testing.T) {
-		got := pcapPayloadBytes(&api.Payload{Raw: &api.RawView{Data: want, Bytes: len(want)}})
-		if string(got) != string(want) {
+		e := redisEntry(api.Payload{Raw: &api.RawView{Data: want, Bytes: len(want)}})
+		if got := pcapPayloadBytes(e, &e.Request); string(got) != string(want) {
 			t.Errorf("payload = %q, want %q", got, want)
 		}
 	})
 
 	t.Run("legacy hex is still decoded when there is no data", func(t *testing.T) {
-		got := pcapPayloadBytes(&api.Payload{Raw: &api.RawView{Hex: pcapHexDumpOf(want), Bytes: len(want)}})
-		if string(got) != string(want) {
+		e := redisEntry(api.Payload{Raw: &api.RawView{Hex: pcapHexDumpOf(want), Bytes: len(want)}})
+		if got := pcapPayloadBytes(e, &e.Request); string(got) != string(want) {
 			t.Errorf("payload = %q, want %q — the old-worker fallback is broken", got, want)
 		}
 	})
 
 	t.Run("data wins over hex if a frame somehow carries both", func(t *testing.T) {
-		got := pcapPayloadBytes(&api.Payload{Raw: &api.RawView{
+		e := redisEntry(api.Payload{Raw: &api.RawView{
 			Data: want,
 			Hex:  pcapHexDumpOf([]byte("stale stale stale stale stale")), // longer, and wrong
 		}})
-		if string(got) != string(want) {
+		if got := pcapPayloadBytes(e, &e.Request); string(got) != string(want) {
 			t.Errorf("payload = %q, want the Data bytes %q", got, want)
 		}
 	})
 
 	t.Run("a longer body still beats a short data sample", func(t *testing.T) {
 		body := "GET /health HTTP/1.1\r\nHost: svc\r\nAccept: */*\r\n\r\n"
-		got := pcapPayloadBytes(&api.Payload{
+		e := redisEntry(api.Payload{
 			Raw:  &api.RawView{Data: []byte("GET /heal"), Bytes: len(body), Truncated: true},
 			Body: body,
 		})
-		if string(got) != body {
+		if got := pcapPayloadBytes(e, &e.Request); string(got) != body {
 			t.Errorf("payload = %q, want the fuller body %q", got, body)
 		}
 	})
+}
+
+// Issue #177 regression: on a keep-alive connection the worker's capReader
+// records the connection head once and every entry on the connection shares
+// that RawView sample — for the second request it contains the first request's
+// bytes (plus any read-ahead of the next one). An export filtered to the
+// second entry must not repeat them: HTTP payloads come from message-local
+// body/summary only, in both directions.
+func TestHandlePcapKeepAliveRawNotReused(t *testing.T) {
+	s := New(slog.Default(), Options{})
+	base := time.Now().Add(-time.Minute)
+
+	// The connection-head samples both entries share, as the worker's capReader
+	// produces them: the request sample holds the first request plus read-ahead
+	// of the second, the response sample holds both responses.
+	reqPrefix := "GET /first HTTP/1.1\r\nHost: svc\r\n\r\nGET /second HTTP/1.1\r\nHost: svc\r\n\r\n"
+	respPrefix := "HTTP/1.1 200 OK\r\n\r\nfirst-bodyHTTP/1.1 200 OK\r\n\r\nsecond-body"
+	sharedRaw := func(text string) *api.RawView {
+		return &api.RawView{Data: []byte(text), Bytes: 200, Truncated: true}
+	}
+
+	keepAliveEntry := func(id, path, summary, respBody string, ts time.Time) *api.Entry {
+		return &api.Entry{
+			ID:          id,
+			Protocol:    api.ProtocolHTTP,
+			Timestamp:   ts,
+			ElapsedMs:   5,
+			Source:      api.Endpoint{IP: "10.9.0.1", Port: 5000},
+			Destination: api.Endpoint{IP: "10.9.0.2", Port: 80},
+			Request: api.Payload{
+				Path:    path,
+				Summary: summary,
+				Raw:     sharedRaw(reqPrefix),
+			},
+			Response: api.Payload{
+				Body:    respBody,
+				Summary: "200",
+				Raw:     sharedRaw(respPrefix),
+			},
+			Status: "success",
+		}
+	}
+	s.store.add(keepAliveEntry("ka1", "/first", "GET /first", "first-body", base))
+	s.store.add(keepAliveEntry("ka2", "/second", "GET /second", "second-body", base.Add(time.Second)))
+
+	export := func(filter string) []byte {
+		t.Helper()
+		target := "/api/pcap"
+		if filter != "" {
+			target += "?filter=" + url.QueryEscape(filter)
+		}
+		rec := httptest.NewRecorder()
+		s.handlePcap(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		return rec.Body.Bytes()
+	}
+
+	// payloadBlob concatenates every frame's application bytes in the export,
+	// so a leaked byte from any direction of any frame is caught.
+	payloadBlob := func(body []byte) string {
+		var sb strings.Builder
+		for _, pkt := range readPcapPackets(t, body) {
+			p := gopacket.NewPacket(pkt, layers.LayerTypeEthernet, gopacket.Default)
+			if app := p.ApplicationLayer(); app != nil {
+				sb.Write(app.Payload())
+			}
+		}
+		return sb.String()
+	}
+
+	// Filtered to the second request: the export carries that message's own
+	// bytes — and none of the first request's, which the shared connection
+	// prefix would otherwise leak into both directions.
+	second := payloadBlob(export(`request.path == "/second"`))
+	if !strings.Contains(second, "GET /second") || !strings.Contains(second, "second-body") {
+		t.Errorf("second-entry export missing its own message bytes: %q", second)
+	}
+	if strings.Contains(second, "/first") || strings.Contains(second, "first-body") {
+		t.Errorf("second-entry export leaked bytes from the first request: %q", second)
+	}
+
+	// Symmetrically, the first entry's export must not carry read-ahead bytes
+	// of the second request either.
+	first := payloadBlob(export(`request.path == "/first"`))
+	if !strings.Contains(first, "GET /first") || !strings.Contains(first, "first-body") {
+		t.Errorf("first-entry export missing its own message bytes: %q", first)
+	}
+	if strings.Contains(first, "/second") || strings.Contains(first, "second-body") {
+		t.Errorf("first-entry export leaked read-ahead bytes from the second request: %q", first)
+	}
 }
