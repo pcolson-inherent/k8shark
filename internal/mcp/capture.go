@@ -90,7 +90,7 @@ func (s *Server) handleGetCaptureStatus(ctx context.Context, _ map[string]any) (
 			out.Workers.Capturing++
 		}
 	}
-out.Capturing = out.Workers.Capturing > 0
+	out.Capturing = out.Workers.Capturing > 0
 	switch {
 	case out.State == "unavailable":
 		out.Note = "Capture session state is unavailable; worker observations are reported separately."

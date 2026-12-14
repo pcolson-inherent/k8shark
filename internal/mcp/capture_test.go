@@ -42,6 +42,9 @@ func TestGetCaptureStatus(t *testing.T) {
 		{name: "on-demand broken", sessionStatus: 503, workers: `[]`,
 			sessionBody: `{"enabled":true,"state":"stopped","error":"forbidden"}`,
 			wantMode:    "on-demand", wantState: "unavailable", wantNote: "unavailable"},
+		{name: "unavailable with active workers", sessionStatus: 503, workers: twoWorkers,
+			sessionBody: `{"enabled":true,"error":"forbidden"}`,
+			wantMode:    "on-demand", wantState: "unavailable", wantCapturing: true, wantNote: "unavailable"},
 		{name: "hub failure", sessionStatus: 500, sessionBody: "boom", workers: `[]`, wantErr: "hub returned 500"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -200,7 +200,7 @@ func TestCaptureStartDurationValidationAndPrecision(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 200000000, time.UTC)
 	for _, tc := range []struct {
 		name, body   string
-		wantStatus  int
+		wantStatus   int
 		wantDuration time.Duration
 	}{
 		{"omitted", `{}`, 200, 15 * time.Minute},
