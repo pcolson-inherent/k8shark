@@ -124,7 +124,7 @@ func TestRedisPushHasUnknownLatency(t *testing.T) {
 			if len(got) != 2 {
 				t.Fatalf("got %d entries, want push and GET", len(got))
 			}
-			if !got[0].LatencyUnknown || got[0].HasLatency() || got[1].LatencyUnknown || !got[1].HasLatency() || got[1].Response.Summary != "OK" {
+			if !got[0].OneWay || !got[0].LatencyUnknown || got[0].HasLatency() || got[1].LatencyUnknown || !got[1].HasLatency() || got[1].Response.Summary != "OK" {
 				t.Errorf("unexpected push/GET timing or pairing: %+v / %+v", got[0], got[1])
 			}
 		})

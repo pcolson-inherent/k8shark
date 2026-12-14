@@ -78,7 +78,7 @@ func TestMemcachedNoReplyHasUnknownLatency(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("got %d entries, want noreply SET and GET", len(got))
 	}
-	if !got[0].LatencyUnknown || got[0].HasLatency() || got[0].Request.Memcached.Outcome != "noreply" ||
+	if !got[0].OneWay || !got[0].LatencyUnknown || got[0].HasLatency() || got[0].Request.Memcached.Outcome != "noreply" ||
 		got[1].LatencyUnknown || !got[1].HasLatency() || got[1].Request.Command != "get" || got[1].Response.Memcached.Outcome != "miss" {
 		t.Errorf("unexpected noreply/GET timing or pairing: %+v / %+v", got[0], got[1])
 	}
