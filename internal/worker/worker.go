@@ -526,11 +526,7 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 						if ctx.Err() != nil {
 							return nil // shutdown racing the failure: not an error
 						}
-						log.Error("pcap read failed; exiting worker", "err", rerr)
-						// Flush everything read before the failure into the
-						// sink before signalling: Run starts dropping queued
-						// entries as soon as it sees the failure, so the
-						// preceding valid packets must be enqueued first.
+						// Finish the valid prefix before Run starts its shutdown deadline.
 						assembler.FlushAll()
 						p.scopeReaders.Wait()
 						// Generic L4 flows (every UDP flow, and TCP flows

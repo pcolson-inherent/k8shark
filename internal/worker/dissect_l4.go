@@ -529,36 +529,18 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 	}
 }
 
-// finalizeFlows emits every remaining eligible generic L4 flow and clears the
-// map. It is the terminal counterpart of flushFlows, for a capture loop that
-// is exiting on a read failure: it consults no timestamps at all, so flows
-// seen moments ago — or carrying pcap timestamps in the future relative to
-// the wall clock — are emitted too, where an idle-based sweep would never
-// pick them up and the process is about to exit anyway. L7-dissected
-// connections and already-emitted flows are skipped: their entries have
-// already been reported.
-//
-// Scan and delete happen in one pass under flowMu. flushFlows batches its
-// deletes because it runs during live capture, where holding flowMu across
-// the whole map stalls packet accounting; this runs once, on the way out,
-// after the packet source ended and the parser readers were joined.
+// finalizeFlows runs after capture and its stream readers have stopped.
+// Detach the map so shutdown need not copy each flow or hold flowMu while emitting.
 func (p *pipeline) finalizeFlows() {
-	var toEmit []*flowState
-
 	p.flowMu.Lock()
-	for k, f := range p.flows {
-		if f.emitted || f.l7 || f.firstSeen.IsZero() {
-			continue
-		}
-		f.emitted = true
-		cp := *f
-		toEmit = append(toEmit, &cp)
-		delete(p.flows, k)
-	}
+	flows := p.flows
+	p.flows = make(map[connTuple]*flowState)
 	p.flowMu.Unlock()
 
-	for _, f := range toEmit {
-		p.emitFlow(f, "capture failed")
+	for _, f := range flows {
+		if !f.emitted && !f.l7 && !f.firstSeen.IsZero() {
+			p.emitFlow(f, "capture failed")
+		}
 	}
 }
 
