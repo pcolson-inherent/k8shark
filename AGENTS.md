@@ -169,7 +169,9 @@ user-visible capability.
   `/api/capture/session` is served from the 5 s reconcile pass's snapshot (`observedAt`; refreshed on
   start/stop/expiry, live read only past 10 s), so Kubernetes API calls don't grow with open dashboards.
 - **Continuous export**: JSONL file (rotating, writable volume in Helm, `k8shark_hub_export_file_disabled`) and
-  batched webhook (`hub.export.file` / `hub.export.webhook`, both unset by default).
+  batched webhook (`hub.export.file` / `hub.export.webhook`, both unset by default). A 32 MiB payload
+  budget covers queued entries and in-flight webhook bodies. The hub closes worker sockets before the
+  final export drain and counts entries dropped at the shutdown deadline.
 - **Hubble integration** (`--hubble-relay`, h2c or TLS/mTLS, hand-rolled gRPC): streams Cilium PolicyVerdict +
   Drop events while someone is watching; `/api/policies` joins CNP/CCNP/NetworkPolicy inventory with live
   allowed/denied/audit counters (incl. implicit default-deny); `/api/policy-verdicts` (`policy_verdicts.go`)
@@ -236,7 +238,7 @@ user-visible capability.
 - **Capture controls**: start/stop on-demand sessions with duration, restart during stopping, "capture off"
   state, auto-off notice.
 - **Exports**: JSON (fetches full entries; unavailable details remain marked `compact` in a `-partial` file),
-  CSV (summary columns), PCAP (synthetic packets reconstructed from entries, with only full entries in the local fallback).
+  CSV (summary columns), PCAP (synthetic packets reconstructed from retained entries; an explicit partial export uses only full visible rows when the hub export fails).
 - Light/dark theme, keyboard sorting and row navigation, a focus-trapped comparison dialog with focus
   restoration, and a resizable detail panel.
 

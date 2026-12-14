@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { usePolicies, type PolicyRow } from "../policy";
+import { usePolicies, policyDecision, type PolicyRow } from "../policy";
 import { InvestigationStatus } from "./InvestigationStatus";
 import { EmptyState } from "./ui/EmptyState";
 import { LoadingState } from "./ui/LoadingState";
@@ -55,7 +55,10 @@ export function PoliciesView({ onApply }: { onApply: (clause: string) => void })
   }, [data, show]);
 
   const hubble = data?.hubble;
-  const pivot = (p: PolicyRow) => onApply(`protocol == cilium and policy.name == "${p.key}"`);
+  const pivot = (p: PolicyRow) => {
+    const decision = policyDecision(p.key, p.kind);
+    onApply(`protocol == cilium and (${decision}${p.includesKindless ? ` or ${policyDecision(p.key)}` : ""})`);
+  };
 
   return (
     <div className="top-view policies-view">
@@ -129,11 +132,11 @@ export function PoliciesView({ onApply }: { onApply: (clause: string) => void })
               }}
               title={`show the flows ${p.key} decided`}
             >
-              <td title={p.kind}>{KIND_SHORT[p.kind] ?? p.kind}</td>
+              <td title={p.kind}>{KIND_SHORT[p.kind] ?? (p.kind || "unattributed")}</td>
               <td className="top-key">
                 {p.key}
                 {!p.inInventory && p.kind !== "implicit" && (
-                  <span className="policy-kind" title="reported by Hubble but not found in the k8s API"> (not listed)</span>
+                  <span className="policy-kind" title="reported by Hubble without a matching inventory attribution"> (not listed)</span>
                 )}
               </td>
               <td className="mono policy-selector">{p.selector || "—"}</td>
