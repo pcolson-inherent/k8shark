@@ -162,6 +162,21 @@ describe("EntryDetail", () => {
     expect(screen.queryByText(/ttl 32768/)).not.toBeInTheDocument();
   });
 
+  it("shows TXT chunk boundaries without raw capture and keeps legacy data", async () => {
+    const entry: Entry = { ...httpEntry, protocol: "dns", response: { dns: { answers: [
+      { name: "split", type: "TXT", data: '"ab" "cd"' },
+      { name: "single", type: "TXT", data: "ab cd" },
+      { name: "empty", type: "TXT", data: '""' },
+      { name: "legacy", type: "TXT", data: "legacy text" },
+    ] } } };
+    render(<EntryDetail entry={entry} onClose={vi.fn()} />);
+    await userEvent.click(screen.getByRole("tab", { name: "response" }));
+    expect(screen.getByText('split → "ab" "cd"')).toBeInTheDocument();
+    expect(screen.getByText("single → ab cd")).toBeInTheDocument();
+    expect(screen.getByText('empty → ""')).toBeInTheDocument();
+    expect(screen.getByText("legacy → legacy text")).toBeInTheDocument();
+  });
+
   it("distinguishes partial MySQL capture from a server error while showing observed results", async () => {
     const user = userEvent.setup();
     const entry: Entry = {
