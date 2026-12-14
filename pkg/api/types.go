@@ -395,6 +395,8 @@ type Entry struct {
 	LatencyUnknown bool `json:"latencyUnknown,omitempty"`
 	// CaptureEpoch is worker-local metadata for validating queued entries.
 	CaptureEpoch uint64 `json:"-"`
+	// HubCaptureGeneration is hub-local metadata for matching HTTP completions.
+	HubCaptureGeneration string `json:"-"`
 	// HTTPStreamFinal is worker queue metadata, sent in Envelope.HTTPUpdates.
 	HTTPStreamFinal bool `json:"-"`
 	// HTTPStreamRevision is assigned by the hub when an open response ends.
