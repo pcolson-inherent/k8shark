@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -143,6 +144,115 @@ func TestCaptureLoopSurfacesPcapReadError(t *testing.T) {
 		if e.Protocol != api.ProtocolICMP {
 			t.Errorf("entry %d: protocol = %q, want icmp", i, e.Protocol)
 		}
+	}
+}
+
+// mkUDPv4Packet builds a real Ethernet+IPv4+UDP wire packet on a non-DNS port
+// pair, so route() accounts it as a generic UDP flow (trackUDP) instead of
+// handing it to the DNS handler.
+func mkUDPv4Packet(t *testing.T, srcPort, dstPort uint16, payload string) gopacket.Packet {
+	t.Helper()
+	eth := &layers.Ethernet{
+		SrcMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 1},
+		DstMAC:       net.HardwareAddr{0x02, 0, 0, 0, 0, 2},
+		EthernetType: layers.EthernetTypeIPv4,
+	}
+	ip := &layers.IPv4{
+		Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolUDP,
+		SrcIP: net.IPv4(10, 0, 0, 1), DstIP: net.IPv4(10, 0, 0, 2),
+	}
+	udp := &layers.UDP{SrcPort: layers.UDPPort(srcPort), DstPort: layers.UDPPort(dstPort)}
+	if err := udp.SetNetworkLayerForChecksum(ip); err != nil {
+		t.Fatal(err)
+	}
+	buf := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
+	if err := gopacket.SerializeLayers(buf, opts, eth, ip, udp, gopacket.Payload(payload)); err != nil {
+		t.Fatal(err)
+	}
+	return gopacket.NewPacket(buf.Bytes(), layers.LayerTypeEthernet, gopacket.Default)
+}
+
+// TestCaptureLoopFinalizesFlowsBeforePcapReadError pins the flow-accounting
+// half of the corruption path that TestCaptureLoopSurfacesPcapReadError cannot
+// see: ICMP entries are emitted per packet, but a generic UDP flow (like an
+// open TCP flow) only reaches the sink through flushFlows' idle sweep — which
+// never runs when the very next record is corrupt and the loop exits at once.
+// One valid UDP datagram followed by a truncated record used to lose the whole
+// flow with the process.
+//
+// The datagram's timestamp is deliberately in the future: an idle-based flush
+// keyed off the wall clock could never emit it, so the assertion also pins
+// that finalization consults no timestamps at all.
+func TestCaptureLoopFinalizesFlowsBeforePcapReadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "udp-then-truncated.pcap")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := pcapgo.NewWriter(f)
+	if err := w.WriteFileHeader(65536, layers.LinkTypeEthernet); err != nil {
+		t.Fatal(err)
+	}
+	data := mkUDPv4Packet(t, 40000, 41000, "one valid datagram").Data()
+	ci := gopacket.CaptureInfo{
+		Timestamp:     time.Now().Add(time.Hour), // future: no wall-clock idle sweep could emit this flow
+		CaptureLength: len(data),
+		Length:        len(data),
+	}
+	if err := w.WritePacket(ci, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	appendPcapBytes(t, path, pcapRecordHeader(60, 60)) // truncated record: header, no payload
+
+	src, err := capture.NewFileSource(path)
+	if err != nil {
+		t.Fatalf("NewFileSource: %v", err)
+	}
+	defer src.Close()
+
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	failed := make(chan error, 1)
+	done := make(chan error, 1)
+	go func() { done <- captureLoopWithFailure(ctx, discardLogger(), p, src, nil, failed) }()
+
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "truncated packet record") {
+			t.Fatalf("captureLoopWithFailure err = %v, want the truncation error", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("captureLoopWithFailure did not return for a truncated pcap")
+	}
+	select {
+	case <-failed:
+	default:
+		t.Fatal("the read error was not signaled on the failed channel")
+	}
+
+	// The valid UDP datagram must have been finalized into an entry before the
+	// failure was signaled — not left to an idle sweep that never ran.
+	got := drain(s)
+	if len(got) != 1 {
+		t.Fatalf("got %d entries, want 1 (the valid UDP flow read before the truncation)", len(got))
+	}
+	e := got[0]
+	if e.Protocol != api.ProtocolUDP {
+		t.Errorf("protocol = %q, want udp", e.Protocol)
+	}
+	// newFlow orients the higher port as the client side.
+	if e.Source.IP != "10.0.0.2" || e.Source.Port != 41000 || e.Destination.IP != "10.0.0.1" || e.Destination.Port != 40000 {
+		t.Errorf("src/dst = %s:%d -> %s:%d, want 10.0.0.2:41000 -> 10.0.0.1:40000",
+			e.Source.IP, e.Source.Port, e.Destination.IP, e.Destination.Port)
+	}
+	if e.Request.Packets != 1 || e.Request.Bytes == 0 {
+		t.Errorf("flow accounting = %d packets / %d bytes, want the datagram counted", e.Request.Packets, e.Request.Bytes)
 	}
 }
 

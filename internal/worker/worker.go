@@ -533,6 +533,13 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 						// preceding valid packets must be enqueued first.
 						assembler.FlushAll()
 						p.scopeReaders.Wait()
+						// Generic L4 flows (every UDP flow, and TCP flows
+						// that never saw FIN/RST) only reach the sink via
+						// flushFlows' idle sweep, which never runs again
+						// once this loop exits — finalize them here so a
+						// valid datagram read just before the corruption is
+						// not lost with the process.
+						p.finalizeFlows()
 						if failed != nil {
 							failed <- rerr
 						}
