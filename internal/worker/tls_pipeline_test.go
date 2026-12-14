@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -383,9 +384,32 @@ func TestSniffedRedisServerSideDirections(t *testing.T) {
 	}
 }
 
+func TestSniffedRedisServerSideIntegerCommands(t *testing.T) {
+	for _, command := range []string{"INCR", "TTL"} {
+		t.Run(command, func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "", discardLogger())
+			client := connID{srcIP: "client", dstIP: "server", srcPort: 50000, dstPort: 6380}
+			server := connID{srcIP: client.dstIP, dstIP: client.srcIP, srcPort: client.dstPort, dstPort: client.srcPort}
+			h2 := p.newH2Pair(client)
+			request := "*2\r\n$" + strconv.Itoa(len(command)) + "\r\n" + command + "\r\n$1\r\nk\r\n"
+			p.consumeSniffedStream(client, strings.NewReader(request), false, &h2Direction{pair: h2, side: 0})
+			p.consumeSniffedStream(server, strings.NewReader(":1\r\n"), true, &h2Direction{pair: h2, side: 1})
+			select {
+			case e := <-s.ch:
+				if e.Request.Command != command+" k" || e.Response.Summary == "" || e.Pairing != "" {
+					t.Fatalf("unexpected entry: %+v", e)
+				}
+			default:
+				t.Fatal("request and integer reply were not paired")
+			}
+		})
+	}
+}
+
 func TestSniffedRedisRepliesOnOpenStreams(t *testing.T) {
 	for _, transport := range []string{"nonstandard-port", "decrypted"} {
-		for _, reply := range []string{"+OK\r\n", ":1\r\n", "_\r\n", "*2\r\n$1\r\na\r\n$1\r\nb\r\n"} {
+		for _, reply := range []string{"+OK\r\n", ":1\r\n", "_\r\n", "*0\r\n", "*-1\r\n", "*1\r\n$4\r\nPING\r\n", "*2\r\n$1\r\na\r\n$1\r\nb\r\n"} {
 			t.Run(transport+"/"+strings.TrimSpace(reply), func(t *testing.T) {
 				s := newSink("", "", "n", discardLogger())
 				p := newPipeline(s, "n", "", discardLogger())
@@ -462,6 +486,26 @@ func TestSniffedRedisArrayReplyBeforeRequestEnqueued(t *testing.T) {
 				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("array reply was not paired")
+			}
+		})
+	}
+}
+
+func TestRedisEmptyArraySniffDoesNotWaitForNextByte(t *testing.T) {
+	for _, reply := range []string{"*0\r\n", "*-1\r\n"} {
+		t.Run(strings.TrimSpace(reply), func(t *testing.T) {
+			reader, writer := io.Pipe()
+			done := make(chan bool, 1)
+			go func() { done <- redisArrayStartsCommand(bufio.NewReader(reader)) }()
+			defer func() { _ = writer.Close(); _ = reader.Close() }()
+			go func() { _, _ = io.WriteString(writer, reply) }()
+			select {
+			case command := <-done:
+				if command {
+					t.Fatal("empty array classified as command")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("sniff waited beyond the complete array header")
 			}
 		})
 	}

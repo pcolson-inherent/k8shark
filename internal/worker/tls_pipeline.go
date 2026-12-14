@@ -278,18 +278,19 @@ func (p *pipeline) consumeSniffedStream(c connID, r io.Reader, isRequest bool, h
 		// supplies stronger direction evidence than the array marker.
 		if first, _ := br.Peek(1); len(first) == 1 && first[0] == '*' {
 			req = isRequest
-			// TLS read/write is a process-relative hint. Inspect the first
-			// array element before consulting the queue, since the opposite
-			// reader may not have enqueued its request yet.
-			if h2 != nil && wire == nil && redisArrayStartsCommand(br) {
-				req = true
-			}
+			queued := false
 			p.mu.Lock()
 			if cs := p.conns[c.key()]; cs != nil && len(cs.reqs) > 0 && cs.reqs[0].protocol == api.ProtocolRedis {
 				src, _ := c.endpoints()
 				req = cs.reqs[0].src.IP == src.IP && cs.reqs[0].src.Port == src.Port
+				queued = true
 			}
 			p.mu.Unlock()
+			// TLS direction is process-relative. When no request is queued,
+			// recognize commands even if the capture is on the server side.
+			if !queued && h2 != nil && wire == nil && redisArrayStartsCommand(br) {
+				req = true
+			}
 		}
 	}
 	switch proto {
@@ -316,7 +317,14 @@ func redisArrayStartsCommand(br *bufio.Reader) bool {
 			return false
 		}
 		first := strings.Index(string(b), "\r\n")
-		if first < 0 || len(b) <= first+2 {
+		if first < 0 {
+			continue
+		}
+		count, err := strconv.Atoi(string(b[1:first]))
+		if err != nil || count <= 0 {
+			return false
+		}
+		if len(b) <= first+2 {
 			continue
 		}
 		if b[first+2] != '$' {
@@ -338,7 +346,7 @@ func redisArrayStartsCommand(br *bufio.Reader) bool {
 			return false
 		}
 		switch strings.ToUpper(string(b[start : start+length])) {
-		case "PING", "GET", "SET", "MGET", "MSET", "DEL", "EXISTS", "AUTH", "HELLO", "SELECT", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE", "PUBLISH", "SPUBLISH", "LRANGE", "HGET", "HGETALL", "HSET", "SCAN", "MULTI", "EXEC", "QUIT", "COMMAND", "CLIENT", "CONFIG", "INFO", "EVAL", "EVALSHA":
+		case "PING", "GET", "SET", "MGET", "MSET", "DEL", "EXISTS", "INCR", "TTL", "AUTH", "HELLO", "SELECT", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE", "PUBLISH", "SPUBLISH", "LRANGE", "HGET", "HGETALL", "HSET", "SCAN", "MULTI", "EXEC", "QUIT", "COMMAND", "CLIENT", "CONFIG", "INFO", "EVAL", "EVALSHA":
 			return true
 		}
 		return false
