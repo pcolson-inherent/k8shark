@@ -53,7 +53,7 @@ Everything below is on `main`. Keep this list in sync when you add, change or re
 user-visible capability.
 
 ### Capture (worker DaemonSet)
-- **AF_PACKET capture** (Linux, cgo) with a kernel BPF port filter, TPACKET_V3 ring, kernel drop counters
+- **AF_PACKET capture** (Linux, cgo) on all ports, with a TPACKET_V3 ring, kernel drop counters
   (`ringPackets`/`ringDrops`), IPv4 + IPv6 (incl. ICMPv6), dedup of packets seen twice on `any`.
 - **TCP reassembly** (gopacket `tcpassembly`) with bounded memory, loss detection (`tcpLossEvents`) that purges
   pending pairing state instead of mispairing.
@@ -74,8 +74,8 @@ user-visible capability.
   payload values (Redis values, WS/AMQP payloads, PG params/columns), keeping what filters, pairing, timing and
   namespaces need; explicit capture flags override it. Loses body filters, PCAP payloads, cURL bodies and most
   AppSec detection.
-- Capture tuning: `--body-bytes`, `--raw-bytes` (<0 disables raw), `--capture-bodies`, `--iface`, custom ports
-  (`--http-ports`, `--redis-ports`, `--valkey-ports`, `--amqp-ports`, `--memcached-ports`).
+- Capture tuning: `--body-bytes`, `--raw-bytes` (<0 disables raw), `--capture-bodies`, `--iface`, protocol dispatch ports
+  (`--redis-ports`, `--valkey-ports`, `--amqp-ports`, `--memcached-ports`).
 - **Byte budgets** (`--pending-budget-bytes`, `--queue-budget-bytes`; Helm `worker.budgets.*`; 32 MiB each):
   requests awaiting a reply and entries queued for the hub are capped in bytes, not only in count. A request
   that does not fit is emitted unpaired (FIFO protocols quarantine the connection); the queue drops newest.
@@ -232,7 +232,8 @@ user-visible capability.
 - **DNS troubleshooting**: scoped observations and reply states, with a source-pod selector and inferred
   UDP-to-TCP fallback and search-suffix retries (anchored to an observed unsuffixed query).
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).
-- **Capture controls**: start/stop on-demand sessions with duration, "capture off" state, auto-off notice.
+- **Capture controls**: start/stop on-demand sessions with duration, restart during stopping, "capture off"
+  state, auto-off notice.
 - **Exports**: JSON (fetches full entries; unavailable details remain marked `compact` in a `-partial` file),
   CSV (summary columns), PCAP (synthetic packets reconstructed from entries, with only full entries in the local fallback).
 - Light/dark theme, keyboard sorting and row navigation, a focus-trapped comparison dialog with focus

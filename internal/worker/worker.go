@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -43,14 +42,6 @@ type Options struct {
 	ValkeyPorts    []int // RESP ports labelled "valkey"
 	AMQPPorts      []int // extra AMQP 0-9-1 ports (in addition to the 5672 default)
 	MemcachedPorts []int // extra Memcached text ports (in addition to 11211)
-
-	// HTTPPorts lists extra TCP ports to admit through the kernel-level
-	// capture filter for HTTP traffic (in addition to the 80/8080 defaults).
-	// Userspace dispatch already sniffs HTTP on any port that isn't claimed
-	// by redis/postgres/amqp (see consumeStream's "else" branch) — this flag
-	// only exists because the kernel filter can't do that same "else"
-	// dispatch and must be told explicit ports up front.
-	HTTPPorts []int
 
 	// Capture-depth bounds (all per-direction). Defaults preserve prior behavior.
 	CaptureBodies bool // capture & render request/response bodies (default true)
@@ -205,7 +196,7 @@ func runCaptureSources(ctx context.Context, log *slog.Logger, opts Options, s *s
 		admit = s.scope.admitPacket
 	}
 	openLive := func() (capture.PacketSource, error) {
-		return capture.NewLive(opts.Iface, snaplen, capturePorts(opts), log, admit)
+		return capture.NewLive(opts.Iface, snaplen, log, admit)
 	}
 
 	// Offline pcap ingest (EXT-2) takes precedence over live capture and needs
@@ -593,49 +584,6 @@ func buildAMQPPorts(extra []int) map[int]bool {
 	for _, port := range extra {
 		ports[port] = true
 	}
-	return ports
-}
-
-// defaultHTTPPorts are admitted through the kernel filter even when the
-// operator hasn't set --http-ports, matching the ports the old hardcoded
-// filter always let through.
-var defaultHTTPPorts = []int{80, 8080}
-
-// capturePorts builds the kernel-level BPF filter's TCP/UDP port lists (see
-// capture.Ports) from every port source the worker knows about: the fixed
-// protocol defaults plus every operator override. A port missing from this
-// list never reaches userspace at all — the kernel drops it before route()
-// or any dissector sees it — so this must stay a superset of every port
-// consumeStream can dispatch by port.
-func capturePorts(opts Options) capture.Ports {
-	tcp := map[int]bool{
-		redisPort: true, pgPort: true, amqpPort: true, dnsPort: true,
-		mysqlPort: true, mongoPort: true, kafkaPort: true, memcachedPort: true,
-	}
-	for _, p := range defaultHTTPPorts {
-		tcp[p] = true
-	}
-	for _, p := range opts.RedisPorts {
-		tcp[p] = true
-	}
-	for _, p := range opts.ValkeyPorts {
-		tcp[p] = true
-	}
-	for _, p := range opts.AMQPPorts {
-		tcp[p] = true
-	}
-	for _, p := range opts.MemcachedPorts {
-		tcp[p] = true
-	}
-	for _, p := range opts.HTTPPorts {
-		tcp[p] = true
-	}
-
-	ports := capture.Ports{UDP: []int{53}} // DNS
-	for p := range tcp {
-		ports.TCP = append(ports.TCP, p)
-	}
-	sort.Ints(ports.TCP) // deterministic program, easier to reason about and test
 	return ports
 }
 

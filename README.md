@@ -39,7 +39,7 @@ A single Go binary provides three roles, selected by sub-command:
 
 ## Capabilities
 
-- **Packet capture and replay.** Linux workers use AF_PACKET and TCP reassembly. Plaintext dissection covers HTTP/1.x and WebSocket, DNS over UDP/TCP, Redis/Valkey, Memcached text, PostgreSQL, MySQL/MariaDB, MongoDB, Kafka and AMQP 0-9-1, alongside generic TCP/UDP and ICMP. Reassembly reserves both directions at the opening SYN, up to 2,048 connections per worker. Connections already in progress or over the limit retain L4 metadata without raw payload; rejected opening SYNs are logged. Memcached retains command and outcome metadata, counts and sizes. Kafka distinguishes decoded errors and successes from partial or unknown outcomes. Pairing gaps are surfaced in entries. See the [protocol inventory](AGENTS.md#protocols--dispatch).
+- **Packet capture and replay.** Linux workers use AF_PACKET and TCP reassembly. Live capture has no kernel port allowlist. Capture is limited to interfaces visible to the workers and can drop packets under load. Port settings for Redis, Valkey, AMQP and Memcached only guide protocol decoding. Plaintext dissection covers HTTP/1.x and WebSocket, DNS over UDP/TCP, Redis/Valkey, Memcached text, PostgreSQL, MySQL/MariaDB, MongoDB, Kafka and AMQP 0-9-1, alongside generic TCP/UDP and ICMP. Reassembly reserves both directions at the opening SYN, up to 2,048 connections per worker. Connections already in progress or over the limit retain L4 metadata without raw payload; rejected opening SYNs are logged. Memcached retains command and outcome metadata, counts and sizes. Kafka distinguishes decoded errors and successes from partial or unknown outcomes. Pairing gaps are surfaced in entries. See the [protocol inventory](AGENTS.md#protocols--dispatch).
 - **HTTP/2 + gRPC** — h2c prior knowledge over packet capture or pcap replay, and HTTP/2 over
   TLS when OpenSSL/BoringSSL uprobes observe the decrypted connection from its start. Filter with
   `http.version == "HTTP/2.0"` and [`grpc.status`, `grpc.service`, `grpc.method`, or `http2.outcome`](docs/ifl.md#http2-and-grpc).
@@ -50,9 +50,8 @@ A single Go binary provides three roles, selected by sub-command:
   raw payloads are exported, regardless of capture flags. These metadata-only entries are not mirrored to
   CrowdSec AppSec.
   Detection requires the connection start and the client preface. HTTP/1.1 `Upgrade: h2c` is not decoded
-  past the HTTP/1.1 handshake. Server push is unsupported. Use `--http-ports` for h2c
-  ports outside the live capture defaults (80 and 8080). Decrypted HTTP/2 entries have unknown latency
-  because TLS records carry no wire timestamps. Capture gaps, invalid framing/HPACK, and decoder limits
+  past the HTTP/1.1 handshake. Server push is unsupported. h2c can be observed on any port not assigned to a different dissector.
+  Decrypted HTTP/2 entries have unknown latency because TLS records carry no wire timestamps. Capture gaps, invalid framing/HPACK, and decoder limits
   stop decoding the connection rather than trying to resynchronize. Limits include 16 KiB per frame
   (even if a peer advertised more), 32 KiB per compressed or decoded header block, 32 header fragments,
   4 KiB per field string or directional HPACK table, 1 KiB retained path or authority,
@@ -306,7 +305,8 @@ syncPolicy:
 Stopping adds the reserved `k8shark.io/capture-disabled: "true"` node selector;
 starting removes only that key. Never apply this label to nodes or configure it
 in `worker.nodeSelector`. A stopped DaemonSet targets zero nodes, so Kubernetes
-removes worker pods and standard Argo CD health checks remain usable.
+removes worker pods and standard Argo CD health checks remain usable. The
+dashboard offers **restart capture** while Kubernetes is finishing a stop.
 
 When upgrading from scheduling gates, the hub removes only the legacy
 `k8shark.io/capture-stopped` gate and preserves an active session's expiry.

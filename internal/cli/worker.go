@@ -49,7 +49,9 @@ func workerCmd() *cobra.Command {
 	cmd.Flags().IntSliceVar(&opts.ValkeyPorts, "valkey-ports", nil, "RESP ports labelled valkey")
 	cmd.Flags().IntSliceVar(&opts.AMQPPorts, "amqp-ports", nil, "extra AMQP 0-9-1 ports (in addition to 5672)")
 	cmd.Flags().IntSliceVar(&opts.MemcachedPorts, "memcached-ports", nil, "extra Memcached text ports (in addition to 11211)")
-	cmd.Flags().IntSliceVar(&opts.HTTPPorts, "http-ports", nil, "extra TCP ports to admit through the kernel capture filter for HTTP traffic (in addition to 80/8080); userspace already dissects HTTP on any unclaimed port, this only unblocks the kernel filter")
+	// Keep accepting legacy invocations and deployment manifests.
+	cmd.Flags().IntSlice("http-ports", nil, "legacy port allowlist extension")
+	_ = cmd.Flags().MarkDeprecated("http-ports", "live capture accepts all ports by default")
 	cmd.Flags().StringVar(&opts.CaptureProfile, "capture-profile", worker.ProfileFull, "full, or metadata: no bodies, raw samples or header dump, essential headers only, no stored values; explicit capture flags override it")
 	cmd.Flags().StringVar(&opts.CaptureHeaders, "capture-headers", "", "HTTP headers to keep: all or essential (default: all, or essential with --capture-profile=metadata)")
 	cmd.Flags().BoolVar(&opts.CaptureBodies, "capture-bodies", true, "capture and store request/response bodies")

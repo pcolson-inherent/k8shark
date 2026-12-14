@@ -300,12 +300,8 @@ worker:
   # memcachedPorts: extra Memcached text ports (11211 is always included).
   # Memcached capture retains counts and outcomes, not keys, values or raw bytes.
   memcachedPorts: []
-  # httpPorts: extra TCP ports carrying HTTP, in addition to the 80/8080
-  # defaults — e.g. [3000, 8000, 9090] for common non-standard app ports.
-  # Userspace already dissects HTTP on any port not claimed by redis/postgres/
-  # amqp; this only admits the port through the kernel-level capture filter
-  # (see internal/worker/capture/bpf.go), without which it's silently dropped
-  # before the worker ever sees it.
+  # Deprecated. Kept for older worker images and existing deployments.
+  # Current workers capture on all ports and ignore this setting.
   httpPorts: []
   # capture: what each entry carries.
   capture:
