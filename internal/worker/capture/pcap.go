@@ -1,6 +1,8 @@
 package capture
 
 import (
+	"bufio"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 )
 
@@ -36,25 +39,53 @@ type fileSource struct {
 // NewFileSource opens a pcap file and streams its packets. The caller drives it
 // exactly like a live source (Packets/Stats/Close); after the packet channel
 // closes, Err reports why the stream ended. The classic pcap and the
-// newer pcapng formats are both accepted (pcapgo autodetects).
+// newer pcapng formats are both accepted, including gzip-compressed files.
 func NewFileSource(path string) (PacketSource, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	r, err := pcapgo.NewReader(f)
+	input := bufio.NewReader(f)
+	magic, err := input.Peek(2)
+	if err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
+		var gz *gzip.Reader
+		gz, err = gzip.NewReader(input)
+		if err == nil {
+			input = bufio.NewReader(gz)
+		}
+	}
+	var reader packetReader
+	var linkType layers.LinkType
+	var mixed bool
+	if err == nil {
+		magic, err = input.Peek(4)
+		if err == nil && string(magic) == "\x0a\x0d\x0d\x0a" {
+			var ng *pcapgo.NgReader
+			ng, err = pcapgo.NewNgReader(input, pcapgo.NgReaderOptions{WantMixedLinkType: true})
+			reader, mixed = ng, true
+		} else if err == nil {
+			var classic *pcapgo.Reader
+			classic, err = pcapgo.NewReader(input)
+			if err == nil {
+				reader, linkType = classic, classic.LinkType()
+			}
+		}
+	}
 	if err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("%s: not a valid pcap file: %w", path, err)
+		return nil, fmt.Errorf("%s: not a valid pcap or pcapng file: %w", path, err)
 	}
 	s := &fileSource{f: f, path: path, ch: make(chan gopacket.Packet, 256), stop: make(chan struct{})}
-	go s.run(r)
+	go s.run(reader, linkType, mixed)
 	return s, nil
 }
 
-func (s *fileSource) run(r *pcapgo.Reader) {
+type packetReader interface {
+	ReadPacketData() ([]byte, gopacket.CaptureInfo, error)
+}
+
+func (s *fileSource) run(r packetReader, linkType layers.LinkType, mixed bool) {
 	defer close(s.ch)
-	linkType := r.LinkType()
 	for {
 		data, ci, err := r.ReadPacketData()
 		if err != nil {
@@ -66,6 +97,16 @@ func (s *fileSource) run(r *pcapgo.Reader) {
 				s.setErr(fmt.Errorf("%s: %w", s.path, rerr))
 			}
 			return
+		}
+		if mixed {
+			var ok bool
+			if len(ci.AncillaryData) > 0 {
+				linkType, ok = ci.AncillaryData[0].(layers.LinkType)
+			}
+			if !ok {
+				s.setErr(fmt.Errorf("%s: pcapng packet has no interface link type", s.path))
+				return
+			}
 		}
 		pkt := gopacket.NewPacket(data, linkType, gopacket.Lazy)
 		m := pkt.Metadata()
