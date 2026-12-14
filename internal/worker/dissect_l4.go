@@ -101,11 +101,41 @@ type segFingerprint struct {
 // third delivery of the same packet still compares against the original
 // arrival instead of the second one.
 func (fp *segFingerprint) seenRecently(seq uint32, length int, ts time.Time) bool {
-	if !fp.at.IsZero() && fp.seq == seq && fp.len == length && ts.Sub(fp.at) < dedupWindow {
+	delta := ts.Sub(fp.at)
+	if !fp.at.IsZero() && !ts.IsZero() && fp.seq == seq && fp.len == length && delta > -dedupWindow && delta < dedupWindow {
 		return true
 	}
 	*fp = segFingerprint{seq: seq, len: length, at: ts}
 	return false
+}
+
+// observeTime keeps capture bounds independent of packet arrival order.
+func (f *flowState) observeTime(ts time.Time) {
+	if ts.IsZero() {
+		return
+	}
+	if f.firstSeen.IsZero() || ts.Before(f.firstSeen) {
+		f.firstSeen = ts
+	}
+	if f.lastSeen.IsZero() || ts.After(f.lastSeen) {
+		f.lastSeen = ts
+	}
+}
+
+// accountSequence uses TCP serial number arithmetic (within half the sequence
+// space) and advances the high-water mark even for a partial overlap.
+func (f *flowState) accountSequence(seq uint32, length int, next *uint32, have *bool) {
+	end := seq + uint32(length)
+	if !*have {
+		*next, *have = end, true
+		return
+	}
+	if int32(seq-*next) < 0 {
+		f.retransmits++
+	}
+	if int32(end-*next) > 0 {
+		*next = end
+	}
 }
 
 // rawView snapshots the flow's sampled payload as a RawView, or nil if none
@@ -244,16 +274,18 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 		f = newFlow(api.ProtocolTCP, netFlow, transport, ts)
 		p.flows[key] = f
 		p.evictOverCapLocked()
-	} else if f.firstSeen.IsZero() {
+	} else if f.proto == "" {
 		// Was created by markL7 before any packet; fill in orientation.
 		nf := newFlow(api.ProtocolTCP, netFlow, transport, ts)
-		f.src, f.dst, f.firstSeen = nf.src, nf.dst, ts
+		f.proto, f.src, f.dst = nf.proto, nf.src, nf.dst
 		f.clientNetEP, f.clientTrEP = nf.clientNetEP, nf.clientTrEP
 	}
 	if meta.noPayload && !f.noRaw {
 		f.noRaw = true
 		f.rawBuf, f.rawTotal = nil, 0
 	}
+
+	f.observeTime(ts)
 
 	// Per-direction accounting. The flow is oriented client->server by newFlow,
 	// so a packet whose (netFlow.Src, transport.Src) equals the recorded client
@@ -281,13 +313,11 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 			fp = &f.lastServerSeg
 		}
 		if fp.seenRecently(tcp.Seq, payloadLen, ts) {
-			f.lastSeen = ts
 			p.flowMu.Unlock()
 			return
 		}
 	}
 
-	f.lastSeen = ts
 	f.packets++
 	f.bytes += int64(length)
 	if !f.noRaw {
@@ -318,12 +348,7 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 		f.clientFlags |= tcpFlagSet(tcp)
 		f.window = int(tcp.Window)
 		if payloadLen > 0 {
-			if f.haveSeqClient && tcp.Seq < f.nextSeqClient {
-				f.retransmits++
-			} else {
-				f.nextSeqClient = tcp.Seq + uint32(payloadLen)
-				f.haveSeqClient = true
-			}
+			f.accountSequence(tcp.Seq, payloadLen, &f.nextSeqClient, &f.haveSeqClient)
 		}
 		if tcp.SYN && !tcp.ACK {
 			f.seqStart = tcp.Seq
@@ -336,12 +361,7 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 		f.serverPackets++
 		f.serverFlags |= tcpFlagSet(tcp)
 		if payloadLen > 0 {
-			if f.haveSeqServer && tcp.Seq < f.nextSeqServer {
-				f.retransmits++
-			} else {
-				f.nextSeqServer = tcp.Seq + uint32(payloadLen)
-				f.haveSeqServer = true
-			}
+			f.accountSequence(tcp.Seq, payloadLen, &f.nextSeqServer, &f.haveSeqServer)
 		}
 		if tcp.SYN && tcp.ACK {
 			f.ackStart = tcp.Seq
@@ -387,7 +407,7 @@ func parseMSS(opts []layers.TCPOption) int {
 // buildL4Info renders a flowState copy into the wire L4Info. Returns nil if the
 // flow never saw a packet (only a markL7 placeholder).
 func buildL4Info(f *flowState) *api.L4Info {
-	if f.firstSeen.IsZero() {
+	if f.packets == 0 {
 		return nil
 	}
 	info := &api.L4Info{
@@ -400,7 +420,7 @@ func buildL4Info(f *flowState) *api.L4Info {
 		ClientPackets: f.clientPackets, ServerPackets: f.serverPackets,
 		HeaderHex: f.headerHex,
 	}
-	if !f.synTS.IsZero() && !f.synAckTS.IsZero() {
+	if !f.synTS.IsZero() && !f.synAckTS.IsZero() && !f.synAckTS.Before(f.synTS) {
 		info.RTTMs = float64(f.synAckTS.Sub(f.synTS).Microseconds()) / 1000.0
 	}
 	return info
@@ -411,7 +431,7 @@ func buildL4Info(f *flowState) *api.L4Info {
 func (p *pipeline) snapshotL4(key connTuple) *api.L4Info {
 	p.flowMu.Lock()
 	f := p.flows[key]
-	if f == nil || f.firstSeen.IsZero() {
+	if f == nil || f.packets == 0 {
 		p.flowMu.Unlock()
 		return nil
 	}
@@ -430,8 +450,12 @@ func (p *pipeline) trackUDP(netFlow, transport gopacket.Flow, length int, ts tim
 		f = newFlow(api.ProtocolUDP, netFlow, transport, ts)
 		p.flows[key] = f
 		p.evictOverCapLocked()
+	} else if f.proto == "" {
+		nf := newFlow(api.ProtocolUDP, netFlow, transport, ts)
+		f.proto, f.src, f.dst = nf.proto, nf.src, nf.dst
+		f.clientNetEP, f.clientTrEP = nf.clientNetEP, nf.clientTrEP
 	}
-	f.lastSeen = ts
+	f.observeTime(ts)
 	f.packets++
 	f.bytes += int64(length)
 	f.captureRaw(payload, p.rawCap)
@@ -492,7 +516,7 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 			continue
 		}
 		if now.Sub(f.lastSeen) > idle {
-			if !f.l7 && !f.firstSeen.IsZero() {
+			if !f.l7 && f.packets > 0 {
 				cp := *f
 				toEmit = append(toEmit, &cp)
 				// Mark it emitted *now*, while we still hold the lock and while

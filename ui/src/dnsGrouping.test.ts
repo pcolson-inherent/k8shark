@@ -422,6 +422,25 @@ describe("groupDns: UDP→TCP fallback inference", () => {
   const tcpAnswer = (at: number) =>
     paired({ pod: POD_A, qname: "big.example.com", qtype: "A", transport: "tcp", outcome: "answer", rcode: "0", at });
 
+  it("matches ASCII case changes while preserving spelling and one-to-one reply timing", () => {
+    const udp = paired({ pod: POD_A, qname: "Api.Example.com", qtype: "A", transport: "udp", outcome: "other", rcode: "0", truncated: true, at: 1_000, elapsedMs: 100 });
+    const overlap = paired({ pod: POD_A, qname: "API.EXAMPLE.COM", qtype: "A", transport: "tcp", outcome: "answer", rcode: "0", at: 1_050 });
+    const retry = paired({ pod: POD_A, qname: "api.example.com", qtype: "A", transport: "tcp", outcome: "answer", rcode: "0", at: 1_101 });
+    const extra = paired({ pod: POD_A, qname: "aPi.example.com", qtype: "A", transport: "tcp", outcome: "answer", rcode: "0", at: 1_200 });
+    const sequences = groupDns([udp, overlap, retry, extra]).sequences;
+    expect(sequences.map((s) => s.observations.map((o) => o.id))).toEqual([[udp.id, retry.id]]);
+    expect(sequences[0].observations.map((o) => o.qname)).toEqual(["Api.Example.com", "api.example.com"]);
+    expect(sequences[0].summary).toContain('"Api.Example.com"');
+  });
+
+  it("keeps different names and non-ASCII case variants separate", () => {
+    const udp = paired({ pod: POD_A, qname: "Api.Example.com", qtype: "A", transport: "udp", outcome: "other", rcode: "0", truncated: true, at: 1_000 });
+    const other = paired({ pod: POD_A, qname: "other.example.com", qtype: "A", transport: "tcp", outcome: "answer", rcode: "0", at: 1_100 });
+    const unicodeUdp = paired({ pod: POD_A, qname: "Ä.example.com", qtype: "A", transport: "udp", outcome: "other", rcode: "0", truncated: true, at: 1_000 });
+    const unicodeTcp = paired({ pod: POD_A, qname: "ä.example.com", qtype: "A", transport: "tcp", outcome: "answer", rcode: "0", at: 1_100 });
+    expect(groupDns([udp, other, unicodeUdp, unicodeTcp]).sequences).toEqual([]);
+  });
+
   it("requires the truncated UDP reply to precede the TCP query", () => {
     const udp = truncatedUdp(1_000, 100);
     const overlappingTcp = tcpAnswer(1_020);

@@ -324,20 +324,47 @@ describe("FilterBar", () => {
       );
     });
 
-    it("falls back to synthesizing locally when the hub has no /api/pcap (older hub)", async () => {
+    it.each([503, 404, "network"] as const)("reports %s failures and exports only visible rows on request", async (failure) => {
       const user = userEvent.setup();
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-      const fetchMock = stubFetch({ ok: false, status: 404 });
+      const fetchMock = vi.fn((url: string) => {
+        if (!url.startsWith("/api/pcap")) return Promise.resolve({ ok: true, json: () => Promise.resolve({ fields: [] }) });
+        return failure === "network" ? Promise.reject(new Error("Network error")) : Promise.resolve({ ok: false, status: failure });
+      });
+      vi.stubGlobal("fetch", fetchMock);
       const { createObjectURL, clickSpy } = stubDownload();
+      const download = vi.spyOn(HTMLAnchorElement.prototype, "download", "set");
 
-      render(<FilterBar {...baseProps} entries={sample} count={1} />);
+      // The hub may retain more entries than the single row loaded in this tab.
+      render(<FilterBar {...baseProps} entries={sample} count={5000} />);
       await user.click(screen.getByRole("button", { name: /export/i }));
       await user.click(screen.getByRole("button", { name: /as pcap/i }));
+      expect(await screen.findByText(/Hub PCAP export failed/)).toBeInTheDocument();
+      expect(createObjectURL).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: /export visible rows as partial pcap/i }));
+      await waitFor(() => expect(clickSpy).toHaveBeenCalledTimes(1));
+      expect(download).toHaveBeenCalledWith(expect.stringMatching(/-partial\.pcap$/));
+      expect(screen.getByText(/Other retained entries are not included/)).toBeInTheDocument();
+    });
 
-      await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
-      expect(fetchMock).toHaveBeenCalledWith("/api/pcap");
-      expect(clickSpy).toHaveBeenCalledTimes(1); // the file was still produced
-      warn.mockRestore();
+    it("retries a failed hub export and downloads the complete result", async () => {
+      const user = userEvent.setup();
+      let attempts = 0;
+      const fetchMock = vi.fn((url: string) => {
+        if (!url.startsWith("/api/pcap")) return Promise.resolve({ ok: true, json: () => Promise.resolve({ fields: [] }) });
+        attempts += 1;
+        return Promise.resolve(attempts === 1
+          ? { ok: false, status: 503 }
+          : { ok: true, blob: () => Promise.resolve(new Blob()) });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const { clickSpy } = stubDownload();
+      const download = vi.spyOn(HTMLAnchorElement.prototype, "download", "set");
+      render(<FilterBar {...baseProps} entries={sample} count={5000} />);
+      await user.click(screen.getByRole("button", { name: /export/i }));
+      await user.click(screen.getByRole("button", { name: /as pcap/i }));
+      await user.click(await screen.findByRole("button", { name: /retry hub pcap/i }));
+      await waitFor(() => expect(clickSpy).toHaveBeenCalledTimes(1));
+      expect(download).toHaveBeenCalledWith(expect.stringMatching(/(?<!-partial)\.pcap$/));
     });
   });
 

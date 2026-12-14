@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -147,6 +148,10 @@ type Server struct {
 	wmu         sync.Mutex
 	workers     map[string]*workerEntry
 	workerConns map[string]chan []byte
+
+	// wmu also protects upgraded workers before hello and gates shutdown.
+	workerSockets map[*websocket.Conn]chan struct{}
+	workersClosed bool
 
 	coverage observationHistory
 
@@ -325,20 +330,21 @@ func New(log *slog.Logger, opts Options) *Server {
 		size = config.EntryBufferSize
 	}
 	s := &Server{
-		store:        newStore(size, opts.BufferBytes),
-		startedAt:    time.Now().UTC(),
-		log:          log,
-		apiToken:     opts.APIToken,
-		workerToken:  opts.WorkerToken,
-		adminToken:   opts.AdminToken,
-		allowOrigins: opts.AllowedOrigins,
-		tlsCert:      opts.TLSCert,
-		tlsKey:       opts.TLSKey,
-		frontClients: map[*frontClient]struct{}{},
-		workers:      map[string]*workerEntry{},
-		workerConns:  map[string]chan []byte{},
-		resolver:     newResolver(log),
-		uiDir:        opts.UIDir,
+		store:         newStore(size, opts.BufferBytes),
+		startedAt:     time.Now().UTC(),
+		log:           log,
+		apiToken:      opts.APIToken,
+		workerToken:   opts.WorkerToken,
+		adminToken:    opts.AdminToken,
+		allowOrigins:  opts.AllowedOrigins,
+		tlsCert:       opts.TLSCert,
+		tlsKey:        opts.TLSKey,
+		frontClients:  map[*frontClient]struct{}{},
+		workers:       map[string]*workerEntry{},
+		workerConns:   map[string]chan []byte{},
+		workerSockets: make(map[*websocket.Conn]chan struct{}),
+		resolver:      newResolver(log),
+		uiDir:         opts.UIDir,
 		// EnableCompression is deliberately left off. permessage-deflate was
 		// evaluated and rejected on measurement, not on principle — recorded
 		// here so it doesn't get re-litigated every time someone notices the
@@ -498,6 +504,17 @@ func (s *Server) trackViewers(h http.Handler) http.Handler {
 // Run serves until ctx is cancelled (e.g. SIGINT/SIGTERM), then drains
 // in-flight requests via a bounded graceful shutdown.
 func (s *Server) Run(ctx context.Context, addr string) error {
+	return s.run(ctx, addr, func(srv *http.Server) error {
+		if s.tlsCert != "" && s.tlsKey != "" {
+			return srv.ListenAndServeTLS(s.tlsCert, s.tlsKey)
+		}
+		return srv.ListenAndServe()
+	})
+}
+
+func (s *Server) run(ctx context.Context, addr string, serve func(*http.Server) error) error {
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	if s.exporter != nil {
 		if err := validateExportWebhook(s.exporter.webhookURL); err != nil {
 			return err
@@ -535,8 +552,10 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 	if s.capture != nil {
 		go s.captureLoop(ctx)
 	}
+	exportCtx, cancelExport := context.WithCancel(context.Background())
+	defer cancelExport()
 	if s.exporter != nil {
-		go s.exporter.run(ctx)
+		go s.exporter.run(exportCtx)
 	}
 	if s.hubble != nil {
 		go s.hubble.run(ctx)
@@ -554,12 +573,7 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		var err error
-		if useTLS {
-			err = srv.ListenAndServeTLS(s.tlsCert, s.tlsKey)
-		} else {
-			err = srv.ListenAndServe()
-		}
+		err := serve(srv)
 		if err != nil && err != http.ErrServerClosed {
 			errCh <- err
 			return
@@ -567,28 +581,55 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 		errCh <- nil
 	}()
 
+	var serveErr error
 	select {
-	case err := <-errCh:
-		return err
+	case serveErr = <-errCh:
 	case <-ctx.Done():
-		s.log.Info("hub shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		err := srv.Shutdown(shutdownCtx)
-		s.stopExporter()
-		return err
+	}
+	cancelRun()
+	s.log.Info("hub shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), exportShutdownTimeout)
+	defer cancel()
+	httpDone := make(chan error, 1)
+	go func() { httpDone <- srv.Shutdown(shutdownCtx) }()
+
+	s.stopWorkers(shutdownCtx)
+	s.stopExporter(shutdownCtx, cancelExport)
+	return errors.Join(serveErr, <-httpDone)
+}
+
+// stopWorkers closes every upgraded socket, including connections awaiting
+// hello. Closing the socket interrupts both the reader and the command writer.
+func (s *Server) stopWorkers(ctx context.Context) {
+	s.wmu.Lock()
+	s.workersClosed = true
+	sockets := maps.Clone(s.workerSockets)
+	s.wmu.Unlock()
+
+	for conn := range sockets {
+		_ = conn.Close()
+	}
+	for _, done := range sockets {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			s.log.Warn("worker cleanup did not finish before shutdown deadline")
+			return
+		}
 	}
 }
 
-// stopExporter waits for the export drain goroutine to flush and exit after ctx
-// cancellation, bounded so a wedged sink can't hold shutdown open indefinitely.
-func (s *Server) stopExporter() {
+// Seal after worker cleanup so entries from already accepted frames can drain.
+func (s *Server) stopExporter(ctx context.Context, cancelIO context.CancelFunc) {
 	if s.exporter == nil {
 		return
 	}
+	s.exporter.seal()
 	select {
 	case <-s.exporter.done:
-	case <-time.After(exportShutdownTimeout):
+	case <-ctx.Done():
+		cancelIO()
+		s.exporter.abort()
 		s.log.Warn("export drain did not finish before shutdown deadline")
 	}
 }
@@ -770,26 +811,36 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("worker upgrade failed", "err", err)
 		return
 	}
-	defer conn.Close()
+	socketDone := make(chan struct{})
+	s.wmu.Lock()
+	if s.workersClosed {
+		s.wmu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	s.workerSockets[conn] = socketDone
+	atomic.AddInt32(&s.workerCount, 1)
+	s.wmu.Unlock()
 	conn.SetReadLimit(workerReadLimit)
 
-	atomic.AddInt32(&s.workerCount, 1)
-	defer atomic.AddInt32(&s.workerCount, -1)
-
-	// send carries commands (pause/resume) down to this worker; workerWriter
-	// drains it concurrently with the read loop below so a command can go
-	// out at any time without waiting on (or blocking) message reads.
+	// send carries commands (pause/resume) down to this worker.
 	send := make(chan []byte, 8)
 	done := make(chan struct{})
-	go s.workerWriter(conn, send, done)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		s.workerWriter(conn, send, done)
+	}()
 
 	node := ""
 	// row is this connection's registry row, resolved once at hello so the
 	// per-entry bookkeeping below is two atomic stores rather than a map
-	// lookup under a global mutex. nil until hello arrives (a pre-hello
-	// connection isn't tracked at all — see workerRowLocked).
+	// lookup under a global mutex. nil until hello arrives.
 	var row *workerEntry
 	defer func() {
+		close(done)
+		_ = conn.Close()
+		<-writerDone
 		s.wmu.Lock()
 		// A reconnect may already own the channel and registry status.
 		if row != nil && s.workerConns[node] == send {
@@ -797,13 +848,18 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			row.info.Connected = false
 			s.coverage.workerConnection(node, time.Now(), coverageDisconnected)
 		}
+		atomic.AddInt32(&s.workerCount, -1)
+		delete(s.workerSockets, conn)
+		close(socketDone)
 		s.wmu.Unlock()
-		close(done)
 	}()
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			s.log.Debug("worker disconnected", "node", node, "err", err)
+			return
+		}
+		if r.Context().Err() != nil {
 			return
 		}
 		var env api.Envelope
@@ -2247,7 +2303,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"Entries dropped during live fan-out.", strconv.FormatInt(dropped, 10))
 	if s.exporter != nil {
 		metric("k8shark_hub_export_dropped_total", "counter",
-			"Entries/batches dropped by the export sink (full buffer or failed delivery).",
+			"Entries dropped by export due to backpressure, shutdown or delivery failure.",
 			strconv.FormatUint(s.exporter.drops(), 10))
 		if s.exporter.filePath != "" {
 			disabled := "0"
@@ -2271,7 +2327,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	metric("k8shark_hub_buffer_bytes", "gauge", "Serialized JSON bytes currently retained (not process RSS).", strconv.FormatInt(used, 10))
 	metric("k8shark_hub_buffer_bytes_budget", "gauge", "Serialized JSON byte retention budget (not process RSS).", strconv.FormatInt(budget, 10))
 	metric("k8shark_hub_k8s_enrich_failures_total", "counter",
-		"Failed k8s enrichment refresh cycles (e.g. broken RBAC).", strconv.FormatInt(s.resolver.failures(), 10))
+		"Failed or partial k8s enrichment refresh cycles (e.g. broken RBAC).", strconv.FormatInt(s.resolver.failures(), 10))
 	if s.isolation != nil {
 		s.isolation.writeMetrics(&b)
 	}
