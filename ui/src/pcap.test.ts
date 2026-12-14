@@ -129,11 +129,25 @@ describe("entriesToPcap", () => {
     expect(firstFramePayload(out)).toBe(body);
   });
 
-  it("exports raw bytes when there is no body at all (generic L4 / DNS)", () => {
+  it("exports raw bytes when a generic TCP flow has no body", () => {
     const out = entriesToPcap([
       entry({ id: "a", protocol: "tcp", request: { summary: "tcp flow", raw: { hex: hexDumpOf("PING\r\n"), bytes: 6 } }, response: {} }),
     ]);
     expect(firstFramePayload(out)).toBe("PING\r\n");
+  });
+
+  it("retains the DNS message sample from a legacy hexdump", () => {
+    const out = entriesToPcap([entry({
+      id: "dns",
+      protocol: "dns",
+      dst: { ip: "10.0.0.2", port: 53 },
+      request: { raw: { hex: hexDumpOf("PING\n"), bytes: 5 } },
+      response: {},
+    })]);
+    const inclLen = readU32LE(out, 24 + 8);
+    const frame = out.slice(24 + 16, 24 + 16 + inclLen);
+    expect(frame[23]).toBe(17); // UDP
+    expect(new TextDecoder().decode(frame.slice(14 + 20 + 8))).toBe("PING\n");
   });
 
   it("keeps raw's precedence on a tie — it is the byte-exact capture", () => {
@@ -150,19 +164,17 @@ describe("entriesToPcap", () => {
     expect(out.length).toBe(24);
   });
 
-  // allFramePayloads concatenates every packet record's application bytes, so
-  // a leaked byte from any direction of any frame is caught.
-  function allFramePayloads(out: Uint8Array): string {
+  function allFramePayloads(out: Uint8Array): string[] {
     const decoder = new TextDecoder();
-    let text = "";
+    const payloads: string[] = [];
     let off = 24; // global header
     while (off < out.length) {
       const inclLen = readU32LE(out, off + 8);
       const frame = out.slice(off + 16, off + 16 + inclLen);
-      text += decoder.decode(frame.slice(14 + 20 + 20)); // Ethernet + IPv4 + TCP
+      payloads.push(decoder.decode(frame.slice(14 + 20 + 20))); // Ethernet + IPv4 + TCP
       off += 16 + inclLen;
     }
-    return text;
+    return payloads;
   }
 
   // Issue #177 regression: on a keep-alive connection the worker's capReader
@@ -189,7 +201,7 @@ describe("entriesToPcap", () => {
     // Exported on its own (as a filter to the second entry would): the export
     // carries that message's own bytes — and none of the first request's,
     // which the shared connection prefix would otherwise leak.
-    const secondBlob = allFramePayloads(entriesToPcap([second]));
+    const secondBlob = allFramePayloads(entriesToPcap([second])).join("");
     expect(secondBlob).toContain("GET /second");
     expect(secondBlob).toContain("second-body");
     expect(secondBlob).not.toContain("/first");
@@ -197,10 +209,36 @@ describe("entriesToPcap", () => {
 
     // Symmetrically, the first entry's export must not carry read-ahead bytes
     // of the second request either.
-    const firstBlob = allFramePayloads(entriesToPcap([first]));
+    const firstBlob = allFramePayloads(entriesToPcap([first])).join("");
     expect(firstBlob).toContain("GET /first");
     expect(firstBlob).toContain("first-body");
     expect(firstBlob).not.toContain("/second");
     expect(firstBlob).not.toContain("second-body");
   });
+
+  it.each(["redis", "valkey", "postgres", "mysql", "mongodb", "kafka", "amqp"] as const)(
+    "exports only the selected %s exchange in both directions",
+    (protocol) => {
+      const reqPrefix = "first operation\r\nsecond operation\r\n";
+      const respPrefix = "first result\r\nsecond result\r\n";
+      const requestRaw = { data: btoa(reqPrefix), bytes: reqPrefix.length };
+      const responseRaw = { hex: hexDumpOf(respPrefix), bytes: respPrefix.length };
+      const exchanges = ["first", "second"].map((operation) => entry({
+        id: operation,
+        protocol,
+        dst: { ip: "10.0.0.2", port: 8000 },
+        request: { summary: operation + " operation", raw: requestRaw },
+        response: { body: operation + " result", raw: responseRaw },
+      }));
+
+      // The local fallback receives only the entries selected for export.
+      for (const exchange of exchanges) {
+        const selected = exchanges.filter(({ id }) => id === exchange.id);
+        expect(allFramePayloads(entriesToPcap(selected))).toEqual([
+          exchange.id + " operation",
+          exchange.id + " result",
+        ]);
+      }
+    },
+  );
 });

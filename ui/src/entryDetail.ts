@@ -88,11 +88,13 @@ const REMOVED_SUFFIX = '],"removedIds":';
 
 // skipPausedFrame counts fresh captures and invalidates corrected details
 // without parsing rows, or returns null to use the normal frame parser.
-export function skipPausedFrame(data: string): number | null {
+export function skipPausedFrame(data: string): { count: number; replaySeqs?: number[]; maxCaptureSeq?: number } | null {
   const match = COUNTED_BATCH.exec(data);
   if (!match) return null;
   const count = Number(match[2] ?? match[1]);
-  if (!cache.size && !inFlight.size && !watchers.size) return count;
+  const metadata = /^\{"type":"entryBatch","count":\d+(?:,"captures":\d+)?,(?:"replaySeqs":(null|\[[\d,]*\])|"maxCaptureSeq":(\d+)),/.exec(data);
+  const result = { count, replaySeqs: metadata?.[1] ? (JSON.parse(metadata[1]) ?? []) as number[] : undefined, maxCaptureSeq: metadata?.[2] ? Number(metadata[2]) : undefined };
+  if (!cache.size && !inFlight.size && !watchers.size) return result;
   const known = new Set([...cache.keys(), ...inFlight.keys(), ...watchers.keys()]);
   const removed = data.lastIndexOf(REMOVED_SUFFIX);
   if (removed !== -1) {
@@ -114,7 +116,7 @@ export function skipPausedFrame(data: string): number | null {
       `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
     if (data.includes(`{"id":${wireID},`)) invalidateDetail(id);
   }
-  return count;
+  return result;
 }
 
 // hydrateEntries swaps every compact row for its full entry, paging

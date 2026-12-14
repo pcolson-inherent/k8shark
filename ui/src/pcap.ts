@@ -1,4 +1,4 @@
-import type { Entry, Payload } from "./types";
+import type { Entry, Payload, Protocol } from "./types";
 import { rawBytes } from "./rawView";
 
 // pcap.ts synthesizes a classic libpcap (.pcap) file from entries already
@@ -8,11 +8,8 @@ import { rawBytes } from "./rawView";
 // request/response becomes one *synthesized* Ethernet+IPv4+TCP/UDP/ICMP
 // packet: real src/dst IP:port and, when available, real L4Info (MACs, TTL,
 // TCP seq/ack/window/flags), but reconstructed headers, not a wire capture.
-// Payload bytes are recovered from the entry's RawView when present (see
-// rawView.ts, which handles both the current base64 form and the legacy
-// pre-rendered hexdump), falling back to the decoded body/summary text. HTTP
-// entries are the exception: their raw sample is connection-scoped, so their
-// payload comes from message-local body/summary only (see payloadBytes).
+// Entry-local raw samples (base64 or legacy hex), bodies and summaries supply
+// the payload. See payloadBytes for selection.
 // IPv6 entries are skipped (not emitted) rather than writing a malformed IPv4
 // packet — see ipv4Bytes.
 
@@ -73,32 +70,17 @@ function ipv4Bytes(ip: string): Uint8Array | null {
   return new Uint8Array(parts);
 }
 
-// payloadBytes recovers real captured bytes from the RawView (the common
-// case: the worker's raw capture covers HTTP/Redis/Postgres/AMQP/DNS/generic
-// L4 alike) or the decoded body, whichever carries more bytes, falling back to
-// the summary text so an entry with neither still contributes readable content
-// to the pcap.
-//
-// Raw and body are capped independently worker-side, so raw can be a much
-// SHORTER sample of the same exchange than the body — preferring raw
-// unconditionally would let a lowered raw-capture cap silently degrade the
-// export. Ties go to raw: it is the byte-exact capture, whereas the body has
-// been through decompression/text handling and isn't byte-exact for binary
-// protocols, so at equal length raw is the more faithful source. Only lengths
-// are compared — the two views are never merged, since they don't necessarily
-// cover the same bytes. Mirrors hub pcapPayloadBytes.
-//
-// HTTP entries never use the RawView (issue #177): the worker's capReader
-// records the *connection head* of one direction, not per-message bytes, so
-// every entry on a keep-alive connection shares the same sample — for the
-// second and later requests it contains another message's bytes (plus any
-// read-ahead of the next one), and even the first entry's sample can run past
-// its own message. The exporter cannot tell a connection-scoped sample from a
-// message-local one, so HTTP exports use only message-local data (body) or
-// the synthesized summary. Other protocols keep the raw-vs-body comparison.
+// These stream dissectors share a directional prefix across messages, and
+// parser read-ahead can include later messages. Mirrors hub pcapUsesRawSample.
+const connectionRawProtocols = new Set<Protocol>([
+  "http", "redis", "valkey", "postgres", "mysql", "mongodb", "kafka", "amqp",
+]);
+
+// Choose the longer of an eligible raw sample and the body, with raw winning
+// ties. When neither is available, use the one-line summary.
 function payloadBytes(entry: Entry, p: Payload | undefined): Uint8Array {
   if (!p) return new Uint8Array(0);
-  const raw = entry.protocol === "http" ? new Uint8Array(0) : rawBytes(p.raw);
+  const raw = connectionRawProtocols.has(entry.protocol) ? new Uint8Array(0) : rawBytes(p.raw);
   // Encode first: the comparison must be byte-vs-byte, since a UTF-8 body is
   // longer in bytes than in JS string units.
   const body = p.body ? new TextEncoder().encode(p.body) : new Uint8Array(0);

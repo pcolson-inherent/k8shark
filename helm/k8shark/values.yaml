@@ -326,7 +326,7 @@ worker:
     #   sensitive values.
     # The options below override the profile when set; null leaves them to it.
     profile: full
-    captureBodies: null # true/false (full: true, metadata: false)
+    captureBodies: null # true/false (full: true, metadata: false); quoted values are rejected
     headers: ""         # all | essential (full: all, metadata: essential)
     bodyBytes: 0        # 0 = default 4096; max body bytes per direction
     # rawBytes: max raw bytes hex-dumped per direction; null = 512 with the

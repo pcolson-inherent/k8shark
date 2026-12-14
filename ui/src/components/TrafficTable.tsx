@@ -1,8 +1,8 @@
-import { hasMeasuredLatency } from "../entryLatency";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { isTypingTarget } from "../dom";
+import { hasMeasuredLatency } from "../entryLatency";
 import type { Entry } from "../types";
 import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 import "./traffic-detail.css";
@@ -231,6 +231,7 @@ export const TrafficTable = memo(function TrafficTable({
   };
 
   const onHeaderClick = (key: SortKey) => {
+    if (!sort) setFrozenBase(entries);
     setSort((prev) => {
       if (!prev || prev.key !== key) return { key, dir: "asc" };
       if (prev.dir === "asc") return { key, dir: "desc" };
@@ -272,8 +273,10 @@ export const TrafficTable = memo(function TrafficTable({
     const copy = frozenBase.slice();
     copy.sort((a, b) => {
       if (sort.key === "latency") {
-        const availability = Number(hasMeasuredLatency(b)) - Number(hasMeasuredLatency(a));
-        if (availability) return availability;
+        const aMeasured = hasMeasuredLatency(a);
+        const bMeasured = hasMeasuredLatency(b);
+        if (aMeasured !== bMeasured) return aMeasured ? -1 : 1;
+        if (!aMeasured) return 0;
       }
       return compareEntries(a, b, sort.key) * (sort.dir === "asc" ? 1 : -1);
     });
@@ -447,6 +450,7 @@ export const TrafficTable = memo(function TrafficTable({
 
   const scrollToTop = () => {
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    pendingRowsRef.current = 0;
     setNewCount(0);
   };
 
@@ -504,7 +508,10 @@ export const TrafficTable = memo(function TrafficTable({
           }
         }}
         onScroll={(e) => {
-          if (e.currentTarget.scrollTop <= 0) setNewCount(0);
+          if (e.currentTarget.scrollTop <= 0) {
+            pendingRowsRef.current = 0;
+            setNewCount(0);
+          }
           if (ignoreNextScrollRef.current) {
             ignoreNextScrollRef.current = false;
           } else {
@@ -575,7 +582,10 @@ export const TrafficTable = memo(function TrafficTable({
                   ) : (
                     <>
                       {olderError && <span className="older-error" role="alert">Request failed. {olderError}</span>}
-                      <button type="button" className="chip" onClick={onLoadOlder} disabled={loadingOlder}>
+                      <button type="button" className="chip" onClick={() => {
+                        setSort(null);
+                        onLoadOlder();
+                      }} disabled={loadingOlder}>
                         {loadingOlder ? "loading…" : olderError ? "Retry loading older" : "load older"}
                       </button>
                     </>

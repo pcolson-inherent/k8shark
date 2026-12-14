@@ -134,10 +134,10 @@ func TestHandlePcapDecodesRawHex(t *testing.T) {
 	hex := "00000000  50 49 4e 47 0a                                   |PING.|\n"
 	e := &api.Entry{
 		ID:          "raw1",
-		Protocol:    api.ProtocolRedis,
+		Protocol:    api.ProtocolDNS,
 		Timestamp:   time.Now(),
 		Source:      api.Endpoint{IP: "10.1.0.1", Port: 6000},
-		Destination: api.Endpoint{IP: "10.1.0.2", Port: 6379},
+		Destination: api.Endpoint{IP: "10.1.0.2", Port: 53},
 		Request:     api.Payload{Raw: &api.RawView{Hex: hex, Bytes: 5}},
 	}
 	s.store.add(e)
@@ -152,9 +152,12 @@ func TestHandlePcapDecodesRawHex(t *testing.T) {
 		t.Fatalf("packet count = %d, want 1 (request only)", len(pkts))
 	}
 	pkt := gopacket.NewPacket(pkts[0], layers.LayerTypeEthernet, gopacket.Default)
-	app := pkt.ApplicationLayer()
-	if app == nil || !bytes.Equal(app.Payload(), []byte("PING\n")) {
-		t.Errorf("payload = %v, want decoded raw-hex bytes PING\\n", app)
+	udp, ok := pkt.TransportLayer().(*layers.UDP)
+	if !ok {
+		t.Fatal("packet has no UDP layer")
+	}
+	if got := string(udp.Payload); got != "PING\n" {
+		t.Errorf("payload = %q, want decoded raw-hex bytes PING\\n", got)
 	}
 }
 
@@ -245,8 +248,8 @@ func pcapHexDumpOf(b []byte) string {
 // protocol.
 func TestPcapPayloadBytesPrefersLongerSource(t *testing.T) {
 	body := "GET /health HTTP/1.1\r\nHost: svc\r\nAccept: */*\r\n\r\n"
-	redisEntry := func(p api.Payload) *api.Entry {
-		return &api.Entry{Protocol: api.ProtocolRedis, Request: p}
+	tcpEntry := func(p api.Payload) *api.Entry {
+		return &api.Entry{Protocol: api.ProtocolTCP, Request: p}
 	}
 	tests := []struct {
 		name string
@@ -256,26 +259,26 @@ func TestPcapPayloadBytesPrefersLongerSource(t *testing.T) {
 		// The regression: a raw-capture cap lowered below the body cap must not
 		// silently shrink the export down to the truncated raw sample.
 		name: "raw shorter than body -> body",
-		e:    redisEntry(api.Payload{Body: body, Raw: &api.RawView{Hex: pcapHexDumpOf([]byte(body[:8])), Bytes: 8}}),
+		e:    tcpEntry(api.Payload{Body: body, Raw: &api.RawView{Hex: pcapHexDumpOf([]byte(body[:8])), Bytes: 8}}),
 		want: body,
 	}, {
-		// Generic L4 / DNS entries carry raw bytes and no decoded body at all.
+		// Generic L4 and DNS entries can carry raw bytes without a decoded body.
 		name: "raw only -> raw",
-		e:    redisEntry(api.Payload{Raw: &api.RawView{Hex: pcapHexDumpOf([]byte("PING\r\n")), Bytes: 6}}),
+		e:    tcpEntry(api.Payload{Raw: &api.RawView{Hex: pcapHexDumpOf([]byte("PING\r\n")), Bytes: 6}}),
 		want: "PING\r\n",
 	}, {
 		// Equal lengths: raw wins — it never went through decompression/text
 		// handling, so it's the more faithful of two same-sized views.
 		name: "equal length -> raw",
-		e:    redisEntry(api.Payload{Body: "xxxxxx", Raw: &api.RawView{Hex: pcapHexDumpOf([]byte("PING\r\n")), Bytes: 6}}),
+		e:    tcpEntry(api.Payload{Body: "xxxxxx", Raw: &api.RawView{Hex: pcapHexDumpOf([]byte("PING\r\n")), Bytes: 6}}),
 		want: "PING\r\n",
 	}, {
 		name: "neither -> summary",
-		e:    redisEntry(api.Payload{Summary: "A example.com"}),
+		e:    tcpEntry(api.Payload{Summary: "A example.com"}),
 		want: "A example.com",
 	}, {
 		name: "empty payload -> nothing",
-		e:    redisEntry(api.Payload{}),
+		e:    tcpEntry(api.Payload{}),
 		want: "",
 	}, {
 		// HTTP never consults RawView: the sample is the connection head shared
@@ -315,10 +318,10 @@ func TestHandlePcapPrefersLongerBodyOverShortRaw(t *testing.T) {
 	body := "GET /health HTTP/1.1\r\nHost: svc\r\n\r\n"
 	s.store.add(&api.Entry{
 		ID:          "short-raw",
-		Protocol:    api.ProtocolRedis,
+		Protocol:    api.ProtocolTCP,
 		Timestamp:   time.Now(),
 		Source:      api.Endpoint{IP: "10.2.0.1", Port: 5000},
-		Destination: api.Endpoint{IP: "10.2.0.2", Port: 6379},
+		Destination: api.Endpoint{IP: "10.2.0.2", Port: 80},
 		// Raw capped at 8 bytes while the hub still holds the whole body.
 		Request: api.Payload{Body: body, Raw: &api.RawView{Hex: pcapHexDumpOf([]byte(body[:8])), Bytes: 8}},
 	})
@@ -360,26 +363,26 @@ func TestParseHexDump(t *testing.T) {
 // RawView — see TestPcapPayloadBytesPrefersLongerSource.)
 func TestPcapPayloadBytesPrefersDataOverHex(t *testing.T) {
 	want := []byte("GET / HTTP/1.1\r\n\r\n")
-	redisEntry := func(p api.Payload) *api.Entry {
-		return &api.Entry{Protocol: api.ProtocolRedis, Request: p}
+	tcpEntry := func(p api.Payload) *api.Entry {
+		return &api.Entry{Protocol: api.ProtocolTCP, Request: p}
 	}
 
 	t.Run("data is used directly", func(t *testing.T) {
-		e := redisEntry(api.Payload{Raw: &api.RawView{Data: want, Bytes: len(want)}})
+		e := tcpEntry(api.Payload{Raw: &api.RawView{Data: want, Bytes: len(want)}})
 		if got := pcapPayloadBytes(e, &e.Request); string(got) != string(want) {
 			t.Errorf("payload = %q, want %q", got, want)
 		}
 	})
 
 	t.Run("legacy hex is still decoded when there is no data", func(t *testing.T) {
-		e := redisEntry(api.Payload{Raw: &api.RawView{Hex: pcapHexDumpOf(want), Bytes: len(want)}})
+		e := tcpEntry(api.Payload{Raw: &api.RawView{Hex: pcapHexDumpOf(want), Bytes: len(want)}})
 		if got := pcapPayloadBytes(e, &e.Request); string(got) != string(want) {
 			t.Errorf("payload = %q, want %q — the old-worker fallback is broken", got, want)
 		}
 	})
 
 	t.Run("data wins over hex if a frame somehow carries both", func(t *testing.T) {
-		e := redisEntry(api.Payload{Raw: &api.RawView{
+		e := tcpEntry(api.Payload{Raw: &api.RawView{
 			Data: want,
 			Hex:  pcapHexDumpOf([]byte("stale stale stale stale stale")), // longer, and wrong
 		}})
@@ -390,7 +393,7 @@ func TestPcapPayloadBytesPrefersDataOverHex(t *testing.T) {
 
 	t.Run("a longer body still beats a short data sample", func(t *testing.T) {
 		body := "GET /health HTTP/1.1\r\nHost: svc\r\nAccept: */*\r\n\r\n"
-		e := redisEntry(api.Payload{
+		e := tcpEntry(api.Payload{
 			Raw:  &api.RawView{Data: []byte("GET /heal"), Bytes: len(body), Truncated: true},
 			Body: body,
 		})
@@ -489,5 +492,63 @@ func TestHandlePcapKeepAliveRawNotReused(t *testing.T) {
 	}
 	if strings.Contains(first, "/second") || strings.Contains(first, "second-body") {
 		t.Errorf("first-entry export leaked read-ahead bytes from the second request: %q", first)
+	}
+}
+
+// Both entries share directional samples that include read-ahead. Exercise
+// current and legacy samples and filter each exchange independently.
+func TestHandlePcapOmitsNonHTTPConnectionPrefixes(t *testing.T) {
+	for _, protocol := range []api.Protocol{
+		api.ProtocolRedis, api.ProtocolValkey, api.ProtocolPostgres, api.ProtocolMySQL,
+		api.ProtocolMongo, api.ProtocolKafka, api.ProtocolAMQP,
+	} {
+		t.Run(string(protocol), func(t *testing.T) {
+			s := New(slog.Default(), Options{})
+			base := time.Now().Add(-time.Minute)
+			reqPrefix := "first operation\r\nsecond operation\r\n"
+			respPrefix := "first result\r\nsecond result\r\n"
+			for i, operation := range []string{"first", "second"} {
+				s.store.add(&api.Entry{
+					ID:          operation,
+					Protocol:    protocol,
+					Timestamp:   base.Add(time.Duration(i) * time.Second),
+					ElapsedMs:   10,
+					Source:      api.Endpoint{IP: "10.0.0.1", Port: 40000},
+					Destination: api.Endpoint{IP: "10.0.0.2", Port: 8000},
+					Request: api.Payload{
+						Summary: operation + " operation",
+						Raw:     &api.RawView{Data: []byte(reqPrefix), Bytes: len(reqPrefix)},
+					},
+					Response: api.Payload{
+						Body: operation + " result",
+						Raw:  &api.RawView{Hex: pcapHexDumpOf([]byte(respPrefix)), Bytes: len(respPrefix)},
+					},
+				})
+			}
+			for _, operation := range []string{"first", "second"} {
+				t.Run(operation, func(t *testing.T) {
+					want := []string{operation + " operation", operation + " result"}
+					target := "/api/pcap?filter=" + url.QueryEscape(fmt.Sprintf("response.body == %q", want[1]))
+					rec := httptest.NewRecorder()
+					s.handlePcap(rec, httptest.NewRequest(http.MethodGet, target, nil))
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status = %d, want 200", rec.Code)
+					}
+					packets := readPcapPackets(t, rec.Body.Bytes())
+					if len(packets) != len(want) {
+						t.Fatalf("packet count = %d, want %d", len(packets), len(want))
+					}
+					for i, packet := range packets {
+						tcp, ok := gopacket.NewPacket(packet, layers.LayerTypeEthernet, gopacket.Default).TransportLayer().(*layers.TCP)
+						if !ok {
+							t.Fatalf("packet %d has no TCP layer", i)
+						}
+						if got := string(tcp.Payload); got != want[i] {
+							t.Errorf("packet %d payload = %q, want %q", i, got, want[i])
+						}
+					}
+				})
+			}
+		})
 	}
 }
