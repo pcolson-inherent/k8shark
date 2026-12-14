@@ -481,7 +481,10 @@ func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length i
 // writes it is a fatal error), but the deletions are batched, releasing flowMu
 // between batches. See gcDeleteBatch.
 func (p *pipeline) flushFlows(idle time.Duration) {
-	now := time.Now()
+	p.flushFlowsAt(idle, time.Now())
+}
+
+func (p *pipeline) flushFlowsAt(idle time.Duration, now time.Time) {
 	var toEmit []*flowState
 	var stale []connTuple
 
