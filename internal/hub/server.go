@@ -1141,6 +1141,13 @@ func (s *Server) gcWorkers() {
 	s.wmu.Unlock()
 }
 
+// registeredWorkerCount counts the current command recipients, one per node.
+func (s *Server) registeredWorkerCount() int {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return len(s.workerConns)
+}
+
 // workerSnapshot copies the registry, sorted by node name.
 func (s *Server) workerSnapshot() []workerInfo {
 	s.wmu.Lock()
@@ -1756,7 +1763,7 @@ func (s *Server) statsLoop(ctx context.Context) {
 // statsSnapshot returns the store's aggregate stats plus hub-level counters
 // the store doesn't own (broadcastDropped is tracked on Server, see broadcast).
 func (s *Server) statsSnapshot() api.Stats {
-	st := s.store.stats(int(atomic.LoadInt32(&s.workerCount)))
+	st := s.store.stats(s.registeredWorkerCount())
 	st.HubStartedAt = &s.startedAt
 	st.BroadcastDropped = atomic.LoadInt64(&s.broadcastDropped)
 	return st
@@ -2210,7 +2217,7 @@ func (s *Server) handleWorkers(w http.ResponseWriter, r *http.Request) {
 // handleMetrics emits the hub's self-metrics in Prometheus text exposition
 // format, hand-rolled to avoid a client_golang dependency (stdlib only).
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	st := s.store.stats(int(atomic.LoadInt32(&s.workerCount)))
+	st := s.store.stats(s.registeredWorkerCount())
 	s.mu.RLock()
 	frontClients := len(s.frontClients)
 	s.mu.RUnlock()
