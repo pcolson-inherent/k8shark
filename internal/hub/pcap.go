@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -83,44 +84,47 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("pcap header write failed", "err", err)
 		return
 	}
-	// Emit oldest-first so the capture reads chronologically like a real one,
-	// regardless of the newest-first order recent() returns.
-	var ipID uint16
+	// Sort lightweight record descriptors, not serialized frames: responses to
+	// overlapping entries may occur after later requests.
+	type record struct {
+		entry     *api.Entry
+		forward   bool
+		timestamp time.Time
+	}
+	var records []record
 	for i := len(entries) - 1; i >= 0; i-- {
-		if ctx.Err() != nil {
-			return
-		}
-		if err := writeEntryPackets(pw, entries[i], &ipID); err != nil {
-			s.log.Debug("pcap packet write failed", "err", err)
-			return
-		}
-	}
-}
-
-// writeEntryPackets emits up to two frames for one entry: the client->server
-// request bytes and the server->client response bytes, timestamped at the
-// entry time and entry+elapsed respectively. A direction with no recoverable
-// bytes is skipped (ICMP is the exception — an empty echo is still a packet).
-func writeEntryPackets(pw *pcapgo.Writer, e *api.Entry, ipID *uint16) error {
-	reqBytes := pcapPayloadBytes(e, &e.Request)
-	if len(reqBytes) > 0 || e.Protocol == api.ProtocolICMP {
-		if frame, ok := buildFrame(e, true, reqBytes, 0, ipID); ok {
-			if err := writePcapPacket(pw, e.Timestamp, frame); err != nil {
-				return err
-			}
-		}
-	}
-	respBytes := pcapPayloadBytes(e, &e.Response)
-	if len(respBytes) > 0 {
+		e := entries[i]
+		records = append(records, record{e, true, e.Timestamp})
 		ts := e.Timestamp
 		if e.ElapsedMs > 0 {
 			ts = ts.Add(time.Duration(e.ElapsedMs) * time.Millisecond)
 		}
-		if frame, ok := buildFrame(e, false, respBytes, len(reqBytes), ipID); ok {
-			return writePcapPacket(pw, ts, frame)
+		records = append(records, record{e, false, ts})
+	}
+	sort.SliceStable(records, func(i, j int) bool { return records[i].timestamp.Before(records[j].timestamp) })
+	var ipID uint16
+	for _, record := range records {
+		if ctx.Err() != nil {
+			return
+		}
+		e := record.entry
+		req := pcapPayloadBytes(e, &e.Request)
+		payload := req
+		if !record.forward {
+			payload = pcapPayloadBytes(e, &e.Response)
+		}
+		if len(payload) == 0 && !(record.forward && e.Protocol == api.ProtocolICMP) {
+			continue
+		}
+		frame, ok := buildFrame(e, record.forward, payload, len(req), &ipID)
+		if !ok {
+			continue
+		}
+		if err := writePcapPacket(pw, record.timestamp, frame); err != nil {
+			s.log.Debug("pcap packet write failed", "err", err)
+			return
 		}
 	}
-	return nil
 }
 
 func writePcapPacket(pw *pcapgo.Writer, ts time.Time, frame []byte) error {

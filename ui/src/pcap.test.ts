@@ -45,6 +45,16 @@ function readU16BE(b: Uint8Array, off: number): number {
 }
 
 describe("entriesToPcap", () => {
+  it("orders overlapping exchange records by packet time", () => {
+    const a = entry({ id: "a", elapsedMs: 100 });
+    const b = entry({ id: "b", timestamp: "2026-01-01T00:00:00.010Z", elapsedMs: 5 });
+    const out = entriesToPcap([b, a]);
+    const usecs: number[] = [];
+    for (let off = 24; off < out.length; off += 16 + readU32LE(out, off + 8)) {
+      usecs.push(readU32LE(out, off + 4));
+    }
+    expect(usecs).toEqual([0, 10000, 15000, 100000]);
+  });
   it("writes just a valid global header for an empty entry list", () => {
     const out = entriesToPcap([]);
     expect(out.length).toBe(24);
