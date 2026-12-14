@@ -1355,12 +1355,12 @@ func (s *Server) replayHistory(c *frontClient, pred Predicate) {
 		start := max(0, end-replayBatchSize)
 		raws := make([][]byte, 0, end-start)
 		captures := 0
-		var replaySeqs []int64
+		replaySeqs := make([]int64, 0, end-start)
 		for i := end - 1; i >= start; i-- {
 			if c.compact {
 				raws = append(raws, rows[i].b)
-				replaySeqs = append(replaySeqs, rows[i].e.Seq)
 				if rows[i].e.Rev == 0 {
+					replaySeqs = append(replaySeqs, rows[i].e.Seq)
 					captures++
 				}
 			} else {

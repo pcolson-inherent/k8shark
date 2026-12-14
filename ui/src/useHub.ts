@@ -364,9 +364,10 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
         const skipped = skipPausedFrame(ev.data);
         if (skipped !== null) {
           if (pendingRetractionsRef.current) {
-            const suffix = /,"retracted":(\[[^\]]*\])\}$/.exec(ev.data);
-            if (suffix) {
-              try { retract(JSON.parse(suffix[1]) as EntryRef[]); } catch { /* malformed frame */ }
+            const marker = ',"retracted":';
+            const start = ev.data.lastIndexOf(marker);
+            if (start !== -1) {
+              try { retract(JSON.parse(ev.data.slice(start + marker.length, -1)) as EntryRef[]); } catch { /* malformed frame */ }
             }
           }
           let count = skipped.count;

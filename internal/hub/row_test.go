@@ -311,6 +311,19 @@ func TestCompactRowsAreCachedAndShared(t *testing.T) {
 	}
 }
 
+func TestCompactReplayCountsOnlyOriginalCaptures(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	e := bodyEntry("corrected")
+	s.ingest(e)
+	s.applyAppSecVerdict(e, &api.AppSecVerdict{Action: "ban"})
+	c := registerFront(t, s, "", true)
+	s.replayHistory(c, nil)
+	frame := string(<-c.send)
+	if !strings.Contains(frame, `"captures":0,"replaySeqs":[]`) {
+		t.Fatalf("correction replay counted as a capture: %s", frame)
+	}
+}
+
 // Every correction swaps the stored entry, so its row must follow: here through
 // the AppSec verdict path and through a bare store.update.
 func TestCorrectionsRefreshTheRow(t *testing.T) {
