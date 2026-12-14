@@ -352,7 +352,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       }
     }
     setEntries((prev) => retractEntries(prev, retracted));
-  }, []);
+  }, [setEntries]);
 
   const connect = useCallback(function connectSocket(filter: string) {
     wsRef.current?.close();
