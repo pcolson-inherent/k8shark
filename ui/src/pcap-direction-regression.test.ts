@@ -1,0 +1,23 @@
+import { describe, expect, it } from "vitest";
+import { entriesToPcap } from "./pcap";
+import type { Entry } from "./types";
+
+const base: Entry = { id: "event", protocol: "http", timestamp: "2026-01-01T00:00:00Z", elapsedMs: 0, node: "n", src: { ip: "10.0.0.1", port: 1 }, dst: { ip: "10.0.0.2", port: 2 }, request: { summary: "request" }, response: { summary: "annotation" }, status: "", statusCode: 0 };
+function frames(entries: Entry[]): Uint8Array[] {
+ const pcap = entriesToPcap(entries); const out: Uint8Array[] = [];
+ for (let offset = 24; offset < pcap.length;) { const len = new DataView(pcap.buffer, pcap.byteOffset).getUint32(offset + 8, true); out.push(pcap.slice(offset + 16, offset + 16 + len)); offset += 16 + len; }
+ return out;
+}
+describe("PCAP standalone events", () => {
+ it.each([[8, 0], [0, 0], [3, 3]])("preserves ICMP type %i code %i", (type, code) => {
+  const packets = frames([{ ...base, protocol: "icmp", icmpv4: { type, code, id: 42, seq: 7 } }]);
+  expect(packets).toHaveLength(1); expect(Array.from(packets[0].slice(26, 30))).toEqual([10, 0, 0, 1]);
+  expect(Array.from(packets[0].slice(34, 36))).toEqual([type, code]); expect(Array.from(packets[0].slice(38, 42))).toEqual([0, 42, 0, 7]);
+ });
+ it("skips legacy ICMP and policy events while retaining real traffic", () => {
+  expect(frames([{ ...base, protocol: "icmp" }, { ...base, protocol: "cilium", policy: { verdict: "DROPPED", l4: "UDP" } }, { ...base, protocol: "cilium", policy: { verdict: "FORWARDED", l4: "TCP" } }, base])).toHaveLength(2);
+ });
+ it.each(["amqp", "redis", "memcached"] as const)("emits only the observed direction for %s", (protocol) => {
+  expect(frames([{ ...base, protocol, oneWay: true }])).toHaveLength(1);
+ });
+});

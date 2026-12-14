@@ -102,7 +102,10 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 // entry time and entry+elapsed respectively. A direction with no recoverable
 // bytes is skipped (ICMP is the exception — an empty echo is still a packet).
 func writeEntryPackets(pw *pcapgo.Writer, e *api.Entry, ipID *uint16) error {
-	reqBytes := pcapPayloadBytes(e, &e.Request)
+	if e.Protocol == api.ProtocolCilium || (e.Protocol == api.ProtocolICMP && e.ICMPv4 == nil) {
+		return nil
+	}
+	reqBytes := pcapDirectionPayload(e, true)
 	if len(reqBytes) > 0 || e.Protocol == api.ProtocolICMP {
 		if frame, ok := buildFrame(e, true, reqBytes, 0, ipID); ok {
 			if err := writePcapPacket(pw, e.Timestamp, frame); err != nil {
@@ -110,7 +113,7 @@ func writeEntryPackets(pw *pcapgo.Writer, e *api.Entry, ipID *uint16) error {
 			}
 		}
 	}
-	respBytes := pcapPayloadBytes(e, &e.Response)
+	respBytes := pcapDirectionPayload(e, false)
 	if len(respBytes) > 0 {
 		ts := e.Timestamp
 		if e.ElapsedMs > 0 {
@@ -121,6 +124,26 @@ func writeEntryPackets(pw *pcapgo.Writer, e *api.Entry, ipID *uint16) error {
 		}
 	}
 	return nil
+}
+
+// pcapDirectionPayload excludes descriptive metadata for standalone events.
+func pcapDirectionPayload(e *api.Entry, forward bool) []byte {
+	if forward {
+		if e.Pairing == api.PairingUnpairedResponse {
+			return nil
+		}
+		if e.Protocol == api.ProtocolICMP {
+			if e.Request.Raw != nil {
+				return pcapPayloadBytes(e, &api.Payload{Raw: e.Request.Raw})
+			}
+			return nil
+		}
+		return pcapPayloadBytes(e, &e.Request)
+	}
+	if e.OneWay || e.Protocol == api.ProtocolICMP || e.Protocol == api.ProtocolAMQP || e.Pairing == api.PairingUnpairedRequest || (e.Protocol == api.ProtocolMemcached && e.Request.Memcached != nil && e.Request.Memcached.Outcome == "noreply") || ((e.Protocol == api.ProtocolRedis || e.Protocol == api.ProtocolValkey) && strings.Contains(e.ID, "-push-")) {
+		return nil
+	}
+	return pcapPayloadBytes(e, &e.Response)
 }
 
 func writePcapPacket(pw *pcapgo.Writer, ts time.Time, frame []byte) error {
@@ -204,11 +227,10 @@ func buildFrame(e *api.Entry, forward bool, payload []byte, reqLen int, ipID *ui
 		}
 	case transportICMP:
 		ip.Protocol = layers.IPProtocolICMPv4
-		typ := uint8(layers.ICMPv4TypeEchoReply)
-		if forward {
-			typ = layers.ICMPv4TypeEchoRequest
+		if e.ICMPv4 == nil {
+			return nil, false
 		}
-		icmp := &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(typ, 0)}
+		icmp := &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(e.ICMPv4.Type, e.ICMPv4.Code), Id: e.ICMPv4.ID, Seq: e.ICMPv4.Seq}
 		if err := gopacket.SerializeLayers(buf, opts, eth, ip, icmp, gopacket.Payload(payload)); err != nil {
 			return nil, false
 		}

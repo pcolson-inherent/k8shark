@@ -47,6 +47,8 @@ func compactEntry(e *api.Entry) *api.Entry {
 		HTTPStreamRevision: e.HTTPStreamRevision,
 		Pairing:            e.Pairing,
 		PairingReason:      e.PairingReason,
+		OneWay:             e.OneWay,
+		ICMPv4:             e.ICMPv4,
 		TraceID:            e.TraceID,
 		AppSec:             e.AppSec,
 		Crossings:          e.Crossings,

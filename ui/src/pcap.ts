@@ -89,6 +89,18 @@ function payloadBytes(entry: Entry, p: Payload | undefined): Uint8Array {
   return p.summary ? new TextEncoder().encode(p.summary) : new Uint8Array(0);
 }
 
+function directionPayload(entry: Entry, forward: boolean): Uint8Array {
+  if (forward) {
+    if (entry.pairing === "unpaired-response") return new Uint8Array(0);
+    if (entry.protocol === "icmp") return rawBytes(entry.request?.raw);
+    return payloadBytes(entry, entry.request);
+  }
+  if (entry.oneWay || entry.protocol === "icmp" || entry.protocol === "amqp" || entry.pairing === "unpaired-request" ||
+      (entry.protocol === "memcached" && entry.request?.memcached?.outcome === "noreply") ||
+      ((entry.protocol === "redis" || entry.protocol === "valkey") && entry.id.includes("-push-"))) return new Uint8Array(0);
+  return payloadBytes(entry, entry.response);
+}
+
 // --- header builders ---------------------------------------------------
 
 function ipv4Header(
@@ -166,11 +178,11 @@ function udpSegment(srcIP: Uint8Array, dstIP: Uint8Array, srcPort: number, dstPo
   return segment;
 }
 
-function icmpSegment(isEcho: boolean, payload: Uint8Array): Uint8Array {
+function icmpSegment(info: NonNullable<Entry["icmpv4"]>, payload: Uint8Array): Uint8Array {
   const header = concatBytes([
-    new Uint8Array([isEcho ? 8 : 0, 0]), // type: 8=echo request, 0=echo reply
+    new Uint8Array([info.type, info.code]),
     new Uint8Array([0, 0]), // checksum placeholder
-    new Uint8Array([0, 0, 0, 0]), // id, sequence
+    concatBytes([u16be(info.id), u16be(info.seq)]),
   ]);
   const segment = concatBytes([header, payload]);
   const csum = checksum16(segment);
@@ -234,7 +246,8 @@ function buildFrame(
   } else if (protocol === PROTO_UDP) {
     l4Segment = udpSegment(fromIP, toIP, fromPort, toPort, payload);
   } else {
-    l4Segment = icmpSegment(forward, payload);
+    if (!entry.icmpv4) return null;
+    l4Segment = icmpSegment(entry.icmpv4, payload);
   }
 
   const ip = ipv4Header(fromIP, toIP, protocol, l4Segment.length, entry.l4?.ttl ?? 64, packetId);
@@ -270,10 +283,11 @@ export function entriesToPcap(entries: Entry[]): Uint8Array {
   const ordered = [...entries].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
 
   for (const entry of ordered) {
+    if (entry.protocol === "cilium" || (entry.protocol === "icmp" && !entry.icmpv4)) continue;
     const baseMs = Date.parse(entry.timestamp);
     if (Number.isNaN(baseMs)) continue;
 
-    const reqBytes = payloadBytes(entry, entry.request);
+    const reqBytes = directionPayload(entry, true);
     if (reqBytes.length > 0 || entry.protocol === "icmp") {
       const frame = buildFrame(entry, "req", reqBytes, ++packetId, reqBytes.length);
       if (frame) {
@@ -283,7 +297,7 @@ export function entriesToPcap(entries: Entry[]): Uint8Array {
       }
     }
 
-    const respBytes = payloadBytes(entry, entry.response);
+    const respBytes = directionPayload(entry, false);
     if (respBytes.length > 0) {
       const frame = buildFrame(entry, "resp", respBytes, ++packetId, reqBytes.length);
       if (frame) {
