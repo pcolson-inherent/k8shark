@@ -77,6 +77,7 @@ func (o *Options) ApplyCaptureProfile(explicit func(flag string) bool) error {
 // value removes nothing.
 type entryTrim struct {
 	payloads bool // bodies and payload values held in other fields
+	bodies   bool // suppress body previews in protocols that derive other fields
 	raw      bool // raw samples and the L2-L4 header dump
 	headers  bool // all but essentialHeaders
 }
@@ -85,6 +86,7 @@ func (o Options) entryTrim() entryTrim {
 	metadata := o.CaptureProfile == ProfileMetadata
 	return entryTrim{
 		payloads: metadata && !o.CaptureBodies,
+		bodies:   !metadata && !o.CaptureBodies,
 		raw:      metadata && o.RawBytes < 0,
 		headers:  o.CaptureHeaders == HeadersEssential,
 	}
@@ -94,6 +96,8 @@ func (o Options) entryTrim() entryTrim {
 // capture state, so they are replaced, never modified in place.
 func (t entryTrim) apply(e *api.Entry) {
 	if t.payloads {
+		trimPayloadValues(e)
+	} else if t.bodies && (e.Protocol == api.ProtocolRedis || e.Protocol == api.ProtocolValkey || e.Protocol == api.ProtocolWS || e.Protocol == api.ProtocolAMQP) {
 		trimPayloadValues(e)
 	}
 	for _, pl := range []*api.Payload{&e.Request, &e.Response} {
