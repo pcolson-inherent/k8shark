@@ -81,6 +81,9 @@ func (s *Server) handleTrafficDiff(w http.ResponseWriter, r *http.Request) {
 	if groupBy == "" {
 		groupBy = "workload"
 	}
+	// Canonicalize before validation so the "ns" alias groups exactly like
+	// "namespace" (endpoint union over both endpoints).
+	groupBy = canonicalGroupBy(groupBy)
 	if !validGroupBy(groupBy) {
 		http.Error(w, "unknown groupBy field: "+groupBy, http.StatusBadRequest)
 		return

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -118,6 +119,7 @@ func TestHandleSummaryCountsContributionsBeforeLimit(t *testing.T) {
 	}{
 		{"workload", "distinctEndpoints", "shop/web", 6, 4},
 		{"namespace", "distinctEndpoints", "shop", 6, 4},
+		{"ns", "distinctEndpoints", "shop", 6, 4}, // alias: identical to namespace
 		{"dst.namespace", "fieldValue", "prod", 3, 2},
 		{"protocol", "fieldValue", "http", 5, 5},
 	} {
@@ -136,6 +138,93 @@ func TestHandleSummaryCountsContributionsBeforeLimit(t *testing.T) {
 				t.Errorf("groups = %+v, want only %q with count %d", out.Groups, tc.key, tc.count)
 			}
 		})
+	}
+}
+
+func TestHandleSummaryNsAliasParity(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	now := time.Now()
+	shop := api.Endpoint{IP: "10.0.0.1", Namespace: "shop", Workload: "web"}
+	billing := api.Endpoint{IP: "10.0.0.2", Namespace: "billing", Workload: "api"}
+	anon := api.Endpoint{IP: "10.0.0.3"} // no namespace
+	for _, e := range []*api.Entry{
+		mkEntry(now, api.ProtocolHTTP, "success", 1, shop, billing), // cross-namespace: both groups
+		mkEntry(now, api.ProtocolHTTP, "success", 2, shop, shop),    // self-call: one group
+		mkEntry(now, api.ProtocolHTTP, "error", 3, anon, billing),   // missing source namespace
+	} {
+		s.store.add(e)
+	}
+
+	fetch := func(groupBy string) summaryResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.handleSummary(rec, httptest.NewRequest(http.MethodGet, "/api/summary?limit=10&groupBy="+groupBy, nil))
+		var out summaryResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("groupBy=%s: status = %d, decode = %v: %s", groupBy, rec.Code, err, rec.Body.String())
+		}
+		return out
+	}
+
+	canonical := fetch("namespace")
+	if canonical.GroupCountMode != "distinctEndpoints" || canonical.TotalContributions != 4 {
+		t.Fatalf("namespace summary = %+v, want distinctEndpoints mode and 4 contributions", canonical)
+	}
+	// The cross-namespace entry counts in BOTH namespaces; the self-call once;
+	// the namespace-less source contributes only its destination.
+	if len(canonical.Groups) != 2 {
+		t.Fatalf("groups = %+v, want shop and billing", canonical.Groups)
+	}
+	for _, g := range canonical.Groups {
+		switch g.Key {
+		case "shop", "billing":
+			if g.Count != 2 {
+				t.Errorf("group %q count = %d, want 2", g.Key, g.Count)
+			}
+		default:
+			t.Errorf("unexpected group %q", g.Key)
+		}
+	}
+
+	// The ns alias — any casing, like IFL field names — must group, report its
+	// metadata and echo exactly like the canonical key.
+	for _, alias := range []string{"ns", "NS", "Namespace", "NAMESPACE"} {
+		got := fetch(alias)
+		if got.GroupBy != "namespace" {
+			t.Errorf("groupBy=%s: echo = %q, want canonical namespace", alias, got.GroupBy)
+		}
+		if got.GroupCountMode != canonical.GroupCountMode || got.TotalContributions != canonical.TotalContributions {
+			t.Errorf("groupBy=%s: mode/contributions = %s/%d, want %s/%d",
+				alias, got.GroupCountMode, got.TotalContributions, canonical.GroupCountMode, canonical.TotalContributions)
+		}
+		if !slices.EqualFunc(got.Groups, canonical.Groups, func(a, b GroupSummary) bool {
+			return a.Key == b.Key && a.Count == b.Count && a.Errors == b.Errors
+		}) {
+			t.Errorf("groupBy=%s: groups = %+v, want %+v", alias, got.Groups, canonical.Groups)
+		}
+	}
+
+	// The directional fields stay directional: each sees only its own side.
+	if src := fetch("src.namespace"); len(src.Groups) != 1 || src.Groups[0].Key != "shop" || src.Groups[0].Count != 2 {
+		t.Errorf("src.namespace groups = %+v, want only shop with count 2", src.Groups)
+	}
+	dst := fetch("dst.namespace")
+	if len(dst.Groups) != 2 {
+		t.Fatalf("dst.namespace groups = %+v, want billing and shop", dst.Groups)
+	}
+	for _, g := range dst.Groups {
+		switch g.Key {
+		case "billing":
+			if g.Count != 2 {
+				t.Errorf("dst.namespace billing count = %d, want 2", g.Count)
+			}
+		case "shop":
+			if g.Count != 1 {
+				t.Errorf("dst.namespace shop count = %d, want 1", g.Count)
+			}
+		default:
+			t.Errorf("dst.namespace unexpected group %q", g.Key)
+		}
 	}
 }
 
