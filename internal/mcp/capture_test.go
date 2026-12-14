@@ -22,8 +22,20 @@ func TestGetCaptureStatus(t *testing.T) {
 		{name: "continuous without workers", sessionStatus: 404, workers: `[]`,
 			wantMode: "continuous", wantState: "always-on", wantNote: "No worker is connected"},
 		{name: "on-demand running", sessionStatus: 200, workers: twoWorkers,
-			sessionBody: `{"enabled":true,"state":"running","expiresAt":"2026-12-05T10:00:00Z","desiredWorkers":3,"readyWorkers":2,"idleTimeout":"30m0s"}`,
+			sessionBody: `{"enabled":true,"state":"running","expiresAt":"2026-12-05T10:00:00Z","desiredWorkers":2,"readyWorkers":2,"idleTimeout":"30m0s"}`,
 			wantMode:    "on-demand", wantState: "running", wantCapturing: true},
+		{name: "partial startup", sessionStatus: 200, workers: `[{"connected":true,"captureLive":true},{"connected":true,"captureLive":true}]`,
+			sessionBody: `{"state":"starting","desiredWorkers":3,"readyWorkers":2}`,
+			wantMode: "on-demand", wantState: "starting", wantCapturing: true, wantNote: "coverage may be partial"},
+		{name: "startup without active workers", sessionStatus: 200, workers: `[{"connected":true,"capturePaused":true,"captureLive":true}]`,
+			sessionBody: `{"state":"starting","desiredWorkers":3,"readyWorkers":1}`,
+			wantMode: "on-demand", wantState: "starting", wantNote: "starting"},
+		{name: "stopping with active workers", sessionStatus: 200, workers: `[{"connected":true,"captureTls":true}]`,
+			sessionBody: `{"state":"stopping","desiredWorkers":0,"readyWorkers":1}`,
+			wantMode: "on-demand", wantState: "stopping", wantCapturing: true, wantNote: "coverage may be partial"},
+		{name: "stopping without active workers", sessionStatus: 200, workers: `[]`,
+			sessionBody: `{"state":"stopping","desiredWorkers":0,"readyWorkers":1}`,
+			wantMode: "on-demand", wantState: "stopping", wantNote: "stopping"},
 		{name: "on-demand stopped", sessionStatus: 200, workers: `[]`,
 			sessionBody: `{"enabled":true,"state":"stopped","expiresAt":"0001-01-01T00:00:00Z"}`,
 			wantMode:    "on-demand", wantState: "stopped", wantNote: "not running"},
@@ -62,6 +74,12 @@ func TestGetCaptureStatus(t *testing.T) {
 			}
 			if !strings.Contains(got.Note, tc.wantNote) {
 				t.Errorf("note %q, want it to contain %q", got.Note, tc.wantNote)
+			}
+			if (tc.wantState == "starting" || tc.wantState == "stopping") && strings.Contains(got.Note, "start a session") {
+				t.Errorf("unexpected start advice: %q", got.Note)
+			}
+			if tc.name == "partial startup" && (got.Workers.Capturing != 2 || *got.DesiredWorkers != 3 || *got.ReadyWorkers != 2) {
+				t.Errorf("partial rollout details lost: %+v", got)
 			}
 			if tc.wantState == "stopped" && got.ExpiresAt != "" {
 				t.Errorf("zero expiry leaked: %q", got.ExpiresAt)
