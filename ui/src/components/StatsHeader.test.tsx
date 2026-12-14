@@ -100,7 +100,20 @@ describe("StatsHeader capture session", () => {
     fireEvent.click(screen.getByRole("button", { name: /stop capture/ }));
     rerender(header("stopping"));
     expect(screen.queryByRole("button", { name: "confirm stop" })).toBeNull();
-    expect(screen.getByRole("button", { name: /stop capture/ })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "stop capture" })).toBeNull();
+  });
+
+  it("can request a new session while Kubernetes is still stopping the previous one", async () => {
+    const fetchMock = mockHub({ ...base, state: "stopping" });
+    render(<HeaderWithCapture />);
+    fireEvent.click(await screen.findByRole("button", { name: "stopping" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "capture duration" }), { target: { value: "30m" } });
+    fireEvent.click(screen.getByRole("button", { name: "restart capture" }));
+
+    expect(fetchMock).toHaveBeenCalledWith("/api/capture/session/start", expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ duration: "30m" }),
+    }));
   });
 
   it("closes the popover on an outside click", async () => {

@@ -200,7 +200,7 @@ export const StatsHeader = memo(function StatsHeader({
               </button>
               {popOpen && (
                 <div className="capture-pop-menu" id="capture-session-popover" role="dialog" aria-label={h.captureSession}>
-                  {session.state === "stopped" ? (
+                  {session.state === "stopped" || session.state === "stopping" ? (
                     <>
                       <div className="capture-pop-row">
                         <CaptureTarget target={session.target} />
@@ -211,7 +211,9 @@ export const StatsHeader = memo(function StatsHeader({
                           <option value="30m">30m</option>
                           <option value={session.maxDuration}>{session.maxDuration}</option>
                         </select>
-                        <button type="button" className="toggle" onClick={() => start(duration)}>{h.startCapture}</button>
+                        <button type="button" className="toggle" onClick={() => start(duration)}>
+                          {session.state === "stopping" ? h.restartCapture : h.startCapture}
+                        </button>
                       </div>
                     </>
                   ) : (
@@ -234,7 +236,6 @@ export const StatsHeader = memo(function StatsHeader({
                           type="button"
                           className="toggle active"
                           onClick={() => setConfirmStop(true)}
-                          disabled={session.state === "stopping"}
                           title={h.stopDetails}
                         >⏻ {h.stopCapture}</button>
                       )}
