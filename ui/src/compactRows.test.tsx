@@ -454,11 +454,14 @@ describe("exports of live rows", () => {
     expect(request.mock.calls.some(([url]) => url.startsWith("/api/entries"))).toBe(false);
   });
 
-  it("hydrates before the local pcap fallback", async () => {
-    vi.spyOn(console, "warn").mockImplementation(() => {});
+  it("hydrates only after explicit partial PCAP selection", async () => {
     const request = stubExport([full("a", "payload")]);
     render(bar([row("a")]));
     await exportAs(/PCAP/);
+    const partial = await screen.findByRole("button", { name: "Export visible rows as partial PCAP" });
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(request.mock.calls.some(([url]) => url.startsWith("/api/entries?"))).toBe(false);
+    await userEvent.click(partial);
     await waitFor(() => expect(downloadFile).toHaveBeenCalled());
     expect(request.mock.calls.some(([url]) => url.startsWith("/api/entries?"))).toBe(true);
     const pcap = vi.mocked(downloadFile).mock.calls[0][0] as Uint8Array;
