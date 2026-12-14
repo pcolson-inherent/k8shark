@@ -59,24 +59,18 @@ func tapCmd() *cobra.Command {
 				return err
 			}
 
-			pf, err := k8s.PortForward(ctx, namespace, "k8shark-front", frontPort, config.DefaultFrontPort)
-			if err != nil {
-				return fmt.Errorf("port-forward: %w", err)
-			}
-			url := fmt.Sprintf("http://localhost:%d", frontPort)
-			log.Info("dashboard ready", "url", url)
-			fmt.Printf("\n  k8shark is running.\n  Dashboard: %s\n", url)
-			if token, _ := setValue(installSets, "hub.apiToken"); token != "" {
-				fmt.Printf("  For direct hub or MCP access, retrieve the API token from Secret k8shark-api-token in namespace %s.\n", namespace)
-			}
-			fmt.Printf("  Press Ctrl-C to stop the port-forward (the install stays up; use `k8shark clean` to remove).\n\n")
-			if !noBrowser {
-				k8s.OpenBrowser(url)
-			}
-
-			<-ctx.Done()
-			_ = pf.Process.Kill()
-			return nil
+			return k8s.PortForward(ctx, namespace, "k8shark-front", frontPort, "http", func(port int) {
+				url := fmt.Sprintf("http://localhost:%d", port)
+				log.Info("dashboard ready", "url", url)
+				fmt.Printf("\n  k8shark is running.\n  Dashboard: %s\n", url)
+				if token, _ := setValue(installSets, "hub.apiToken"); token != "" {
+					fmt.Printf("  For direct hub or MCP access, retrieve the API token from Secret k8shark-api-token in namespace %s.\n", namespace)
+				}
+				fmt.Printf("  Press Ctrl-C to stop the port-forward (the install stays up; use `k8shark clean` to remove).\n\n")
+				if !noBrowser {
+					k8s.OpenBrowser(url)
+				}
+			})
 		},
 	}
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", config.DefaultNamespace, "namespace to install into")

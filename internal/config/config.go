@@ -10,10 +10,6 @@ const (
 	// worker connections.
 	DefaultHubPort = 8898
 
-	// DefaultFrontPort is the port the front-end (nginx) serves on inside the
-	// cluster.
-	DefaultFrontPort = 80
-
 	// DefaultNamespace is the k8s namespace k8shark installs into.
 	DefaultNamespace = "k8shark"
 

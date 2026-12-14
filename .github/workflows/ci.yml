@@ -189,8 +189,25 @@ jobs:
             --set image.tag=e2e \
             --set image.pullPolicy=Never \
             --set capture.onDemand.enabled=false \
+            --set front.port=8080 \
             --set worker.demo=true \
             --wait --timeout=5m
+
+      - name: Smoke test dashboard forwarding with a custom Service port
+        run: |
+          container=$(docker create local/k8shark:e2e)
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/local/bin/k8shark" "$RUNNER_TEMP/k8shark"
+          "$RUNNER_TEMP/k8shark" proxy -n default --no-browser >"$RUNNER_TEMP/dashboard-forward.log" 2>&1 &
+          pf_pid=$!
+          trap 'kill -TERM "$pf_pid" 2>/dev/null || true; wait "$pf_pid" || true; docker rm "$container" >/dev/null' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8899/ >/dev/null; then exit 0; fi
+            if ! kill -0 "$pf_pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/dashboard-forward.log"
+          exit 1
 
       - name: Smoke test against the real hub API
         run: |
