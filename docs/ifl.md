@@ -56,7 +56,7 @@ Which operators a given field accepts depends on its **type**:
 
 | Field | Type |
 |-------|------|
-| `entry.id` | string (exact, case-sensitive match; accepts `==` `!=` only) |
+| `entry.id` | string (the catalog suggests `==` and `!=` for exact, case-sensitive comparisons) |
 | `protocol` | enum (`http` `dns` `redis` `valkey` `memcached` `postgres` `mysql` `mongodb` `kafka` `tcp` `udp` `icmp` `amqp` `ws` `cilium`) |
 | `status` | enum (`success` `warning` `error`) |
 | `pairing` | enum (`unpaired-request` `unpaired-response`; absent for normal entries) |
