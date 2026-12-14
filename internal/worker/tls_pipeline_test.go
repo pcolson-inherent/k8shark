@@ -345,8 +345,7 @@ func TestSniffTLS(t *testing.T) {
 		{"pg-backend", pgMsg('T', []byte{0, 1}), false, api.ProtocolPostgres, false},
 		{"pg-query-wrong-hint", pgMsg('Q', []byte("SELECT 1\x00")), false, api.ProtocolPostgres, true}, // 'Q' frontend overrides read hint (server-side)
 		{"pg-auth-wrong-hint", pgMsg('R', []byte{0, 0, 0, 0}), true, api.ProtocolPostgres, false},      // 'R' backend overrides write hint (server-side)
-		{"redis-cmd", []byte("*1\r\n$4\r\nPING\r\n"), true, api.ProtocolRedis, true},
-		{"redis-array-reply", []byte("*1\r\n$4\r\nPONG\r\n"), false, api.ProtocolRedis, false},
+		{"redis-cmd", []byte("*1\r\n$4\r\nPING\r\n"), false, api.ProtocolRedis, true},
 		{"redis-reply", []byte("+OK\r\n"), true, api.ProtocolRedis, false},                             // '+' = reply, overrides hint
 		{"amqp", []byte("AMQP\x00\x00\x09\x01"), false, api.ProtocolAMQP, true},
 		{"http-req", []byte("GET / HTTP/1.1\r\n"), true, api.ProtocolHTTP, true},
@@ -357,6 +356,28 @@ func TestSniffTLS(t *testing.T) {
 			gotP, gotReq := sniffTLS(bufio.NewReader(strings.NewReader(string(c.head))), c.dirHint)
 			if gotP != c.wantP || gotReq != c.wantReq {
 				t.Errorf("sniffTLS = (%q,%v), want (%q,%v)", gotP, gotReq, c.wantP, c.wantReq)
+			}
+		})
+	}
+}
+
+func TestSniffedRedisServerSideDirections(t *testing.T) {
+	for _, reply := range []string{"+PONG\r\n", "*1\r\n$4\r\nPONG\r\n"} {
+		t.Run(strings.TrimSpace(reply), func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "", discardLogger())
+			client := connID{srcIP: "client", dstIP: "server", srcPort: 50000, dstPort: 6380}
+			server := connID{srcIP: client.dstIP, dstIP: client.srcIP, srcPort: client.dstPort, dstPort: client.srcPort}
+			h2 := p.newH2Pair(client)
+			p.consumeSniffedStream(client, strings.NewReader("*1\r\n$4\r\nPING\r\n"), false, &h2Direction{pair: h2, side: 0})
+			p.consumeSniffedStream(server, strings.NewReader(reply), true, &h2Direction{pair: h2, side: 1})
+			select {
+			case e := <-s.ch:
+				if e.Protocol != api.ProtocolRedis || e.Request.Command != "PING" || e.Response.Summary == "" || e.Pairing != "" {
+					t.Fatalf("unexpected entry: %+v", e)
+				}
+			default:
+				t.Fatal("request and reply were not paired")
 			}
 		})
 	}

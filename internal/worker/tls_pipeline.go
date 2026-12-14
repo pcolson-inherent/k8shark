@@ -272,6 +272,18 @@ func (p *pipeline) consumeSniffedStream(c connID, r io.Reader, isRequest bool, h
 		return
 	}
 	proto, req := sniffTLS(br, isRequest)
+	if proto == api.ProtocolRedis {
+		// An array may be either a command or a reply. A queued request
+		// supplies stronger direction evidence than the array marker.
+		if first, _ := br.Peek(1); len(first) == 1 && first[0] == '*' {
+			p.mu.Lock()
+			if cs := p.conns[c.key()]; cs != nil && len(cs.reqs) > 0 && cs.reqs[0].protocol == api.ProtocolRedis {
+				src, _ := c.endpoints()
+				req = cs.reqs[0].src.IP == src.IP && cs.reqs[0].src.Port == src.Port
+			}
+			p.mu.Unlock()
+		}
+	}
 	switch proto {
 	case api.ProtocolPostgres:
 		p.consumePostgresID(c, br, req)
@@ -298,7 +310,9 @@ func sniffTLS(br *bufio.Reader, dirHint bool) (api.Protocol, bool) {
 		return api.ProtocolHTTP, dirHint
 	}
 	switch first[0] {
-	case '*', '$', '>', '~', '%', '_', '#', ',', '(', '=':
+	case '*':
+		return api.ProtocolRedis, true
+	case '$', '>', '~', '%', '_', '#', ',', '(', '=':
 		return api.ProtocolRedis, dirHint
 	case '+', '-', ':':
 		return api.ProtocolRedis, false
