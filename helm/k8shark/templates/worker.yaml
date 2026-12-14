@@ -111,8 +111,14 @@ spec:
             - --capture-profile=metadata
             {{- end }}
             {{- /* Unset options are left to the profile: a flag the worker
-                 receives always overrides it. */}}
+                 receives always overrides it. A value that is neither boolean
+                 nor null (a quoted YAML "false", --set-string ...=false) must
+                 fail loudly: treating it as unset would silently leave body
+                 capture enabled under the full profile. */}}
             {{- $bodies := .Values.worker.capture.captureBodies }}
+            {{- if not (or (kindIs "bool" $bodies) (kindIs "invalid" $bodies)) }}
+            {{- fail "worker.capture.captureBodies must be a boolean or null; quoted values are rejected rather than ignored" }}
+            {{- end }}
             {{- if kindIs "bool" $bodies }}
             {{- if or (not $bodies) (eq $profile "metadata") }}
             - --capture-bodies={{ $bodies }}
