@@ -72,3 +72,14 @@ func memcachedExchange(req, resp string) []*api.Entry {
 	p.consumeStream(respNet, respTr, strings.NewReader(resp))
 	return drain(s)
 }
+
+func TestMemcachedNoReplyHasUnknownLatency(t *testing.T) {
+	got := memcachedExchange("set key 0 0 1 noreply\r\nx\r\nget key\r\n", "END\r\n")
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want noreply SET and GET", len(got))
+	}
+	if !got[0].LatencyUnknown || got[0].HasLatency() || got[0].Request.Memcached.Outcome != "noreply" ||
+		got[1].LatencyUnknown || !got[1].HasLatency() || got[1].Request.Command != "get" || got[1].Response.Memcached.Outcome != "miss" {
+		t.Errorf("unexpected noreply/GET timing or pairing: %+v / %+v", got[0], got[1])
+	}
+}

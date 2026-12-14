@@ -465,3 +465,23 @@ describe("exports of live rows", () => {
     expect(new TextDecoder().decode(pcap)).toContain("payload");
   });
 });
+
+describe("one-way latency", () => {
+  it("shows unavailable duration for pushes and legacy noreply while preserving measured zero", () => {
+    stubDetails({});
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(500);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(500);
+    const entries: Entry[] = [
+      { ...row("redis"), protocol: "redis", elapsedMs: 0, latencyUnknown: true },
+      { ...row("valkey", 2), protocol: "valkey", elapsedMs: 0, latencyUnknown: true },
+      { ...row("noreply", 3), protocol: "memcached", elapsedMs: 0, request: { summary: "SET noreply", memcached: { command: "set", outcome: "noreply" } } },
+      { ...row("zero", 4), protocol: "memcached", elapsedMs: 0 },
+    ];
+    render(<TrafficTable entries={entries} selectedId={null} onSelect={() => {}} onLoadOlder={() => {}}
+      loadingOlder={false} noMoreHistory={false} pinnedIds={new Set()} onTogglePin={() => {}} onCompare={() => {}} />);
+    for (const name of [/GET \/redis/, /GET \/valkey/, /SET noreply/]) {
+      expect(within(screen.getByRole("button", { name })).getByRole("cell", { name: "—" })).toBeInTheDocument();
+    }
+    expect(within(screen.getByRole("button", { name: /GET \/zero/ })).getByRole("cell", { name: "0ms" })).toBeInTheDocument();
+  });
+});
