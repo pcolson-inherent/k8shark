@@ -1,4 +1,5 @@
 import type { Entry } from "./types";
+import { hasMeasuredLatency } from "./entryLatency";
 
 export function entriesToJSON(entries: Entry[]): string {
   return JSON.stringify(entries, null, 2);
@@ -10,7 +11,7 @@ const CSV_COLUMNS: Array<[string, (e: Entry) => string | number]> = [
   ["protocol", (e) => e.protocol],
   ["status", (e) => e.status],
   ["statusCode", (e) => e.statusCode],
-  ["elapsedMs", (e) => e.elapsedMs],
+  ["elapsedMs", (e) => hasMeasuredLatency(e) ? e.elapsedMs : ""],
   ["node", (e) => e.node],
   ["src", (e) => endpointLabel(e.src)],
   ["srcIp", (e) => e.src.ip],

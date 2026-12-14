@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Entry, Endpoint } from "../types";
+import { hasMeasuredLatency } from "../entryLatency";
 import type { HistoricalRange } from "../query";
 import { useGraph, type GraphRank } from "../useGraph";
 import { GraphEdges } from "./GraphEdges";
@@ -23,6 +24,7 @@ interface Edge {
   count: number;
   errors: number;
   totalLatencyMs?: number;
+  latencySamples?: number;
   p95Ms?: number;
 }
 
@@ -69,11 +71,14 @@ function buildOverview(entries: Entry[], window: number): Edge[] {
     }
     let edge = outEdges.get(to);
     if (!edge) {
-      edge = { from, to, count: 0, errors: 0, totalLatencyMs: 0 };
+      edge = { from, to, count: 0, errors: 0, totalLatencyMs: 0, latencySamples: 0 };
       outEdges.set(to, edge);
     }
     edge.count++;
-    edge.totalLatencyMs! += e.elapsedMs;
+    if (hasMeasuredLatency(e)) {
+      edge.totalLatencyMs! += e.elapsedMs;
+      edge.latencySamples!++;
+    }
     if (e.status === "error") edge.errors++;
   }
 
@@ -164,9 +169,10 @@ export function ServiceMap({
 
   const liveOverview = !fixedRange && !focus;
   const [liveEntries, setLiveEntries] = useState(entries);
-  const [wasLiveOverview, setWasLiveOverview] = useState(liveOverview);
-  if (liveOverview !== wasLiveOverview) {
-    setWasLiveOverview(liveOverview);
+  const [snapshotScope, setSnapshotScope] = useState({ liveOverview, filter });
+  if (liveOverview !== snapshotScope.liveOverview || filter !== snapshotScope.filter ||
+      (liveOverview && entries.length === 0 && liveEntries.length !== 0)) {
+    setSnapshotScope({ liveOverview, filter });
     if (liveOverview) setLiveEntries(entries);
   }
 
@@ -427,10 +433,10 @@ const MapEdge = memo(function MapEdge({
 }) {
   const err = edge.errors > 0;
   const w = 0.6 + (edge.count / maxCount) * 4;
-  const latency = edge.p95Ms ?? Math.round((edge.totalLatencyMs ?? 0) / edge.count);
+  const latency = edge.p95Ms ?? (edge.latencySamples ? Math.round((edge.totalLatencyMs ?? 0) / edge.latencySamples) : undefined);
   const rows: Array<[string, string]> = [
     ["calls", String(edge.count)],
-    [edge.p95Ms === undefined ? "avg latency" : "p95 latency", `${latency} ms`],
+    [edge.p95Ms === undefined ? "avg latency" : "p95 latency", latency === undefined ? "—" : `${latency} ms`],
     ["errors", String(edge.errors)],
   ];
   const tt = (ev: React.MouseEvent) => onShowTooltip(ev, `${a.label} → ${b.label}`, rows);

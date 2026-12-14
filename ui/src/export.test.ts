@@ -39,6 +39,17 @@ describe("entriesToCSV", () => {
     expect(row).toContain('"GET /x?a=1,2 say ""hi""\nline2"');
   });
 
+  it("leaves unmeasured latency blank while retaining measured zero", () => {
+    const entries = [
+      entry({ id: "open", elapsedMs: 0, response: { http: { bodyState: "open" } } }),
+      entry({ id: "unpaired", pairing: "unpaired-request" }),
+      entry({ id: "unknown", latencyUnknown: true }),
+      entry({ id: "zero", elapsedMs: 0 }),
+    ];
+    expect(entriesToCSV(entries).split("\n").slice(1).map((row) => row.split(",")[5])).toEqual(["", "", "", "0"]);
+    expect(JSON.parse(entriesToJSON(entries))).toEqual(entries);
+  });
+
   it("produces just the header for an empty entry list", () => {
     expect(entriesToCSV([]).split("\n")).toHaveLength(1);
   });
