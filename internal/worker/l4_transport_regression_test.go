@@ -111,3 +111,57 @@ func TestClosedTCPReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestTCPHandshakeOrientation(t *testing.T) {
+	for _, ports := range [][2]int{{40000, 50000}, {50000, 50000}} {
+		for _, reverseFirst := range []bool{false, true} {
+			for _, placeholder := range []bool{false, true} {
+				s := newSink("", "", "n", discardLogger())
+				p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+				n, tr, rn, rt := flows(ports[0], ports[1])
+				base := time.Unix(1700000000, 0)
+				key := connKey(n, tr)
+				if placeholder {
+					p.markL7(key)
+				}
+				syn := func() { p.trackTCP(n, tr, &layers.TCP{SYN: true, Seq: 100}, 60, base, l4meta{}) }
+				synack := func() {
+					p.trackTCP(rn, rt, &layers.TCP{SYN: true, ACK: true, Seq: 200}, 70, base.Add(20*time.Millisecond), l4meta{})
+				}
+				if reverseFirst {
+					synack()
+					syn()
+				} else {
+					syn()
+					synack()
+				}
+				p.trackTCP(n, tr, &layers.TCP{ACK: true}, 80, base.Add(30*time.Millisecond), l4meta{})
+				p.trackTCP(rn, rt, &layers.TCP{ACK: true}, 90, base.Add(40*time.Millisecond), l4meta{})
+				f := p.flows[flowKey{key, api.ProtocolTCP}]
+				if f.src.IP != "10.0.0.1" || f.src.Port != ports[0] || f.dst.IP != "10.0.0.2" || f.dst.Port != ports[1] || f.l7 != placeholder {
+					t.Fatalf("ports=%v reverse=%v placeholder=%v: flow=%+v", ports, reverseFirst, placeholder, f)
+				}
+				info := p.snapshotL4(key)
+				if info.SeqStart != 100 || info.AckStart != 200 || info.RTTMs != 20 || info.ClientBytes != 140 || info.ServerBytes != 160 || info.ClientPackets != 2 || info.ServerPackets != 2 {
+					t.Fatalf("ports=%v reverse=%v placeholder=%v: info=%+v", ports, reverseFirst, placeholder, info)
+				}
+			}
+		}
+	}
+}
+
+func TestTCPReuseLowerClientPort(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	n, tr, rn, rt := flows(40000, 50000)
+	base := time.Unix(1700000000, 0)
+	p.trackTCP(n, tr, &layers.TCP{SYN: true, Seq: 10}, 60, base, l4meta{})
+	p.trackTCP(rn, rt, &layers.TCP{RST: true}, 70, base.Add(time.Second), l4meta{})
+	p.trackTCP(n, tr, &layers.TCP{SYN: true, Seq: 10}, 60, base.Add(2*time.Second), l4meta{})
+	p.trackTCP(n, tr, &layers.TCP{SYN: true, Seq: 20}, 80, base.Add(3*time.Second), l4meta{})
+	p.trackTCP(rn, rt, &layers.TCP{RST: true}, 90, base.Add(4*time.Second), l4meta{})
+	entries := drain(s)
+	if len(entries) != 2 || entries[0].Request.Packets != 2 || entries[1].Request.Packets != 2 || entries[1].Request.Bytes != 170 || !entries[1].Timestamp.Equal(base.Add(3*time.Second)) {
+		t.Fatalf("unexpected flows: %+v", entries)
+	}
+}

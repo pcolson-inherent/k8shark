@@ -195,14 +195,24 @@ func (f *flowState) flagStr() string {
 	return strings.Join(fl, ",")
 }
 
-// newFlow initialises a flow, orienting src->dst as client->server using the
-// heuristic that the ephemeral (higher) port is the client.
+// newFlow uses the higher port as client when no handshake is available.
 func newFlow(proto api.Protocol, netFlow, transport gopacket.Flow, ts time.Time) *flowState {
+	return newOrientedFlow(proto, netFlow, transport, ts, portOf(transport.Src().String()) >= portOf(transport.Dst().String()))
+}
+
+func newTCPFlow(netFlow, transport gopacket.Flow, tcp *layers.TCP, ts time.Time) *flowState {
+	if tcp.SYN {
+		return newOrientedFlow(api.ProtocolTCP, netFlow, transport, ts, !tcp.ACK)
+	}
+	return newFlow(api.ProtocolTCP, netFlow, transport, ts)
+}
+
+func newOrientedFlow(proto api.Protocol, netFlow, transport gopacket.Flow, ts time.Time, sourceIsClient bool) *flowState {
 	sp := portOf(transport.Src().String())
 	dp := portOf(transport.Dst().String())
 	var src, dst api.Endpoint
 	var cliNet, cliTr gopacket.Endpoint
-	if sp >= dp {
+	if sourceIsClient {
 		src = api.Endpoint{IP: netFlow.Src().String(), Port: sp}
 		dst = api.Endpoint{IP: netFlow.Dst().String(), Port: dp}
 		cliNet, cliTr = netFlow.Src(), transport.Src()
@@ -279,12 +289,12 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 		f = nil
 	}
 	if f == nil {
-		f = newFlow(api.ProtocolTCP, netFlow, transport, ts)
+		f = newTCPFlow(netFlow, transport, tcp, ts)
 		p.flows[key] = f
 		p.evictOverCapLocked()
 	} else if f.proto == "" {
 		// Was created by markL7 before any packet; fill in orientation.
-		nf := newFlow(api.ProtocolTCP, netFlow, transport, ts)
+		nf := newTCPFlow(netFlow, transport, tcp, ts)
 		f.proto, f.src, f.dst = nf.proto, nf.src, nf.dst
 		f.clientNetEP, f.clientTrEP = nf.clientNetEP, nf.clientTrEP
 	}
