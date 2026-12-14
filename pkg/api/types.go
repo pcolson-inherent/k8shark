@@ -230,10 +230,10 @@ type DNSQuestion struct {
 
 // DNSRecord is one resource record (answer/authority/additional).
 type DNSRecord struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-	TTL  uint32 `json:"ttl,omitempty"`
-	Data string `json:"data"` // rendered rdata (IP, target, TXT, ...)
+	Name string  `json:"name"`
+	Type string  `json:"type"`
+	TTL  *uint32 `json:"ttl,omitempty"` // nil when unavailable or not a cache TTL
+	Data string  `json:"data"`          // rendered rdata (IP, target, TXT, ...)
 }
 
 // DNSDetail is the fully decoded DNS message.

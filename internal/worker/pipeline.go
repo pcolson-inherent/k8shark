@@ -2225,10 +2225,15 @@ func dnsRecords(rrs []layers.DNSResourceRecord) []api.DNSRecord {
 	}
 	out := make([]api.DNSRecord, 0, len(rrs))
 	for _, rr := range rrs {
+		var ttl *uint32
+		if rr.Type != layers.DNSTypeOPT {
+			value := rr.TTL
+			ttl = &value
+		}
 		out = append(out, api.DNSRecord{
 			Name: string(rr.Name),
 			Type: rr.Type.String(),
-			TTL:  rr.TTL,
+			TTL:  ttl,
 			Data: dnsRecordData(rr),
 		})
 	}
@@ -2237,6 +2242,14 @@ func dnsRecords(rrs []layers.DNSResourceRecord) []api.DNSRecord {
 
 // dnsRecordData renders the rdata of a resource record to a printable string.
 func dnsRecordData(rr layers.DNSResourceRecord) string {
+	switch rr.Type {
+	case layers.DNSTypeMX:
+		return fmt.Sprintf("%d %s", rr.MX.Preference, dnsTarget(rr.MX.Name))
+	case layers.DNSTypeSRV:
+		return fmt.Sprintf("%d %d %d %s", rr.SRV.Priority, rr.SRV.Weight, rr.SRV.Port, dnsTarget(rr.SRV.Name))
+	case layers.DNSTypeSOA:
+		return fmt.Sprintf("%s %s %d %d %d %d %d", dnsTarget(rr.SOA.MName), dnsTarget(rr.SOA.RName), rr.SOA.Serial, rr.SOA.Refresh, rr.SOA.Retry, rr.SOA.Expire, rr.SOA.Minimum)
+	}
 	switch {
 	case rr.IP != nil:
 		return rr.IP.String()
@@ -2252,13 +2265,16 @@ func dnsRecordData(rr layers.DNSResourceRecord) string {
 			parts[i] = string(t)
 		}
 		return strings.Join(parts, " ")
-	case rr.SOA.MName != nil:
-		return string(rr.SOA.MName) + " " + string(rr.SOA.RName)
-	case rr.SRV.Name != nil:
-		return string(rr.SRV.Name)
 	default:
 		return ""
 	}
+}
+
+func dnsTarget(name []byte) string {
+	if len(name) == 0 {
+		return "."
+	}
+	return string(name)
 }
 
 func dnsOutcome(dns *layers.DNS, questions []dnsQuestion) (outcome, status string) {
