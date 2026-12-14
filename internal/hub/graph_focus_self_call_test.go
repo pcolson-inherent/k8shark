@@ -13,8 +13,8 @@ func TestGraphFocusCandidatesWithSelfCall(t *testing.T) {
 	entries := []*api.Entry{{Source: one, Destination: one}, {Source: one, Destination: two}}
 	for _, tc := range []struct {
 		name, focus, direction string
-		wantEdges			int
-		wantCandidates		[]FocusCandidate
+		wantEdges              int
+		wantCandidates         []FocusCandidate
 	}{
 		{"inbound", "api", "inbound", 2, []FocusCandidate{{Label: "one/api", Count: 1}, {Label: "two/api", Count: 1}}},
 		{"both", "api", "both", 2, []FocusCandidate{{Label: "one/api", Count: 2}, {Label: "two/api", Count: 1}}},

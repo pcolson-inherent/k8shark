@@ -24,10 +24,11 @@ func TestServiceGraphInboundSelfCallAmbiguityAgainstHub(t *testing.T) {
 		t.Fatalf("tool error: %s", text)
 	}
 	var out struct {
-		Ambiguous	bool `json:"ambiguous"`
+		Ambiguous bool `json:"ambiguous"`
+
 		Candidates []struct {
-			Label	string `json:"label"`
-			Count	int64 `json:"count"`
+			Label string `json:"label"`
+			Count int64  `json:"count"`
 		} `json:"candidates"`
 		Edges []json.RawMessage `json:"edges"`
 	}
