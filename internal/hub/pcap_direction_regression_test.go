@@ -1,13 +1,14 @@
 package hub
 
 import (
-	"bytes"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
-	"github.com/google/gopacket/pcapgo"
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
@@ -58,16 +59,11 @@ func TestPcapStandaloneDirections(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var b bytes.Buffer
-			w := pcapgo.NewWriter(&b)
-			if err := w.WriteFileHeader(pcapSnaplen, layers.LinkTypeEthernet); err != nil {
-				t.Fatal(err)
-			}
-			var id uint16
-			if err := writeEntryPackets(w, &tc.entry, &id); err != nil {
-				t.Fatal(err)
-			}
-			frames := readPcapPackets(t, b.Bytes())
+			s := New(slog.Default(), Options{})
+			s.store.add(&tc.entry)
+			rec := httptest.NewRecorder()
+			s.handlePcap(rec, httptest.NewRequest(http.MethodGet, "/api/pcap", nil))
+			frames := readPcapPackets(t, rec.Body.Bytes())
 			if len(frames) != tc.count {
 				t.Fatalf("got %d packets, want %d", len(frames), tc.count)
 			}
@@ -80,5 +76,35 @@ func TestPcapStandaloneDirections(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPcapRedisPushAndNodeName(t *testing.T) {
+	base := api.Entry{ID: "node-push-a-1", Node: "node-push-a", Protocol: api.ProtocolRedis, Timestamp: time.Now(), Source: api.Endpoint{IP: "10.0.0.1"}, Destination: api.Endpoint{IP: "10.0.0.2"}, Request: api.Payload{Summary: "GET key"}, Response: api.Payload{Summary: "value"}}
+	for _, legacy := range []bool{false, true} {
+		s := New(slog.Default(), Options{})
+		entry := base
+		if legacy {
+			entry.ID = "node-push-a-push-2"
+			entry.Request = api.Payload{Command: "message channel", Summary: "message channel"}
+			entry.Response.Summary = "hello"
+		}
+		s.store.add(&entry)
+		rec := httptest.NewRecorder()
+		s.handlePcap(rec, httptest.NewRequest(http.MethodGet, "/api/pcap", nil))
+		packets := readPcapPackets(t, rec.Body.Bytes())
+		want := 2
+		if legacy {
+			want = 1
+		}
+		if len(packets) != want {
+			t.Fatalf("legacy=%v: got %d packets, want %d", legacy, len(packets), want)
+		}
+		if legacy {
+			tcp := gopacket.NewPacket(packets[0], layers.LayerTypeEthernet, gopacket.Default).TransportLayer().(*layers.TCP)
+			if string(tcp.Payload) != "message channel hello" {
+				t.Fatalf("push payload = %q", tcp.Payload)
+			}
+		}
 	}
 }

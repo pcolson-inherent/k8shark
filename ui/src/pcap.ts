@@ -89,15 +89,25 @@ function payloadBytes(entry: Entry, p: Payload | undefined): Uint8Array {
   return p.summary ? new TextEncoder().encode(p.summary) : new Uint8Array(0);
 }
 
+function isRedisPush(entry: Entry): boolean {
+  if (entry.protocol !== "redis" && entry.protocol !== "valkey") return false;
+  if (entry.oneWay) return true;
+  const prefix = `${entry.node}-push-`;
+  const command = entry.request?.command?.toLowerCase().split(/\s+/)[0];
+  return !!entry.node && entry.id.startsWith(prefix) && /^[0-9a-z]+$/.test(entry.id.slice(prefix.length)) &&
+    ["message", "pmessage", "smessage", "push"].includes(command ?? "");
+}
+
 function directionPayload(entry: Entry, forward: boolean): Uint8Array {
   if (forward) {
     if (entry.pairing === "unpaired-response") return new Uint8Array(0);
     if (entry.protocol === "icmp") return rawBytes(entry.request?.raw);
+    if (isRedisPush(entry)) return new TextEncoder().encode([entry.request?.summary, entry.response?.summary].filter(Boolean).join(" "));
     return payloadBytes(entry, entry.request);
   }
   if (entry.oneWay || entry.protocol === "icmp" || entry.protocol === "amqp" || entry.pairing === "unpaired-request" ||
       (entry.protocol === "memcached" && entry.request?.memcached?.outcome === "noreply") ||
-      ((entry.protocol === "redis" || entry.protocol === "valkey") && entry.id.includes("-push-"))) return new Uint8Array(0);
+      isRedisPush(entry)) return new Uint8Array(0);
   return payloadBytes(entry, entry.response);
 }
 
@@ -278,32 +288,24 @@ export function entriesToPcap(entries: Entry[]): Uint8Array {
   const chunks: Uint8Array[] = [globalHeader()];
   let packetId = 0;
 
-  // Oldest-first so the pcap reads chronologically like a real capture,
-  // regardless of the newest-first order the table displays entries in.
-  const ordered = [...entries].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-
-  for (const entry of ordered) {
+  const records: { entry: Entry; direction: "req" | "resp"; timestamp: number; order: number }[] = [];
+  for (const entry of entries) {
     if (entry.protocol === "cilium" || (entry.protocol === "icmp" && !entry.icmpv4)) continue;
     const baseMs = Date.parse(entry.timestamp);
     if (Number.isNaN(baseMs)) continue;
-
+    records.push({ entry, direction: "req", timestamp: baseMs, order: records.length });
+    records.push({ entry, direction: "resp", timestamp: baseMs + Math.max(entry.elapsedMs, 0), order: records.length });
+  }
+  records.sort((a, b) => a.timestamp - b.timestamp || a.order - b.order);
+  for (const record of records) {
+    const { entry, direction, timestamp } = record;
     const reqBytes = directionPayload(entry, true);
-    if (reqBytes.length > 0 || entry.protocol === "icmp") {
-      const frame = buildFrame(entry, "req", reqBytes, ++packetId, reqBytes.length);
+    const payload = direction === "req" ? reqBytes : directionPayload(entry, false);
+    if (payload.length > 0 || (direction === "req" && entry.protocol === "icmp")) {
+      const frame = buildFrame(entry, direction, payload, ++packetId, reqBytes.length);
       if (frame) {
-        const tsSec = Math.floor(baseMs / 1000);
-        const tsUsec = (baseMs % 1000) * 1000;
-        chunks.push(recordHeader(tsSec, tsUsec, frame.length), frame);
-      }
-    }
-
-    const respBytes = directionPayload(entry, false);
-    if (respBytes.length > 0) {
-      const frame = buildFrame(entry, "resp", respBytes, ++packetId, reqBytes.length);
-      if (frame) {
-        const respMs = baseMs + Math.max(entry.elapsedMs, 0);
-        const tsSec = Math.floor(respMs / 1000);
-        const tsUsec = (respMs % 1000) * 1000;
+        const tsSec = Math.floor(timestamp / 1000);
+        const tsUsec = (timestamp % 1000) * 1000;
         chunks.push(recordHeader(tsSec, tsUsec, frame.length), frame);
       }
     }
