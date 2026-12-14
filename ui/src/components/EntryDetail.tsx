@@ -894,7 +894,7 @@ function RecordTable({ title, recs }: { title: string; recs: Array<{ name: strin
               <td className="kv-v mono">
                 {r.name}
                 {r.data ? ` → ${r.data}` : ""}
-                {r.ttl ? ` (ttl ${r.ttl})` : ""}
+                {r.type !== "OPT" && r.ttl != null ? ` (ttl ${r.ttl})` : ""}
               </td>
             </tr>
           ))}

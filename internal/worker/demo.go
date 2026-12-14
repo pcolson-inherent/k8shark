@@ -200,7 +200,7 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		case 0:
 			e.Response = api.Payload{Summary: "NXDOMAIN", DNS: &api.DNSDetail{
 				ID: id, Rcode: "NXDOMAIN", Transport: "udp", Outcome: "nxdomain", RecursionAvl: true,
-				Authority: []api.DNSRecord{{Name: "cluster.local", Type: "SOA", TTL: 30, Data: "ns.dns.svc.cluster.local. hostmaster. 1 3600"}},
+				Authority: []api.DNSRecord{{Name: "cluster.local", Type: "SOA", TTL: 30, Data: "ns.dns.svc.cluster.local. hostmaster. 1 3600 600 86400 30"}},
 			}}
 			e.Status, e.StatusCode = "error", 0
 		case 1:
