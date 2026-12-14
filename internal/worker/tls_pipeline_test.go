@@ -347,7 +347,7 @@ func TestSniffTLS(t *testing.T) {
 		{"pg-query-wrong-hint", pgMsg('Q', []byte("SELECT 1\x00")), false, api.ProtocolPostgres, true}, // 'Q' frontend overrides read hint (server-side)
 		{"pg-auth-wrong-hint", pgMsg('R', []byte{0, 0, 0, 0}), true, api.ProtocolPostgres, false},      // 'R' backend overrides write hint (server-side)
 		{"redis-cmd", []byte("*1\r\n$4\r\nPING\r\n"), false, api.ProtocolRedis, true},
-		{"redis-reply", []byte("+OK\r\n"), true, api.ProtocolRedis, false},                             // '+' = reply, overrides hint
+		{"redis-reply", []byte("+OK\r\n"), true, api.ProtocolRedis, false}, // '+' = reply, overrides hint
 		{"amqp", []byte("AMQP\x00\x00\x09\x01"), false, api.ProtocolAMQP, true},
 		{"http-req", []byte("GET / HTTP/1.1\r\n"), true, api.ProtocolHTTP, true},
 		{"http-resp", []byte("HTTP/1.1 200 OK\r\n"), false, api.ProtocolHTTP, false},
@@ -424,7 +424,10 @@ func TestSniffedRedisRepliesOnOpenStreams(t *testing.T) {
 				} else {
 					h2 := p.newH2Pair(client)
 					p.consumeSniffedStream(client, strings.NewReader(request), true, &h2Direction{pair: h2, side: 0})
-					go func() { defer close(done); p.consumeSniffedStream(server, reader, false, &h2Direction{pair: h2, side: 1}) }()
+					go func() {
+						defer close(done)
+						p.consumeSniffedStream(server, reader, false, &h2Direction{pair: h2, side: 1})
+					}()
 				}
 				defer func() { _ = writer.Close(); <-done }()
 				go func() { _, _ = io.WriteString(writer, reply) }()
