@@ -252,14 +252,34 @@ func (s *store) update(id string, seq int64, apply func(*api.Entry) bool) (prev,
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		swapped, retry := s.swap(prev, &cp, raw)
+		published := &cp
+		publishedRaw := raw
+		if cp.HTTPStreamRevision && !prev.HTTPStreamRevision && int64(len(raw)) > s.byteBudget {
+			// Keep the full correction for export while retaining a bounded terminal
+			// snapshot for history and live clients.
+			trimmed := cp
+			trimmed.Response.Body = ""
+			trimmed.Response.Raw = nil
+			trimmed.Response.Truncated = true
+			if trimmed.Response.HTTP.BodyState == api.HTTPBodyComplete {
+				http := *trimmed.Response.HTTP
+				http.BodyState = api.HTTPBodyTruncatedPreview
+				trimmed.Response.HTTP = &http
+			}
+			published = &trimmed
+			publishedRaw, err = json.Marshal(published)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		swapped, retry := s.swap(prev, published, publishedRaw)
 		if retry {
 			continue
 		}
 		if !swapped {
 			return nil, nil, nil, nil
 		}
-		return prev, &cp, raw, nil
+		return prev, published, raw, nil
 	}
 }
 
@@ -269,17 +289,38 @@ func (s *store) swap(prev, updated *api.Entry, raw []byte) (swapped, retry bool)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	idx, ok := s.byID[prev.ID]
-	if !ok || s.buf[idx].Seq != prev.Seq || int64(len(raw)) > s.byteBudget {
+	if !ok || s.buf[idx].Seq != prev.Seq {
 		return false, false
 	}
 	if s.buf[idx] != prev {
 		return false, true
 	}
+	if int64(len(raw)) > s.byteBudget {
+		if !updated.HTTPStreamRevision || prev.HTTPStreamRevision {
+			return false, false
+		}
+		// Evict through this slot to preserve the contiguous ring invariant.
+		for s.buf[idx] == prev {
+			oldest := (s.next - s.live + s.capacity) % s.capacity
+			old := s.buf[oldest]
+			if i, ok := s.byID[old.ID]; ok && i == oldest {
+				delete(s.byID, old.ID)
+			}
+			s.retainedBytes -= int64(len(s.raw[oldest]))
+			s.dropRow(oldest)
+			s.buf[oldest], s.raw[oldest] = nil, nil
+			s.live--
+		}
+		if s.orderedSuffix >= s.live {
+			s.orderedSuffix = 0
+		}
+		return true, false
+	}
 	s.retainedBytes += int64(len(raw) - len(s.raw[idx]))
 	s.buf[idx], s.raw[idx] = updated, raw
 	s.dropRow(idx)
 	s.enforceByteBudget()
-	return s.buf[idx] == updated, false
+	return true, false
 }
 
 // observeRate folds e into the per-second buckets. Caller holds the lock.

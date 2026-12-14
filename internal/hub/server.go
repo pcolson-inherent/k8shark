@@ -723,7 +723,12 @@ func (s *Server) correct(id string, seq int64, apply func(*api.Entry) bool) (*ap
 	defer s.correctMu.Unlock()
 	prev, updated, raw, err := s.store.update(id, seq, apply)
 	if updated != nil {
-		s.queueBroadcast(pendingEntry{entry: updated, raw: raw, prev: prev})
+		retained := s.store.lookup(id, seq) == updated
+		liveRaw := raw
+		if retained {
+			liveRaw, err = json.Marshal(updated)
+		}
+		s.queueBroadcast(pendingEntry{entry: updated, raw: liveRaw, prev: prev, removed: !retained})
 	}
 	return updated, raw, err
 }
@@ -1534,7 +1539,8 @@ type pendingEntry struct {
 	entry *api.Entry
 	raw   []byte
 	// prev is the version a correction replaced (nil for a new capture).
-	prev *api.Entry
+	prev    *api.Entry
+	removed bool
 }
 
 // broadcastFlushInterval is how long live entries coalesce before fan-out.
@@ -1676,6 +1682,15 @@ func (s *Server) flushBroadcast() {
 			rows = make([][]byte, len(batch))
 		}
 		for i, p := range batch {
+			if p.removed {
+				if g.pred == nil || g.pred(p.prev) {
+					if removed == nil {
+						removed = make(map[int64]api.EntryRef)
+					}
+					removed[p.entry.Seq] = api.EntryRef{ID: p.entry.ID, Seq: p.entry.Seq, Rev: p.entry.Rev}
+				}
+				continue
+			}
 			if g.pred != nil && !g.pred(p.entry) {
 				if p.prev != nil && g.pred(p.prev) {
 					if removed == nil {
