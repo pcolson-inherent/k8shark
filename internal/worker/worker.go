@@ -510,7 +510,6 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 					if ctx.Err() != nil {
 						return nil
 					}
-					log.Error("AF_PACKET packet stream ended unexpectedly; exiting worker")
 					err := errors.New("AF_PACKET packet stream ended unexpectedly")
 					if failed != nil {
 						failed <- err
