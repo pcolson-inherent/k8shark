@@ -17,6 +17,9 @@ test('a burst between mouse press and release keeps the targeted row', async ({ 
   await page.waitForFunction(() => window.testSocket?.onmessage);
   const entry = id => ({ id, seq: Number(id), protocol: 'http', timestamp: '2026-01-01T10:01:00Z', elapsedMs: 1, node: 'n', src: { ip: '10.0.0.1', port: 1 }, dst: { ip: '10.0.0.2', port: 80 }, request: { summary: `GET /${id}` }, response: {}, status: 'success', statusCode: 200 });
   await page.evaluate(e => window.testSocket.emit([e]), entry('1'));
+  const listActions = page.locator('.filter-actions');
+  const pauseList = listActions.getByRole('button', { name: '⏸ Pause', exact: true });
+  const resumeList = listActions.getByRole('button', { name: /^▶ Resume(?: |$)/ });
   const row = page.locator('[data-entry-id="1"]');
   await expect(row).toBeVisible();
   const box = await row.boundingBox();
@@ -39,22 +42,22 @@ test('a burst between mouse press and release keeps the targeted row', async ({ 
   await page.mouse.down();
   await page.mouse.move(1, 1);
   await page.mouse.up();
-  await expect(page.getByRole('button', { name: '⏸ Pause' })).toBeVisible();
+  await expect(pauseList).toBeVisible();
   // A selected detail must not retain a pause acquired by a cancelled press.
   await next.click();
-  await page.getByRole('button', { name: /Resume/ }).click();
+  await resumeList.click();
   await expect(row).toBeVisible();
   const otherBox = await row.boundingBox();
   await page.mouse.move(otherBox.x + otherBox.width / 2, otherBox.y + otherBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(1, 1);
   await page.mouse.up();
-  await expect(page.getByRole('button', { name: '⏸ Pause' })).toBeVisible();
+  await expect(pauseList).toBeVisible();
   await expect(next).toHaveClass(/sel/);
   await page.getByRole('button', { name: 'close', exact: true }).click();
   // A manually paused view stays paused after opening and closing details.
-  await page.getByRole('button', { name: '⏸ Pause' }).click();
+  await pauseList.click();
   await next.click();
   await page.getByRole('button', { name: 'close', exact: true }).click();
-  await expect(page.getByRole('button', { name: /Resume/ })).toBeVisible();
+  await expect(resumeList).toBeVisible();
 });
