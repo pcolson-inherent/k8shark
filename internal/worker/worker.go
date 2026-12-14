@@ -517,6 +517,28 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 					}
 					return err
 				}
+				// A file source whose stream ended on a read error (a
+				// truncated or garbled record) must fail the worker, not
+				// read as a finished replay. Sources without ErrorSource
+				// keep the clean-EOF behavior below.
+				if es, isErrSource := src.(capture.ErrorSource); isErrSource {
+					if rerr := es.Err(); rerr != nil {
+						if ctx.Err() != nil {
+							return nil // shutdown racing the failure: not an error
+						}
+						log.Error("pcap read failed; exiting worker", "err", rerr)
+						// Flush everything read before the failure into the
+						// sink before signalling: Run starts dropping queued
+						// entries as soon as it sees the failure, so the
+						// preceding valid packets must be enqueued first.
+						assembler.FlushAll()
+						p.scopeReaders.Wait()
+						if failed != nil {
+							failed <- rerr
+						}
+						return rerr
+					}
+				}
 				assembler.FlushAll() // pcap EOF: finish incomplete streams without waiting for wall-clock expiry
 				packets = nil        // keep the hub connection and periodic flow flushes alive
 				continue
