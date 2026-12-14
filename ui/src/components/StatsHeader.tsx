@@ -11,6 +11,25 @@ import type { useCaptureSession } from "../useCaptureSession";
 
 const STATUS_ORDER = ["success", "warning", "error"] as const;
 
+// Durations from the hub use Go's duration syntax (for example 1h30m0s).
+function durationSeconds(value: string): number {
+  const units: Record<string, number> = { h: 3600, m: 60, s: 1, ms: 0.001, us: 0.000001, "µs": 0.000001, ns: 0.000000001 };
+  const parts = [...value.matchAll(/(\d+(?:\.\d+)?)(ms|us|µs|ns|h|m|s)/g)];
+  if (!parts.length || parts.map((part) => part[0]).join("") !== value) return NaN;
+  return parts.reduce((total, part) => total + Number(part[1]) * units[part[2]], 0);
+}
+
+function durationOptions(defaultDuration: string, maxDuration: string): string[] {
+  const max = durationSeconds(maxDuration);
+  const seen = new Set<number>();
+  return [defaultDuration, "30m", maxDuration].filter((value) => {
+    const seconds = durationSeconds(value);
+    if (!Number.isFinite(seconds) || seconds <= 0 || seconds > max || seen.has(seconds)) return false;
+    seen.add(seconds);
+    return true;
+  });
+}
+
 // memo()'d: everything the header shows changes at most once a second (the
 // hub's stats tick), but its parent re-renders with every rAF flush of the
 // live entry stream. The memo only holds if the callbacks App passes down are
@@ -47,6 +66,9 @@ export const StatsHeader = memo(function StatsHeader({
     setPreviousDefault(defaultDuration);
     if (defaultDuration) setDuration(defaultDuration);
   }
+
+  const options = session ? durationOptions(session.defaultDuration, session.maxDuration) : [];
+  const selectedDuration = options.includes(duration) ? duration : options[0] ?? "";
 
   // Capture session popover (audit plan L6): the mutations that touch worker
   // pods (start/stop) live one deliberate click away from the passive health
@@ -199,7 +221,7 @@ export const StatsHeader = memo(function StatsHeader({
               <button
                 ref={popTriggerRef}
                 type="button"
-                className={`toggle${session.state !== "stopped" ? " active" : ""}`}
+                className={`toggle${session.state !== "stopped" && session.state !== "unavailable" ? " active" : ""}`}
                 onClick={() => setPopOpen((o) => !o)}
                 aria-expanded={popOpen}
                 aria-haspopup="dialog"
@@ -223,12 +245,10 @@ export const StatsHeader = memo(function StatsHeader({
                         <CaptureTarget target={session.target} />
                       </div>
                       <div className="capture-pop-row">
-                        <select aria-label={h.captureDuration} value={duration} onChange={(e) => setDuration(e.target.value)}>
-                          <option value={session.defaultDuration}>{session.defaultDuration}</option>
-                          <option value="30m">30m</option>
-                          <option value={session.maxDuration}>{session.maxDuration}</option>
+                        <select aria-label={h.captureDuration} value={selectedDuration} onChange={(e) => setDuration(e.target.value)}>
+                          {options.map((option) => <option key={option} value={option}>{option}</option>)}
                         </select>
-                        <button type="button" className="toggle" onClick={() => start(duration)}>
+                        <button type="button" className="toggle" disabled={!selectedDuration} onClick={() => start(selectedDuration)}>
                           {session.state === "stopping" ? h.restartCapture : h.startCapture}
                         </button>
                       </div>
