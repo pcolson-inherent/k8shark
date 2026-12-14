@@ -41,6 +41,44 @@ check((["--capture-namespaces=app,checkout", "--capture-pod=api-0"] -
   check(!status.success? && errors.include?("capture.target requires AF_PACKET alone"),
         "targeted capture must reject #{setting}")
 end
+%w[worker.demo worker.tls.enabled worker.tls.goTLS].each do |setting|
+  [["--set-string", "false"], ["--set-string", "true"], ["--set", "1"]].each do |option, value|
+    _, errors, status = render(option, "#{setting}=#{value}")
+    check(!status.success? && errors.include?("#{setting} must be a boolean"),
+          "#{setting} must reject #{option} #{value}")
+  end
+end
+
+demo_worker = pod(chart("--set", "worker.demo=true"), "k8shark-worker")
+check(demo_worker.dig("containers", 0, "args").include?("--demo"), "explicit demo mode must generate synthetic traffic")
+[defaults, *%w[false null].map { |value|
+  chart("--set", "worker.demo=#{value},worker.tls.enabled=#{value},worker.tls.goTLS=#{value}")
+}].each do |documents|
+  worker = pod(documents, "k8shark-worker")
+  container = worker.fetch("containers").first
+  check((container.fetch("args") & %w[--demo --enable-tls --enable-go-tls --proc-root=/host/proc]).empty?,
+        "disabled demo and TLS must omit their worker flags")
+  check(!worker["hostPID"] && !worker["volumes"] && !container["volumeMounts"] &&
+        container.dig("securityContext", "seccompProfile", "type") == "RuntimeDefault" &&
+        container.dig("securityContext", "capabilities", "add") == %w[NET_RAW NET_ADMIN],
+        "disabled TLS must use AF_PACKET permissions without eBPF mounts")
+end
+
+tls_worker = pod(chart("--set", "worker.tls.enabled=true,worker.tls.goTLS=true"), "k8shark-worker")
+tls_container = tls_worker.fetch("containers").first
+check((%w[--enable-tls --enable-go-tls --proc-root=/host/proc] - tls_container.fetch("args")).empty?,
+      "typed TLS options must render both flags and the host proc path")
+check(tls_worker["hostPID"] && tls_container.dig("securityContext", "seccompProfile", "type") == "Unconfined" &&
+      tls_container.dig("securityContext", "capabilities", "add") == %w[NET_RAW NET_ADMIN BPF PERFMON SYS_ADMIN SYS_RESOURCE SYS_PTRACE],
+      "TLS capture must retain its pod permissions")
+check(tls_worker.fetch("volumes").map { |volume| volume.fetch("name") } == %w[bpffs btf hostproc] &&
+      tls_container.fetch("volumeMounts").map { |mount| mount.fetch("name") } == %w[bpffs btf hostproc],
+      "TLS capture must mount the eBPF filesystems and host proc")
+openssl_worker = pod(chart("--set", "worker.tls.enabled=true,worker.tls.goTLS=false"), "k8shark-worker")
+check(openssl_worker.dig("containers", 0, "args").include?("--enable-tls") &&
+      !openssl_worker.dig("containers", 0, "args").include?("--enable-go-tls"),
+      "disabling goTLS must preserve OpenSSL capture")
+
 memcached = chart("--set", "worker.memcachedPorts={11212,11213}")
 worker_args = pod(memcached, "k8shark-worker").fetch("containers").first.fetch("args")
 check(worker_args.include?("--memcached-ports=11212,11213"), "missing custom Memcached ports")
@@ -185,6 +223,37 @@ check(capture_args.call("--set", "worker.capture.profile=metadata,worker.capture
       "explicit null captureBodies must match the metadata profile default")
 _, errors, status = render("--set", "worker.capture.profile=tiny")
 check(!status.success? && errors.include?("worker.capture.profile must be full or metadata"), "unknown profile should fail rendering")
+
+%w[full metadata].each do |profile|
+  profile_setting = "worker.capture.profile=#{profile}"
+  {
+    "null" => profile == "full" ? ["--raw-bytes=512"] : [],
+    "-1" => ["--raw-bytes=-1"],
+    "0" => profile == "full" ? [] : ["--raw-bytes=0"],
+    "256" => ["--raw-bytes=256"]
+  }.each do |value, expected|
+    args = capture_args.call("--set", "#{profile_setting},worker.capture.rawBytes=#{value}")
+    check(args.grep(/\A--raw-bytes=/) == expected, "#{profile} rawBytes=#{value} must preserve its capture behavior")
+  end
+
+  %w[-9223372036854775808 +256 9223372036854775807].each do |value|
+    args = capture_args.call("--set", profile_setting, "--set-string", "worker.capture.rawBytes=#{value}")
+    check(args.grep(/\A--raw-bytes=/) == ["--raw-bytes=#{Integer(value, 10)}"],
+          "#{profile} must accept decimal rawBytes string #{value}")
+  end
+
+  [
+    ["--set-string", "off"],
+    ["--set-json", "1.5"],
+    ["--set", "true"],
+    ["--set-string", "9223372036854775808"],
+    ["--set-string", "-9223372036854775809"]
+  ].each do |option, value|
+    _, errors, status = render("--set", profile_setting, option, "worker.capture.rawBytes=#{value}")
+    check(!status.success? && errors.include?("worker.capture.rawBytes must be null or a signed 64-bit decimal integer"),
+          "#{profile} must reject rawBytes=#{value}")
+  end
+end
 
 json = chart("--set", "logFormat=json")
 %w[k8shark-hub k8shark-worker].each do |name|

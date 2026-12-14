@@ -1,3 +1,8 @@
+{{- range $field, $value := dict "worker.demo" .Values.worker.demo "worker.tls.enabled" .Values.worker.tls.enabled "worker.tls.goTLS" .Values.worker.tls.goTLS }}
+{{- if not (or (kindIs "bool" $value) (kindIs "invalid" $value)) }}
+{{- fail (printf "%s must be a boolean (true or false)" $field) }}
+{{- end }}
+{{- end }}
 {{- $target := .Values.capture.target }}
 {{- $targeted := or $target.namespaces $target.podName $target.podSelector }}
 {{- if and $targeted (or .Values.worker.demo .Values.worker.tls.enabled .Values.worker.tls.goTLS .Values.cilium.hubble.enabled .Values.isolation.demo) }}
@@ -135,8 +140,17 @@ spec:
             {{- if eq $profile "full" }}
             - --raw-bytes=512
             {{- end }}
-            {{- else if or $raw (eq $profile "metadata") }}
-            - --raw-bytes={{ int64 $raw }}
+            {{- else }}
+            {{- /* Check the decimal magnitude before int64 can coerce invalid input to zero. */}}
+            {{- $rawText := toString $raw }}
+            {{- $rawDigits := trimPrefix "-" (trimPrefix "+" $rawText) }}
+            {{- $rawLimit := ternary "9223372036854775808" "9223372036854775807" (hasPrefix "-" $rawText) }}
+            {{- if or (not (regexMatch "^[+-]?(0|[1-9][0-9]*)$" $rawText)) (gt (len $rawDigits) 19) (and (eq (len $rawDigits) 19) (gt $rawDigits $rawLimit)) }}
+            {{- fail "worker.capture.rawBytes must be null or a signed 64-bit decimal integer without leading zeros" }}
+            {{- end }}
+            {{- if or $raw (eq $profile "metadata") }}
+            - --raw-bytes={{ int64 $rawText }}
+            {{- end }}
             {{- end }}
             {{- with dig "budgets" "pendingBytes" 0 .Values.worker | int64 }}
             - --pending-budget-bytes={{ . }}
