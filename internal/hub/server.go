@@ -1371,10 +1371,12 @@ func (s *Server) replayHistory(c *frontClient, pred Predicate) {
 		start := max(0, end-replayBatchSize)
 		raws := make([][]byte, 0, end-start)
 		captures := 0
+		replaySeqs := make([]int64, 0, end-start)
 		for i := end - 1; i >= start; i-- {
 			if c.compact {
 				raws = append(raws, rows[i].b)
 				if rows[i].e.Rev == 0 {
+					replaySeqs = append(replaySeqs, rows[i].e.Seq)
 					captures++
 				}
 			} else {
@@ -1383,7 +1385,8 @@ func (s *Server) replayHistory(c *frontClient, pred Predicate) {
 		}
 		prefix := fullBatchPrefix
 		if c.compact {
-			prefix = rowBatchPrefix(len(raws), captures)
+			seqs, _ := json.Marshal(replaySeqs)
+			prefix = strings.TrimSuffix(rowBatchPrefix(len(raws), captures), `"entries":[`) + `"replaySeqs":` + string(seqs) + `,"entries":[`
 		}
 		size := batchWireSize(prefix, raws)
 		if !c.reserve(size) || !c.sendReserved(spliceBatchSized(prefix, raws, size)) {
@@ -1666,6 +1669,7 @@ func (s *Server) flushBroadcast() {
 		raws = raws[:0]
 		var removed map[int64]api.EntryRef
 		captures := 0
+		var maxCaptureSeq int64
 		if g.compact && rows == nil {
 			rows = make([][]byte, len(batch))
 		}
@@ -1694,6 +1698,7 @@ func (s *Server) flushBroadcast() {
 				raws = append(raws, b)
 				if g.compact && p.entry.Rev == 0 {
 					captures++
+					maxCaptureSeq = max(maxCaptureSeq, p.entry.Seq)
 				}
 			}
 		}
@@ -1702,7 +1707,8 @@ func (s *Server) flushBroadcast() {
 		}
 		var frame []byte
 		if g.compact {
-			frame = assembleRowBatch(raws, captures)
+			prefix := strings.TrimSuffix(rowBatchPrefix(len(raws), captures), `"entries":[`) + `"maxCaptureSeq":` + strconv.FormatInt(maxCaptureSeq, 10) + `,"entries":[`
+			frame = spliceBatch(prefix, raws)
 		} else {
 			frame = assembleBatch(raws)
 		}
