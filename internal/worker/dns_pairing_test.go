@@ -209,3 +209,75 @@ func TestDNSSameIDDistinctResolvers(t *testing.T) {
 		}
 	}
 }
+
+func TestDNSAgeExpiryProtectsReusedKey(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "", discardLogger())
+	cli := connID{srcIP: "10.0.0.1", dstIP: "10.0.0.2", srcPort: 40200, dstPort: 53}
+	srv := connID{srcIP: cli.dstIP, dstIP: cli.srcIP, srcPort: cli.dstPort, dstPort: cli.srcPort}
+	feedDNSUDP(t, p, cli, &layers.DNS{ID: 7, Questions: dnsTestQuestion("a.example", layers.DNSTypeA)})
+	p.mu.Lock()
+	for _, d := range p.dns {
+		d.ts = time.Now().Add(-time.Minute)
+	}
+	p.mu.Unlock()
+	p.gc()
+	p.gc()
+	if got := drain(s); len(got) != 1 || got[0].Request.Question != "a.example" || got[0].PairingReason != "no reply observed" {
+		t.Fatalf("expired query = %+v", got)
+	}
+	if n := pendingBytesNow(p); n != 0 {
+		t.Fatalf("pending bytes after expiry = %d", n)
+	}
+	feedDNSUDP(t, p, cli, &layers.DNS{ID: 7, Questions: dnsTestQuestion("b.example", layers.DNSTypeA)})
+	feedDNSUDP(t, p, srv, &layers.DNS{ID: 7, QR: true})
+	if got := drain(s); len(got) != 1 || got[0].PairingReason != "ambiguous transaction ID without echoed question" {
+		t.Fatalf("late reply = %+v", got)
+	}
+	// An unrelated key still accepts a questionless reply.
+	feedDNSUDP(t, p, cli, &layers.DNS{ID: 8, Questions: dnsTestQuestion("other.example", layers.DNSTypeA)})
+	feedDNSUDP(t, p, srv, &layers.DNS{ID: 8, QR: true})
+	if got := drain(s); len(got) != 1 || got[0].Pairing != "" || got[0].Request.Question != "other.example" {
+		t.Fatalf("unrelated reply = %+v", got)
+	}
+	feedDNSUDP(t, p, srv, &layers.DNS{ID: 7, QR: true, Questions: dnsTestQuestion("b.example", layers.DNSTypeA)})
+	if got := drain(s); len(got) != 1 || got[0].Pairing != "" || got[0].Request.Question != "b.example" {
+		t.Fatalf("matching reply = %+v", got)
+	}
+	if n := pendingBytesNow(p); n != 0 {
+		t.Errorf("pending bytes after pairing = %d", n)
+	}
+	p.mu.Lock()
+	for key := range p.dnsExpired {
+		p.dnsExpired[key] = time.Now().Add(-time.Second)
+	}
+	p.mu.Unlock()
+	p.gc()
+	feedDNSUDP(t, p, cli, &layers.DNS{ID: 7, Questions: dnsTestQuestion("c.example", layers.DNSTypeA)})
+	feedDNSUDP(t, p, srv, &layers.DNS{ID: 7, QR: true})
+	if got := drain(s); len(got) != 1 || got[0].Pairing != "" || got[0].Request.Question != "c.example" {
+		t.Fatalf("reply after marker expiry = %+v", got)
+	}
+}
+
+func TestDNSAgeExpiryMarkerCapacity(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "", discardLogger())
+	p.maxPending = 1
+	cli := connID{srcIP: "10.0.0.1", dstIP: "10.0.0.2", srcPort: 40200, dstPort: 53}
+	for id := uint16(1); id <= 2; id++ {
+		feedDNSUDP(t, p, cli, &layers.DNS{ID: id, Questions: dnsTestQuestion("a.example", layers.DNSTypeA)})
+		p.mu.Lock()
+		for _, d := range p.dns {
+			d.ts = time.Now().Add(-time.Minute)
+		}
+		p.mu.Unlock()
+		p.gc()
+	}
+	if len(p.dnsExpired) != 1 || !time.Now().Before(p.dnsStrictUntil) {
+		t.Fatalf("markers = %d, strict until = %v; want bounded markers and fallback", len(p.dnsExpired), p.dnsStrictUntil)
+	}
+	if n := pendingBytesNow(p); n != 0 {
+		t.Errorf("pending bytes after expiries = %d", n)
+	}
+}

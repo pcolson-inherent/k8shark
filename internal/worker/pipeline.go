@@ -64,6 +64,8 @@ type pipeline struct {
 	// While set in the future, new DNS queries only pair with a reply echoing
 	// their question: a refused or evicted query may share their transaction ID.
 	dnsStrictUntil time.Time
+	// Recently expired DNS keys remain ambiguous for one unanswered timeout.
+	dnsExpired map[dnsPairKey]time.Time
 
 	// Live dissectors keep a pairing quarantine even if the bounded pending
 	// map evicts the connection. AF_PACKET directions also suppress TLS retries.
@@ -121,6 +123,7 @@ func newPipeline(s *sink, node, nodeIP string, log *slog.Logger) *pipeline {
 		seq:            &s.seq,
 		conns:          map[connTuple]*connState{},
 		dns:            map[dnsPairKey]*dnsPending{},
+		dnsExpired:     map[dnsPairKey]time.Time{},
 		mongo:          map[reqKey]*mongoPending{},
 		kafka:          map[reqKey]*kafkaPending{},
 		maxPending:     defaultMaxPending,
@@ -1393,7 +1396,7 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 		p.mu.Unlock()
 		return // retransmission of the same transaction
 	}
-	pend.requireQuestion = previous != nil || pend.ts.Before(p.dnsStrictUntil)
+	pend.requireQuestion = previous != nil || pend.ts.Before(p.dnsStrictUntil) || pend.ts.Before(p.dnsExpired[key])
 	if previous != nil {
 		delete(p.dns, key)
 		p.releasePendingLocked(&previous.charge)
@@ -1647,14 +1650,67 @@ func sweepStale[K comparable, V any](mu *sync.Mutex, m map[K]V, expired func(V) 
 	}
 }
 
+// sweepDNS records ambiguity while holding the same lock as deletion, so a
+// reused key cannot slip between expiry and the marker. Markers are capped;
+// overflow falls back to the existing global strict interval.
+func (p *pipeline) sweepDNS(now time.Time) {
+	cutoff := now.Add(-unansweredTimeout)
+	p.mu.Lock()
+	for key, until := range p.dnsExpired {
+		if !now.Before(until) {
+			delete(p.dnsExpired, key)
+		}
+	}
+	var stale []dnsPairKey
+	for key, d := range p.dns {
+		if d.ts.Before(cutoff) {
+			stale = append(stale, key)
+		}
+	}
+	p.mu.Unlock()
+	for i := 0; i < len(stale); i += gcDeleteBatch {
+		end := i + gcDeleteBatch
+		if end > len(stale) {
+			end = len(stale)
+		}
+		var removed []*dnsPending
+		p.mu.Lock()
+		for _, key := range stale[i:end] {
+			if d := p.dns[key]; d != nil && d.ts.Before(cutoff) {
+				delete(p.dns, key)
+				markerTime := now
+				if p.captureOpts.PcapFile == "" {
+					markerTime = time.Now()
+				}
+				until := markerTime.Add(unansweredTimeout)
+				if _, ok := p.dnsExpired[key]; ok || len(p.dnsExpired) < p.maxPending {
+					p.dnsExpired[key] = until
+				} else if until.After(p.dnsStrictUntil) {
+					p.dnsStrictUntil = until
+				}
+				p.releasePendingLocked(&d.charge)
+				removed = append(removed, d)
+			}
+		}
+		p.mu.Unlock()
+		for _, d := range removed {
+			p.emitDNSNoReply(d, "no reply observed")
+		}
+	}
+}
+
 // gcCorrelations ages the protocols whose pending timestamps come from packets.
 func (p *pipeline) gcCorrelations(now time.Time, eof bool) {
 	cutoff := now.Add(-unansweredTimeout)
-	sweepStale(&p.mu, p.dns, func(d *dnsPending) bool { return eof || d.ts.Before(cutoff) },
-		func(d *dnsPending) {
-			p.releasePending(&d.charge)
-			p.emitDNSNoReply(d, "no reply observed")
-		})
+	if eof {
+		sweepStale(&p.mu, p.dns, func(*dnsPending) bool { return true },
+			func(d *dnsPending) {
+				p.releasePending(&d.charge)
+				p.emitDNSNoReply(d, "no reply observed")
+			})
+	} else {
+		p.sweepDNS(now)
+	}
 	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool { return eof || m.ts.Before(cutoff) },
 		func(m *mongoPending) { p.releasePending(&m.charge) })
 	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool { return eof || m.ts.Before(cutoff) },
