@@ -457,7 +457,7 @@ func (p *pipeline) handleICMPv6(netFlow gopacket.Flow, icmp *layers.ICMPv6, leng
 // handlers — everything but the type-code decoding is identical.
 func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length int, ts time.Time, desc, status string) {
 	p.emit(&api.Entry{
-		ID:             p.node + "-icmp-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:             p.sink.nextEntryID(),
 		Protocol:       api.ProtocolICMP,
 		LatencyUnknown: true,
 		Timestamp:      ts,
