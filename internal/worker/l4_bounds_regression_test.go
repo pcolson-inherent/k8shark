@@ -15,7 +15,11 @@ func TestFlowCaptureBounds(t *testing.T) {
 			p := newPipeline(s, "n", "1.2.3.4", discardLogger())
 			net, tr, reverseNet, reverseTr := flows(42000, 80)
 			base := time.Now().Add(-time.Second)
-			p.markL7(connKey(net, tr))
+			if proto == api.ProtocolUDP {
+				net, tr, reverseNet, reverseTr = udpFlows(42000, 80)
+			} else {
+				p.markL7(connKey(net, tr))
+			}
 			for i, ts := range []time.Time{{}, base, base.Add(-2 * time.Second), base, base.Add(-time.Second)} {
 				n, r := net, tr
 				if i%2 == 1 {
@@ -27,8 +31,8 @@ func TestFlowCaptureBounds(t *testing.T) {
 					p.trackUDP(n, r, 60, ts, nil)
 				}
 			}
-			f := p.flows[connKey(net, tr)]
-			if !f.l7 || f.proto != proto || !f.firstSeen.Equal(base.Add(-2*time.Second)) || !f.lastSeen.Equal(base) {
+			f := p.flows[flowKey{connKey(net, tr), proto}]
+			if f.l7 != (proto == api.ProtocolTCP) || f.proto != proto || !f.firstSeen.Equal(base.Add(-2*time.Second)) || !f.lastSeen.Equal(base) {
 				t.Fatalf("flow bounds or placeholder: %+v", f)
 			}
 			info := buildL4Info(f)
@@ -64,7 +68,7 @@ func TestL4DuplicateWindow(t *testing.T) {
 			p.trackTCP(net, tr, packet, 60, base, l4meta{})
 			p.trackTCP(net, tr, packet, 60, base.Add(delta), l4meta{})
 			p.trackTCP(rn, rt, packet, 60, base.Add(delta), l4meta{})
-			f := p.flows[connKey(net, tr)]
+			f := p.flows[flowKey{connKey(net, tr), api.ProtocolTCP}]
 			want := int64(3)
 			if delta > -dedupWindow && delta < dedupWindow {
 				want = 2
@@ -99,7 +103,7 @@ func TestL4SequenceWrap(t *testing.T) {
 				p.trackTCP(net, tr, packet, 60, ts, l4meta{})
 				p.trackTCP(rn, rt, packet, 60, ts, l4meta{})
 			}
-			f := p.flows[connKey(net, tr)]
+			f := p.flows[flowKey{connKey(net, tr), api.ProtocolTCP}]
 			info := buildL4Info(f)
 			if info.Retransmits != 2*tc.retrans || f.packets != int64(2*len(tc.seq)) || f.bytes != int64(120*len(tc.seq)) {
 				t.Fatalf("info=%+v packets=%d bytes=%d", info, f.packets, f.bytes)

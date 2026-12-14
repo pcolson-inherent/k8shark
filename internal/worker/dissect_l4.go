@@ -11,6 +11,11 @@ import (
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
+type flowKey struct {
+	conn  connTuple
+	proto api.Protocol
+}
+
 // flowState accumulates L4 metadata for one connection/flow that is not L7
 // dissected. TCP flows are emitted on close (FIN/RST) or idle timeout; UDP flows
 // on idle timeout.
@@ -253,10 +258,10 @@ func (p *pipeline) evictOverCapLocked() {
 // generic flow for it.
 func (p *pipeline) markL7(key connTuple) {
 	p.flowMu.Lock()
-	if f := p.flows[key]; f != nil {
+	if f := p.flows[flowKey{key, api.ProtocolTCP}]; f != nil {
 		f.l7 = true
 	} else {
-		p.flows[key] = &flowState{l7: true}
+		p.flows[flowKey{key, api.ProtocolTCP}] = &flowState{l7: true}
 		p.evictOverCapLocked()
 	}
 	p.flowMu.Unlock()
@@ -265,11 +270,14 @@ func (p *pipeline) markL7(key connTuple) {
 // trackTCP accounts one TCP packet, enriches the flow's L4 metadata and emits
 // the flow when it closes.
 func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, length int, ts time.Time, meta l4meta) {
-	key := connKey(netFlow, transport)
+	key := flowKey{connKey(netFlow, transport), api.ProtocolTCP}
 	var closed *flowState
 
 	p.flowMu.Lock()
 	f := p.flows[key]
+	if f != nil && (f.finSeen || f.rstSeen) && tcp.SYN && !tcp.ACK && (!f.synSeen || tcp.Seq != f.seqStart || netFlow.Src() != f.clientNetEP || transport.Src() != f.clientTrEP) {
+		f = nil
+	}
 	if f == nil {
 		f = newFlow(api.ProtocolTCP, netFlow, transport, ts)
 		p.flows[key] = f
@@ -430,7 +438,7 @@ func buildL4Info(f *flowState) *api.L4Info {
 // It takes only flowMu (never nested inside p.mu) to avoid lock-order deadlock.
 func (p *pipeline) snapshotL4(key connTuple) *api.L4Info {
 	p.flowMu.Lock()
-	f := p.flows[key]
+	f := p.flows[flowKey{key, api.ProtocolTCP}]
 	if f == nil || f.packets == 0 {
 		p.flowMu.Unlock()
 		return nil
@@ -443,7 +451,7 @@ func (p *pipeline) snapshotL4(key connTuple) *api.L4Info {
 // trackUDP accounts one non-DNS UDP packet. UDP has no close signal, so these
 // flows are emitted only by flushFlows on idle.
 func (p *pipeline) trackUDP(netFlow, transport gopacket.Flow, length int, ts time.Time, payload []byte) {
-	key := connKey(netFlow, transport)
+	key := flowKey{connKey(netFlow, transport), api.ProtocolUDP}
 	p.flowMu.Lock()
 	f := p.flows[key]
 	if f == nil {
@@ -507,12 +515,16 @@ func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length i
 func (p *pipeline) flushFlows(idle time.Duration) {
 	now := time.Now()
 	var toEmit []*flowState
-	var stale []connTuple
+	type staleFlow struct {
+		key  flowKey
+		flow *flowState
+	}
+	var stale []staleFlow
 
 	p.flowMu.Lock()
 	for k, f := range p.flows {
 		if f.emitted {
-			stale = append(stale, k)
+			stale = append(stale, staleFlow{k, f})
 			continue
 		}
 		if now.Sub(f.lastSeen) > idle {
@@ -526,7 +538,7 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 				// alone, and it would later be emitted a second time on close.
 				f.emitted = true
 			}
-			stale = append(stale, k)
+			stale = append(stale, staleFlow{k, f})
 		}
 	}
 	p.flowMu.Unlock()
@@ -537,12 +549,13 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 			end = len(stale)
 		}
 		p.flowMu.Lock()
-		for _, k := range stale[i:end] {
+		for _, stale := range stale[i:end] {
+			k := stale.key
 			// Re-check under the lock: flowMu was released between batches, so
 			// a flow may have been refreshed by a new packet (or the key reused
 			// by a brand-new connection) and must not be reaped. Anything
 			// already flagged emitted is unconditionally reapable.
-			if f := p.flows[k]; f != nil && (f.emitted || now.Sub(f.lastSeen) > idle) {
+			if f := p.flows[k]; f == stale.flow && (f.emitted || now.Sub(f.lastSeen) > idle) {
 				delete(p.flows, k)
 			}
 		}
@@ -551,6 +564,21 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 
 	for _, f := range toEmit {
 		p.emitFlow(f, "idle")
+	}
+}
+
+// finalizeFlows runs after capture and its stream readers have stopped.
+// Detach the map so shutdown need not copy each flow or hold flowMu while emitting.
+func (p *pipeline) finalizeFlows() {
+	p.flowMu.Lock()
+	flows := p.flows
+	p.flows = make(map[flowKey]*flowState)
+	p.flowMu.Unlock()
+
+	for _, f := range flows {
+		if !f.emitted && !f.l7 && f.packets > 0 {
+			p.emitFlow(f, "capture failed")
+		}
 	}
 }
 
