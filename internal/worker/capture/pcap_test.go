@@ -387,3 +387,76 @@ func TestFileSourceGzip(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFileSourcePcapngBlockBoundaries(t *testing.T) {
+	var base bytes.Buffer
+	w, err := pcapgo.NewNgWriter(&base, layers.LinkTypeEthernet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := make([]byte, 60)
+	if err := w.WritePacket(gopacket.CaptureInfo{Timestamp: time.Unix(1700000000, 0), CaptureLength: len(packet), Length: len(packet)}, packet); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// An enhanced packet block claims 32 bytes but ends in its fixed header.
+	partialPacket := make([]byte, 16)
+	binary.LittleEndian.PutUint32(partialPacket[:4], 6)
+	binary.LittleEndian.PutUint32(partialPacket[4:8], 32)
+	// A complete, unknown block is a valid trailing non-packet block.
+	trailing := make([]byte, 12)
+	binary.LittleEndian.PutUint32(trailing[:4], 0x12345678)
+	binary.LittleEndian.PutUint32(trailing[4:8], 12)
+	binary.LittleEndian.PutUint32(trailing[8:12], 12)
+	cases := []struct {
+		name       string
+		trailer    []byte
+		compressed bool
+		wantErr    bool
+	}{
+		{name: "clean"},
+		{name: "trailing block", trailer: trailing},
+		{name: "partial block header", trailer: []byte{6, 0, 0}, wantErr: true},
+		{name: "partial enhanced packet header", trailer: partialPacket, wantErr: true},
+		{name: "gzip clean", compressed: true},
+		{name: "gzip truncated", trailer: partialPacket, compressed: true, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := append(append([]byte(nil), base.Bytes()...), tc.trailer...)
+			if tc.compressed {
+				var b bytes.Buffer
+				gz := gzip.NewWriter(&b)
+				if _, err := gz.Write(data); err != nil {
+					t.Fatal(err)
+				}
+				if err := gz.Close(); err != nil {
+					t.Fatal(err)
+				}
+				data = b.Bytes()
+			}
+			path := filepath.Join(t.TempDir(), "capture")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			src, err := NewFileSource(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			count := 0
+			for range src.Packets() {
+				count++
+			}
+			if count != 1 {
+				t.Errorf("got %d packets, want 1", count)
+			}
+			readErr := src.(ErrorSource).Err()
+			if (readErr != nil) != tc.wantErr {
+				t.Errorf("Err() = %v, want error %v", readErr, tc.wantErr)
+			}
+		})
+	}
+}
