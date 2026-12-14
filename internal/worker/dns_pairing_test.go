@@ -72,6 +72,54 @@ func TestDNSEchoedQuestionMustMatch(t *testing.T) {
 	}
 }
 
+// Count-based eviction drops a pending query without the strict window a byte
+// budget refusal sets, so a late questionless reply for the evicted query could
+// otherwise pair with a new query reusing its transaction id (#192).
+func TestDNSEvictedQueryLateReplyStaysUnpaired(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "", discardLogger())
+	cli := connID{srcIP: "10.0.0.1", dstIP: "10.0.0.2", srcPort: 40200, dstPort: 53}
+	srv := connID{srcIP: cli.dstIP, dstIP: cli.srcIP, srcPort: cli.dstPort, dstPort: cli.srcPort}
+
+	// Force count eviction on its own: the byte budget stays at its default, so
+	// only the count cap can evict. With the pending map empty, the a.example
+	// lookup is evicted the moment it is stored.
+	p.maxPending = 0
+	feedDNSUDP(t, p, cli, &layers.DNS{ID: 7, Questions: dnsTestQuestion("a.example", layers.DNSTypeA)})
+	got := drain(s)
+	if len(got) != 1 || got[0].Request.Question != "a.example" || got[0].Pairing != "unpaired-request" ||
+		got[0].PairingReason != "pending query evicted; no reply observed" {
+		t.Fatalf("evicted query = %+v, want the a.example lookup reported as evicted", got)
+	}
+
+	// b.example reuses the endpoints, transport and transaction id, and stays
+	// pending: only a reply echoing its question may complete it.
+	p.maxPending = 1
+	feedDNSUDP(t, p, cli, &layers.DNS{ID: 7, Questions: dnsTestQuestion("b.example", layers.DNSTypeA)})
+
+	// The delayed a.example reply arrives questionless. It is ambiguous, so it
+	// must stay unpaired instead of consuming b.example.
+	feedDNSUDP(t, p, srv, &layers.DNS{ID: 7, QR: true, ResponseCode: layers.DNSResponseCodeServFail})
+	got = drain(s)
+	if len(got) != 1 || got[0].Pairing != "unpaired-response" ||
+		got[0].PairingReason != "ambiguous transaction ID without echoed question" || got[0].Request.Question != "" {
+		t.Fatalf("questionless reply = %+v, want it unpaired without consuming b.example", got)
+	}
+
+	// The echoed b.example reply still completes the correct request, and the
+	// pending state is fully released.
+	feedDNSUDP(t, p, srv, &layers.DNS{ID: 7, QR: true, Questions: dnsTestQuestion("b.example", layers.DNSTypeA),
+		Answers: dnsTestAnswer("b.example", net.IPv4(192, 0, 2, 2))})
+	got = drain(s)
+	if len(got) != 1 || got[0].Pairing != "" || got[0].Request.Question != "b.example" ||
+		got[0].Response.Answer != "192.0.2.2" {
+		t.Fatalf("echoed reply = %+v, want it paired with b.example", got)
+	}
+	if n := pendingBytesNow(p); n != 0 {
+		t.Errorf("pendingBytes = %d after pairing, want 0", n)
+	}
+}
+
 func TestDNSUnansweredQueryIsAnObservation(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "", discardLogger())
