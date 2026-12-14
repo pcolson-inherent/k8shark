@@ -135,6 +135,13 @@ describe("StatsHeader capture session", () => {
     }));
   });
 
+  it("disables start when the hub omits the duration limit", async () => {
+    mockHub({ ...base, state: "stopped", maxDuration: undefined });
+    render(<HeaderWithCapture />);
+    fireEvent.click(await screen.findByRole("button", { name: "capture off" }));
+    expect(screen.getByRole("button", { name: "start capture" })).toBeDisabled();
+  });
+
   it("limits and deduplicates durations when the maximum changes", () => {
     mockHub({});
     const start = vi.fn();
