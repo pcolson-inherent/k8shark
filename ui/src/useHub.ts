@@ -191,6 +191,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   const pausedRef = useRef(paused);
   const restRef = useRef<AbortController | null>(null);
   const historyRef = useRef<AbortController | null>(null);
+  const pendingRetractionsRef = useRef<{ revisions: Map<string, number>; overflow: boolean } | null>(null);
   const backoffRef = useRef(BACKOFF_BASE);
 
   // Coalesce arriving entries: buffer them and flush to state once per animation
@@ -296,7 +297,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     }
     for (const e of batch) {
       const seq = e.seq ?? 0;
-      if (e.rev && seq <= clearedSeqRef.current) continue;
+      if (seq > 0 && seq <= clearedSeqRef.current) continue;
       maxSeqRef.current = Math.max(maxSeqRef.current, seq);
       const key = entryKey(e);
       const correction = Boolean(e.rev || e.httpStreamRevision);
@@ -314,6 +315,14 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   }, [scheduleFlush]);
 
   const retract = useCallback((retracted: EntryRef[]) => {
+    for (const ref of retracted) {
+      const pending = pendingRetractionsRef.current;
+      if (pending) {
+        const key = entryKey(ref);
+        if (pending.revisions.size >= MAX_ENTRIES && !pending.revisions.has(key)) pending.overflow = true;
+        else pending.revisions.set(key, Math.max(pending.revisions.get(key) ?? 0, ref.rev ?? 0));
+      }
+    }
     if (pausedRef.current) return;
     for (const ref of retracted) {
       const key = entryKey(ref);
@@ -354,7 +363,20 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       if (pausedRef.current) {
         const skipped = skipPausedFrame(ev.data);
         if (skipped !== null) {
-          setPausedCount((c) => c + skipped);
+          if (pendingRetractionsRef.current) {
+            const suffix = /,"retracted":(\[[^\]]*\])\}$/.exec(ev.data);
+            if (suffix) {
+              try { retract(JSON.parse(suffix[1]) as EntryRef[]); } catch { /* malformed frame */ }
+            }
+          }
+          let count = skipped.count;
+          if (skipped.replaySeqs) {
+            count = skipped.replaySeqs.filter((seq) => seq > maxSeqRef.current).length;
+            for (const seq of skipped.replaySeqs) maxSeqRef.current = Math.max(maxSeqRef.current, seq);
+          } else if (skipped.maxCaptureSeq !== undefined) {
+            maxSeqRef.current = Math.max(maxSeqRef.current, skipped.maxCaptureSeq);
+          }
+          setPausedCount((c) => c + count);
           return;
         }
       }
@@ -542,12 +564,18 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     if (ranked || !oldest || loadingOlder || !controller) return;
     setLoadingOlder(true);
     setOlderError(null);
+    const retractions = { revisions: new Map<string, number>(), overflow: false };
+    pendingRetractionsRef.current = retractions;
     const q = trafficParams(filter, range,
       oldest.seq ? { before_seq: String(oldest.seq), limit: "200" } : { before: oldest.id, limit: "200" }
     );
     fetchEntries(q, controller.signal)
       .then((older) => {
         if (controller.signal.aborted) return;
+        if (retractions.overflow) {
+          setOlderError("History changed while loading. Please try again.");
+          return;
+        }
         if (!older.length) {
           setNoMoreHistory(true);
           return;
@@ -556,13 +584,15 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
         // A correction may have delivered one of these already.
         setEntries((cur) => {
           const shown = new Set(cur.map(entryKey));
-          return cur.concat(older.filter((e) => !shown.has(entryKey(e))));
+          return cur.concat(older.filter((e) => !shown.has(entryKey(e)) &&
+            (retractions.revisions.get(entryKey(e)) === undefined || (e.rev ?? 0) > retractions.revisions.get(entryKey(e))!)));
         });
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) setOlderError(errorMessage(error));
       })
       .finally(() => {
+        if (pendingRetractionsRef.current === retractions) pendingRetractionsRef.current = null;
         if (!controller.signal.aborted) setLoadingOlder(false);
       });
   }, [entries, filter, loadingOlder, range, ranked]);

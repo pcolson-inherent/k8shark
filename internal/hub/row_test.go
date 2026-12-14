@@ -213,6 +213,9 @@ func TestFrontViewNegotiation(t *testing.T) {
 	}
 	env, data = readBatch(t, compact)
 	assertRow(t, env.Entries[0])
+	if !strings.Contains(data, `"replaySeqs":[`) {
+		t.Fatalf("compact replay missing sequence metadata: %s", data)
+	}
 	if !strings.HasPrefix(data, `{"type":"entryBatch","count":1,`) {
 		t.Fatalf("compact frame must lead with its count: %s", data)
 	}
@@ -225,7 +228,10 @@ func TestFrontViewNegotiation(t *testing.T) {
 	noMatch.Request.Body = "{}"
 	s.ingest(noMatch)
 
-	env, _ = readBatch(t, compact)
+	env, data = readBatch(t, compact)
+	if !strings.Contains(data, `"maxCaptureSeq":`) {
+		t.Fatalf("compact live batch missing sequence metadata: %s", data)
+	}
 	if len(env.Entries) != 1 || env.Count != 1 || env.Entries[0].ID != "live" {
 		t.Fatalf("compact live batch = %+v", env.Entries)
 	}

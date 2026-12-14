@@ -258,6 +258,42 @@ describe("useHub", () => {
     expect(latest?.entries).toEqual([corrected]);
   });
 
+  it("keeps ordinary replay behind Clear while accepting new and legacy rows", () => {
+    const ws = FakeWebSocket.instances[0];
+    const row = (id: string, seq?: number, rev?: number) => ({ ...fakeEntry(id), seq, rev });
+    act(() => ws.emit({ type: "entryBatch", entries: [row("old", 1), row("corrected", 2)] }));
+    act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    act(() => latest?.clear());
+    act(() => ws.emit({ type: "entryBatch", entries: [row("old", 1), row("corrected", 2, 1), row("new", 3), row("legacy")] }));
+    act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    expect(latest?.entries.map((e) => e.id)).toEqual(["legacy", "new"]);
+  });
+
+  it("counts overlapping compact replays only once while paused", () => {
+    const ws = FakeWebSocket.instances[0];
+    act(() => ws.emit({ type: "entry", entry: { ...fakeEntry("seen"), seq: 10 } }));
+    act(() => latest?.setPaused(true));
+    const frame = (seqs: number[]) => ws.onmessage?.({ data: `{"type":"entryBatch","count":${seqs.length},"replaySeqs":[${seqs}],"entries":[]}` });
+    act(() => { frame([9, 10, 11]); frame([9, 10, 11, 12]); });
+    expect(latest?.pausedCount).toBe(2);
+    act(() => ws.onmessage?.({ data: '{"type":"entryBatch","count":1,"maxCaptureSeq":13,"entries":[]}' }));
+    act(() => frame([10, 11, 12, 13]));
+    expect(latest?.pausedCount).toBe(3);
+  });
+
+  it("does not append a stale history row after a retraction", async () => {
+    let resolvePage!: (value: { ok: boolean; json: () => Promise<Entry[]> }) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve) => { resolvePage = resolve; })));
+    const ws = FakeWebSocket.instances[0];
+    const row = (id: string, seq: number, rev = 0) => ({ ...fakeEntry(id), seq, rev });
+    act(() => ws.emit({ type: "entry", entry: row("anchor", 10) }));
+    act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    act(() => latest?.loadOlder());
+    act(() => ws.emit({ type: "entryBatch", retracted: [{ id: "old", seq: 1, rev: 2 }] }));
+    await act(async () => { resolvePage({ ok: true, json: async () => [row("old", 1, 1), row("other", 2), row("newer", 3, 3)] }); });
+    expect(latest?.entries.map((e) => e.id)).toEqual(["anchor", "other", "newer"]);
+  });
+
   it("reconnects with the current filter when the subscription changes during backoff", () => {
     const first = FakeWebSocket.instances[0];
     act(() => first.onclose?.());
