@@ -444,7 +444,6 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 	defer flush.Stop()
 	gc := time.NewTicker(15 * time.Second)
 	defer gc.Stop()
-	var correlationSweep time.Time
 
 	for {
 		if ctx.Err() != nil {
@@ -538,13 +537,6 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 				replay.advance(p, assembler, pkt.Metadata().Timestamp)
 			}
 			p.route(assembler, pkt)
-			if offline {
-				ts := pkt.Metadata().Timestamp
-				if !ts.IsZero() && (correlationSweep.IsZero() || ts.Sub(correlationSweep) >= 15*time.Second) {
-					p.gcCorrelations(ts, false)
-					correlationSweep = ts
-				}
-			}
 		}
 	}
 }
@@ -552,7 +544,7 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 // replayClock advances monotonically even when capture timestamps arrive out of order.
 // Sweeps follow capture time, so replay speed cannot change flow expiry.
 type replayClock struct {
-	now, flowSweep, tcpSweep time.Time
+	now, flowSweep, tcpSweep, correlationSweep time.Time
 }
 
 func (c *replayClock) advance(p *pipeline, assembler *workerAssembler, ts time.Time) {
@@ -567,6 +559,10 @@ func (c *replayClock) advance(p *pipeline, assembler *workerAssembler, ts time.T
 	if c.flowSweep.IsZero() || ts.Sub(c.flowSweep) >= 15*time.Second {
 		p.flushFlowsAt(20*time.Second, ts)
 		c.flowSweep = ts
+	}
+	if c.correlationSweep.IsZero() || ts.Sub(c.correlationSweep) >= 15*time.Second {
+		p.gcCorrelations(ts, false)
+		c.correlationSweep = ts
 	}
 }
 

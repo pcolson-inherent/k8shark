@@ -63,7 +63,8 @@ type pipeline struct {
 	pendingBytes, pendingBudget int64
 	// While set in the future, new DNS queries only pair with a reply echoing
 	// their question: a refused or evicted query may share their transaction ID.
-	dnsStrictUntil time.Time
+	dnsStrictUntil        time.Time
+	dnsUntimedStrictUntil time.Time // wall-clock deadline for eviction by untimestamped queries
 	// Recently expired DNS keys remain ambiguous for one unanswered timeout.
 	dnsExpired map[dnsPairKey]time.Time
 
@@ -1310,6 +1311,7 @@ type dnsPending struct {
 	questions       []dnsQuestion
 	src, dst        api.Endpoint
 	ts              time.Time
+	fallbackAge     time.Time // insertion time when the wire timestamp is absent
 	requireQuestion bool
 	charge          int // see pendingReq.charge
 }
@@ -1390,19 +1392,28 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 	}
 	pend := &dnsPending{req: req, questions: dnsWireQuestions(dns.Questions), src: client, dst: server, ts: ts}
 	charge := pendingOverhead + payloadBytes(&req)
+	now := time.Now()
+	age := ts
+	if ts.IsZero() {
+		pend.fallbackAge = now
+		if p.captureOpts.PcapFile == "" {
+			age = now
+		}
+	}
 	p.mu.Lock()
 	previous := p.dns[key]
 	if previous != nil && dnsQuestionsMatch(previous.questions, dns.Questions) {
 		p.mu.Unlock()
 		return // retransmission of the same transaction
 	}
-	pend.requireQuestion = previous != nil || pend.ts.Before(p.dnsStrictUntil) || pend.ts.Before(p.dnsExpired[key])
+	pend.requireQuestion = previous != nil || age.Before(p.dnsStrictUntil) ||
+		age.Before(p.dnsExpired[key]) || now.Before(p.dnsUntimedStrictUntil)
 	if previous != nil {
 		delete(p.dns, key)
 		p.releasePendingLocked(&previous.charge)
 	}
 	if !p.reservePendingLocked(charge) {
-		p.dnsStrictUntil = pend.ts.Add(unansweredTimeout)
+		p.extendDNSStrictLocked(age, now)
 		p.mu.Unlock()
 		if previous != nil {
 			p.emitDNSNoReply(previous, "transaction ID reused; no reply observed")
@@ -1418,7 +1429,7 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 		// Count eviction drops the key without the strict window a budget
 		// refusal sets: a late questionless reply for the evicted query could
 		// otherwise pair with a new query reusing its transaction id.
-		p.dnsStrictUntil = pend.ts.Add(unansweredTimeout)
+		p.extendDNSStrictLocked(age, now)
 	}
 	p.mu.Unlock()
 	if previous != nil {
@@ -1426,6 +1437,19 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 	}
 	if evicted != nil {
 		p.emitDNSNoReply(evicted, "pending query evicted; no reply observed")
+	}
+}
+
+// Keep untimestamped replay evictions on a separate clock so they cannot
+// shorten or extend capture-time ambiguity windows.
+func (p *pipeline) extendDNSStrictLocked(age, now time.Time) {
+	if age.IsZero() {
+		until := now.Add(unansweredTimeout)
+		if until.After(p.dnsUntimedStrictUntil) {
+			p.dnsUntimedStrictUntil = until
+		}
+	} else if until := age.Add(unansweredTimeout); until.After(p.dnsStrictUntil) {
+		p.dnsStrictUntil = until
 	}
 }
 
@@ -1653,8 +1677,7 @@ func sweepStale[K comparable, V any](mu *sync.Mutex, m map[K]V, expired func(V) 
 // sweepDNS records ambiguity while holding the same lock as deletion, so a
 // reused key cannot slip between expiry and the marker. Markers are capped;
 // overflow falls back to the existing global strict interval.
-func (p *pipeline) sweepDNS(now time.Time) {
-	cutoff := now.Add(-unansweredTimeout)
+func (p *pipeline) sweepDNS(now, cutoff, fallbackCutoff time.Time) {
 	p.mu.Lock()
 	for key, until := range p.dnsExpired {
 		if !now.Before(until) {
@@ -1663,7 +1686,7 @@ func (p *pipeline) sweepDNS(now time.Time) {
 	}
 	var stale []dnsPairKey
 	for key, d := range p.dns {
-		if d.ts.Before(cutoff) {
+		if correlationExpired(d.ts, d.fallbackAge, cutoff, fallbackCutoff) {
 			stale = append(stale, key)
 		}
 	}
@@ -1676,7 +1699,7 @@ func (p *pipeline) sweepDNS(now time.Time) {
 		var removed []*dnsPending
 		p.mu.Lock()
 		for _, key := range stale[i:end] {
-			if d := p.dns[key]; d != nil && d.ts.Before(cutoff) {
+			if d := p.dns[key]; d != nil && correlationExpired(d.ts, d.fallbackAge, cutoff, fallbackCutoff) {
 				delete(p.dns, key)
 				markerTime := now
 				if p.captureOpts.PcapFile == "" {
@@ -1702,6 +1725,10 @@ func (p *pipeline) sweepDNS(now time.Time) {
 // gcCorrelations ages the protocols whose pending timestamps come from packets.
 func (p *pipeline) gcCorrelations(now time.Time, eof bool) {
 	cutoff := now.Add(-unansweredTimeout)
+	fallbackCutoff := cutoff
+	if p.captureOpts.PcapFile != "" {
+		fallbackCutoff = time.Now().Add(-unansweredTimeout)
+	}
 	if eof {
 		sweepStale(&p.mu, p.dns, func(*dnsPending) bool { return true },
 			func(d *dnsPending) {
@@ -1709,11 +1736,7 @@ func (p *pipeline) gcCorrelations(now time.Time, eof bool) {
 				p.emitDNSNoReply(d, "no reply observed")
 			})
 	} else {
-		p.sweepDNS(now)
-	}
-	fallbackCutoff := cutoff
-	if p.captureOpts.PcapFile != "" {
-		fallbackCutoff = time.Now().Add(-unansweredTimeout)
+		p.sweepDNS(now, cutoff, fallbackCutoff)
 	}
 	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool {
 		return eof || correlationExpired(m.ts, m.fallbackAge, cutoff, fallbackCutoff)
