@@ -246,7 +246,7 @@ describe("entriesToPcap", () => {
         const selected = exchanges.filter(({ id }) => id === exchange.id);
         expect(allFramePayloads(entriesToPcap(selected))).toEqual([
           exchange.id + " operation",
-          exchange.id + " result",
+          ...(protocol === "amqp" ? [] : [exchange.id + " result"]),
         ]);
       }
     },

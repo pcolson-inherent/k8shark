@@ -554,7 +554,10 @@ func TestHandlePcapOmitsNonHTTPConnectionPrefixes(t *testing.T) {
 			for _, operation := range []string{"first", "second"} {
 				t.Run(operation, func(t *testing.T) {
 					want := []string{operation + " operation", operation + " result"}
-					target := "/api/pcap?filter=" + url.QueryEscape(fmt.Sprintf("response.body == %q", want[1]))
+					if protocol == api.ProtocolAMQP {
+						want = want[:1]
+					}
+					target := "/api/pcap?filter=" + url.QueryEscape(fmt.Sprintf("response.body == %q", operation+" result"))
 					rec := httptest.NewRecorder()
 					s.handlePcap(rec, httptest.NewRequest(http.MethodGet, target, nil))
 					if rec.Code != http.StatusOK {

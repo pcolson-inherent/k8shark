@@ -420,6 +420,14 @@ const (
 	PairingUnpairedResponse = "unpaired-response"
 )
 
+// ICMPv4Info identifies the observed ICMP packet, including zero-valued types.
+type ICMPv4Info struct {
+	Type uint8  `json:"type"`
+	Code uint8  `json:"code"`
+	ID   uint16 `json:"id"`
+	Seq  uint16 `json:"seq"`
+}
+
 // Entry is a single captured L7 interaction. It is the atomic unit streamed
 // from worker -> hub -> front.
 type Entry struct {
@@ -449,8 +457,10 @@ type Entry struct {
 	// for quick colouring in the UI.
 	StatusCode int `json:"statusCode"`
 	// Pairing marks a one-sided observation for which no latency was measured.
-	Pairing       string `json:"pairing,omitempty"`
-	PairingReason string `json:"pairingReason,omitempty"`
+	Pairing       string      `json:"pairing,omitempty"`
+	PairingReason string      `json:"pairingReason,omitempty"`
+	OneWay        bool        `json:"oneWay,omitempty"`
+	ICMPv4        *ICMPv4Info `json:"icmpv4,omitempty"`
 	// L4 is connection-level L2/L3/L4 metadata for TCP/UDP entries (nil for
 	// entries captured mid-connection or without header context).
 	L4 *L4Info `json:"l4,omitempty"`

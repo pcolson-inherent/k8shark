@@ -108,10 +108,13 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		e := record.entry
-		req := pcapPayloadBytes(e, &e.Request)
+		if e.Protocol == api.ProtocolCilium || (e.Protocol == api.ProtocolICMP && e.ICMPv4 == nil) {
+			continue
+		}
+		req := pcapDirectionPayload(e, true)
 		payload := req
 		if !record.forward {
-			payload = pcapPayloadBytes(e, &e.Response)
+			payload = pcapDirectionPayload(e, false)
 		}
 		if len(payload) == 0 && !(record.forward && e.Protocol == api.ProtocolICMP) {
 			continue
@@ -125,6 +128,55 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// pcapDirectionPayload excludes descriptive metadata for standalone events.
+func pcapDirectionPayload(e *api.Entry, forward bool) []byte {
+	if forward {
+		if e.Pairing == api.PairingUnpairedResponse {
+			return nil
+		}
+		if e.Protocol == api.ProtocolICMP {
+			if e.Request.Raw != nil {
+				return pcapPayloadBytes(e, &api.Payload{Raw: e.Request.Raw})
+			}
+			return nil
+		}
+		if isRedisPush(e) {
+			parts := []string{e.Request.Summary, e.Response.Summary}
+			return []byte(strings.TrimSpace(strings.Join(parts, " ")))
+		}
+		return pcapPayloadBytes(e, &e.Request)
+	}
+	if e.OneWay || e.Protocol == api.ProtocolICMP || e.Protocol == api.ProtocolAMQP || e.Pairing == api.PairingUnpairedRequest || (e.Protocol == api.ProtocolMemcached && e.Request.Memcached != nil && e.Request.Memcached.Outcome == "noreply") || isRedisPush(e) {
+		return nil
+	}
+	return pcapPayloadBytes(e, &e.Response)
+}
+
+// Older workers identify push events by a node-scoped ID and push command.
+func isRedisPush(e *api.Entry) bool {
+	if e.Protocol != api.ProtocolRedis && e.Protocol != api.ProtocolValkey {
+		return false
+	}
+	if e.OneWay {
+		return true
+	}
+	prefix := e.Node + "-push-"
+	if e.Node == "" || !strings.HasPrefix(e.ID, prefix) {
+		return false
+	}
+	suffix := strings.TrimPrefix(e.ID, prefix)
+	if suffix == "" {
+		return false
+	}
+	for _, c := range suffix {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')) {
+			return false
+		}
+	}
+	command := strings.Fields(strings.ToLower(e.Request.Command))
+	return len(command) > 0 && (command[0] == "message" || command[0] == "pmessage" || command[0] == "smessage" || command[0] == "push")
 }
 
 func writePcapPacket(pw *pcapgo.Writer, ts time.Time, frame []byte) error {
@@ -208,11 +260,10 @@ func buildFrame(e *api.Entry, forward bool, payload []byte, reqLen int, ipID *ui
 		}
 	case transportICMP:
 		ip.Protocol = layers.IPProtocolICMPv4
-		typ := uint8(layers.ICMPv4TypeEchoReply)
-		if forward {
-			typ = layers.ICMPv4TypeEchoRequest
+		if e.ICMPv4 == nil {
+			return nil, false
 		}
-		icmp := &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(typ, 0)}
+		icmp := &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(e.ICMPv4.Type, e.ICMPv4.Code), Id: e.ICMPv4.ID, Seq: e.ICMPv4.Seq}
 		if err := gopacket.SerializeLayers(buf, opts, eth, ip, icmp, gopacket.Payload(payload)); err != nil {
 			return nil, false
 		}

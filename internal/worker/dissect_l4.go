@@ -465,7 +465,7 @@ func (p *pipeline) trackUDP(netFlow, transport gopacket.Flow, length int, ts tim
 // handleICMP emits one entry per ICMPv4 packet (echo, unreachable, etc.).
 func (p *pipeline) handleICMP(netFlow gopacket.Flow, icmp *layers.ICMPv4, length int, ts time.Time) {
 	desc, status := icmpDesc(icmp.TypeCode)
-	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status)
+	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status, &api.ICMPv4Info{Type: icmp.TypeCode.Type(), Code: icmp.TypeCode.Code(), ID: icmp.Id, Seq: icmp.Seq})
 }
 
 // handleICMPv6 mirrors handleICMP for ICMPv6 (echo, destination unreachable,
@@ -474,15 +474,17 @@ func (p *pipeline) handleICMP(netFlow gopacket.Flow, icmp *layers.ICMPv4, length
 // v4 cluster would show a ping/unreachable entry.
 func (p *pipeline) handleICMPv6(netFlow gopacket.Flow, icmp *layers.ICMPv6, length int, ts time.Time) {
 	desc, status := icmp6Desc(icmp.TypeCode)
-	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status)
+	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status, nil)
 }
 
 // emitICMPEntry builds and emits the api.Entry shared by the ICMPv4/ICMPv6
 // handlers — everything but the type-code decoding is identical.
-func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length int, ts time.Time, desc, status string) {
+func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length int, ts time.Time, desc, status string, info *api.ICMPv4Info) {
 	p.emit(&api.Entry{
 		ID:             p.node + "-icmp-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:       api.ProtocolICMP,
+		OneWay:         true,
+		ICMPv4:         info,
 		LatencyUnknown: true,
 		Timestamp:      ts,
 		Node:           p.node,

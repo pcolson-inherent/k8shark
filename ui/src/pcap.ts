@@ -89,6 +89,28 @@ function payloadBytes(entry: Entry, p: Payload | undefined): Uint8Array {
   return p.summary ? new TextEncoder().encode(p.summary) : new Uint8Array(0);
 }
 
+function isRedisPush(entry: Entry): boolean {
+  if (entry.protocol !== "redis" && entry.protocol !== "valkey") return false;
+  if (entry.oneWay) return true;
+  const prefix = `${entry.node}-push-`;
+  const command = entry.request?.command?.toLowerCase().split(/\s+/)[0];
+  return !!entry.node && entry.id.startsWith(prefix) && /^[0-9a-z]+$/.test(entry.id.slice(prefix.length)) &&
+    ["message", "pmessage", "smessage", "push"].includes(command ?? "");
+}
+
+function directionPayload(entry: Entry, forward: boolean): Uint8Array {
+  if (forward) {
+    if (entry.pairing === "unpaired-response") return new Uint8Array(0);
+    if (entry.protocol === "icmp") return rawBytes(entry.request?.raw);
+    if (isRedisPush(entry)) return new TextEncoder().encode([entry.request?.summary, entry.response?.summary].filter(Boolean).join(" "));
+    return payloadBytes(entry, entry.request);
+  }
+  if (entry.oneWay || entry.protocol === "icmp" || entry.protocol === "amqp" || entry.pairing === "unpaired-request" ||
+      (entry.protocol === "memcached" && entry.request?.memcached?.outcome === "noreply") ||
+      isRedisPush(entry)) return new Uint8Array(0);
+  return payloadBytes(entry, entry.response);
+}
+
 // --- header builders ---------------------------------------------------
 
 function ipv4Header(
@@ -166,11 +188,11 @@ function udpSegment(srcIP: Uint8Array, dstIP: Uint8Array, srcPort: number, dstPo
   return segment;
 }
 
-function icmpSegment(isEcho: boolean, payload: Uint8Array): Uint8Array {
+function icmpSegment(info: NonNullable<Entry["icmpv4"]>, payload: Uint8Array): Uint8Array {
   const header = concatBytes([
-    new Uint8Array([isEcho ? 8 : 0, 0]), // type: 8=echo request, 0=echo reply
+    new Uint8Array([info.type, info.code]),
     new Uint8Array([0, 0]), // checksum placeholder
-    new Uint8Array([0, 0, 0, 0]), // id, sequence
+    concatBytes([u16be(info.id), u16be(info.seq)]),
   ]);
   const segment = concatBytes([header, payload]);
   const csum = checksum16(segment);
@@ -234,7 +256,8 @@ function buildFrame(
   } else if (protocol === PROTO_UDP) {
     l4Segment = udpSegment(fromIP, toIP, fromPort, toPort, payload);
   } else {
-    l4Segment = icmpSegment(forward, payload);
+    if (!entry.icmpv4) return null;
+    l4Segment = icmpSegment(entry.icmpv4, payload);
   }
 
   const ip = ipv4Header(fromIP, toIP, protocol, l4Segment.length, entry.l4?.ttl ?? 64, packetId);
@@ -267,6 +290,7 @@ export function entriesToPcap(entries: Entry[]): Uint8Array {
 
   const records: { entry: Entry; direction: "req" | "resp"; timestamp: number; order: number }[] = [];
   for (const entry of entries) {
+    if (entry.protocol === "cilium" || (entry.protocol === "icmp" && !entry.icmpv4)) continue;
     const baseMs = Date.parse(entry.timestamp);
     if (Number.isNaN(baseMs)) continue;
     records.push({ entry, direction: "req", timestamp: baseMs, order: records.length });
@@ -275,8 +299,8 @@ export function entriesToPcap(entries: Entry[]): Uint8Array {
   records.sort((a, b) => a.timestamp - b.timestamp || a.order - b.order);
   for (const record of records) {
     const { entry, direction, timestamp } = record;
-    const reqBytes = payloadBytes(entry, entry.request);
-    const payload = direction === "req" ? reqBytes : payloadBytes(entry, entry.response);
+    const reqBytes = directionPayload(entry, true);
+    const payload = direction === "req" ? reqBytes : directionPayload(entry, false);
     if (payload.length > 0 || (direction === "req" && entry.protocol === "icmp")) {
       const frame = buildFrame(entry, direction, payload, ++packetId, reqBytes.length);
       if (frame) {
