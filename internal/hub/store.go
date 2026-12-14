@@ -238,22 +238,27 @@ func (s *store) lookup(id string, seq int64) *api.Entry {
 // corrections compose in either order. An entry that was evicted, or whose ID
 // now belongs to a newer entry, is left alone: updated is then nil.
 func (s *store) update(id string, seq int64, apply func(*api.Entry) bool) (prev, updated *api.Entry, raw []byte, err error) {
+	prev, updated, raw, _, _, err = s.updatePublished(id, seq, apply)
+	return
+}
+
+func (s *store) updatePublished(id string, seq int64, apply func(*api.Entry) bool) (prev, updated *api.Entry, raw, publishedRaw []byte, retained bool, err error) {
 	for {
 		prev = s.lookup(id, seq)
 		if prev == nil {
-			return nil, nil, nil, nil
+			return nil, nil, nil, nil, false, nil
 		}
 		cp := *prev
 		if !apply(&cp) {
-			return nil, nil, nil, nil
+			return nil, nil, nil, nil, false, nil
 		}
 		cp.Rev = prev.Rev + 1
 		raw, err = json.Marshal(&cp)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, false, err
 		}
 		published := &cp
-		publishedRaw := raw
+		publishedRaw = raw
 		if cp.HTTPStreamRevision && !prev.HTTPStreamRevision && int64(len(raw)) > s.byteBudget {
 			// Keep the full correction for export while retaining a bounded terminal
 			// snapshot for history and live clients.
@@ -269,58 +274,64 @@ func (s *store) update(id string, seq int64, apply func(*api.Entry) bool) (prev,
 			published = &trimmed
 			publishedRaw, err = json.Marshal(published)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, false, err
 			}
 		}
-		swapped, retry := s.swap(prev, published, publishedRaw)
+		swapped, retry, retained := s.swap(prev, published, publishedRaw)
 		if retry {
 			continue
 		}
 		if !swapped {
-			return nil, nil, nil, nil
+			return nil, nil, nil, nil, false, nil
 		}
-		return prev, published, raw, nil
+		return prev, published, raw, publishedRaw, retained, nil
 	}
 }
 
 // swap replaces prev by updated in its slot. retry reports that a concurrent
 // correction of the same entry got there first.
-func (s *store) swap(prev, updated *api.Entry, raw []byte) (swapped, retry bool) {
+func (s *store) swap(prev, updated *api.Entry, raw []byte) (swapped, retry, retained bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	idx, ok := s.byID[prev.ID]
 	if !ok || s.buf[idx].Seq != prev.Seq {
-		return false, false
+		return false, false, false
 	}
 	if s.buf[idx] != prev {
-		return false, true
+		return false, true, false
 	}
 	if int64(len(raw)) > s.byteBudget {
 		if !updated.HTTPStreamRevision || prev.HTTPStreamRevision {
-			return false, false
+			return false, false, false
 		}
-		// Evict through this slot to preserve the contiguous ring invariant.
-		for s.buf[idx] == prev {
-			oldest := (s.next - s.live + s.capacity) % s.capacity
-			old := s.buf[oldest]
-			if i, ok := s.byID[old.ID]; ok && i == oldest {
-				delete(s.byID, old.ID)
+		// Close the gap by shifting newer slots toward the removed slot.
+		// Move cached rows and update only index entries that pointed at each slot.
+		delete(s.byID, prev.ID)
+		s.retainedBytes -= int64(len(s.raw[idx]))
+		s.dropRow(idx)
+		for next := (idx + 1) % s.capacity; next != s.next; next = (next + 1) % s.capacity {
+			s.buf[idx], s.raw[idx], s.rows[idx] = s.buf[next], s.raw[next], s.rows[next]
+			if s.byID[s.buf[idx].ID] == next {
+				s.byID[s.buf[idx].ID] = idx
 			}
-			s.retainedBytes -= int64(len(s.raw[oldest]))
-			s.dropRow(oldest)
-			s.buf[oldest], s.raw[oldest] = nil, nil
-			s.live--
+			idx = next
 		}
-		if s.orderedSuffix >= s.live {
-			s.orderedSuffix = 0
+		s.buf[idx], s.raw[idx], s.rows[idx] = nil, nil, cachedRow{}
+		s.next = idx
+		s.live--
+		s.orderedSuffix = 0
+		for i := s.live - 1; i > 0; i-- {
+			if s.buf[s.slotFromNewest(i)].Seq > s.buf[s.slotFromNewest(i-1)].Seq {
+				s.orderedSuffix = i
+			}
 		}
-		return true, false
+		return true, false, false
 	}
 	s.retainedBytes += int64(len(raw) - len(s.raw[idx]))
 	s.buf[idx], s.raw[idx] = updated, raw
 	s.dropRow(idx)
 	s.enforceByteBudget()
-	return true, false
+	return true, false, s.byID[updated.ID] == idx && s.buf[idx] == updated
 }
 
 // observeRate folds e into the per-second buckets. Caller holds the lock.

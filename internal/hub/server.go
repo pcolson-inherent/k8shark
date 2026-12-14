@@ -721,13 +721,8 @@ func (s *Server) completeHTTPStream(final *api.Entry) {
 func (s *Server) correct(id string, seq int64, apply func(*api.Entry) bool) (*api.Entry, []byte, error) {
 	s.correctMu.Lock()
 	defer s.correctMu.Unlock()
-	prev, updated, raw, err := s.store.update(id, seq, apply)
+	prev, updated, raw, liveRaw, retained, err := s.store.updatePublished(id, seq, apply)
 	if updated != nil {
-		retained := s.store.lookup(id, seq) == updated
-		liveRaw := raw
-		if retained {
-			liveRaw, err = json.Marshal(updated)
-		}
 		s.queueBroadcast(pendingEntry{entry: updated, raw: liveRaw, prev: prev, removed: !retained})
 	}
 	return updated, raw, err
@@ -1562,8 +1557,11 @@ func (s *Server) broadcast(e *api.Entry, raw []byte) {
 }
 
 func (s *Server) queueBroadcast(p pendingEntry) {
-	if p.raw == nil {
+	if p.raw == nil && !p.removed {
 		return
+	}
+	if p.removed {
+		p.raw = nil
 	}
 	// Fast path: with no front clients, don't even queue.
 	//
