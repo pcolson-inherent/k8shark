@@ -103,8 +103,17 @@ func listEntryRecord(e api.Entry) ([]byte, error) {
 	if e.Response.Summary != "" {
 		rec["response"] = e.Response.Summary
 	}
-	if e.LatencyUnknown {
+	if !e.HasLatency() {
 		rec["latencyUnknown"] = true
+	}
+	if e.Pairing != "" {
+		rec["pairing"] = e.Pairing
+	}
+	if e.PairingReason != "" {
+		rec["pairingReason"] = e.PairingReason
+	}
+	if h := e.Response.HTTP; h != nil && h.BodyState != "" {
+		rec["responseBodyState"] = h.BodyState
 	}
 	b, err := json.Marshal(rec)
 	if err != nil || len(b) <= maxToolTextBytes-entryPageOverhead-1 {
@@ -113,12 +122,15 @@ func listEntryRecord(e api.Entry) ([]byte, error) {
 
 	// A record with exceptionally large display fields still needs to fit on
 	// an empty page. Keep the sequence and counters, and shorten its previews.
-	for _, key := range []string{"id", "src", "dst", "summary", "status", "response"} {
+	for _, key := range []string{"id", "src", "dst", "summary", "status", "response", "pairing", "pairingReason"} {
 		if v, ok := rec[key].(string); ok {
 			rec[key] = capTextAt(v, 1024)
 		}
 	}
 	rec["protocol"] = capTextAt(string(e.Protocol), 1024)
+	if state, ok := rec["responseBodyState"].(api.HTTPBodyState); ok {
+		rec["responseBodyState"] = capTextAt(string(state), 1024)
+	}
 	rec["previewTruncated"] = true
 	return json.Marshal(rec)
 }

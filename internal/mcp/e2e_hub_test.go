@@ -247,3 +247,85 @@ func TestMCPAgainstRealHub(t *testing.T) {
 		t.Errorf("expired entry resource = %v", gone)
 	}
 }
+
+func TestHTTPComparisonTimingOverRESTAndMCP(t *testing.T) {
+	base := startRealHub(t)
+	now := time.Now().UTC()
+	cases := []struct {
+		path    string
+		unknown [2]bool
+		elapsed [2]int64
+	}{
+		{"/untimed-success", [2]bool{false, true}, [2]int64{50, 0}},
+		{"/untimed-failure", [2]bool{true, false}, [2]int64{0, 0}},
+		{"/both-untimed", [2]bool{true, true}, [2]int64{0, 0}},
+		{"/both-timed", [2]bool{false, false}, [2]int64{50, 0}},
+	}
+	var entries []*api.Entry
+	for _, tc := range cases {
+		for side, code := range []int{500, 200} {
+			status := "success"
+			if side == 0 {
+				status = "error"
+			}
+			entries = append(entries, &api.Entry{
+				ID:       fmt.Sprintf("%s-%d", strings.TrimPrefix(tc.path, "/"), side),
+				Protocol: api.ProtocolHTTP, Timestamp: now, Status: status, StatusCode: code,
+				LatencyUnknown: tc.unknown[side], ElapsedMs: tc.elapsed[side],
+				Request:  api.Payload{Method: "GET", Host: "api", Path: tc.path},
+				Response: api.Payload{StatusCode: code},
+			})
+		}
+	}
+	feedWorker(t, base, entries)
+	call := mcpSession(t, base)
+	call("initialize", map[string]any{"protocolVersion": "2025-06-18"})
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			check := func(source string, b []byte) {
+				t.Helper()
+				type example struct {
+					ID             string
+					ElapsedMs      *int64
+					LatencyUnknown bool
+				}
+				var got struct {
+					Failure     example
+					Success     *example
+					Differences struct {
+						ElapsedMs      []int64
+						LatencyUnknown []bool
+					}
+				}
+				if err := json.Unmarshal(b, &got); err != nil {
+					t.Fatalf("%s comparison decode: %v", source, err)
+				}
+				if got.Success == nil || got.Success.ID != strings.TrimPrefix(tc.path, "/")+"-1" ||
+					len(got.Differences.ElapsedMs) != 2 || len(got.Differences.LatencyUnknown) != 2 {
+					t.Fatalf("%s comparison = %s", source, b)
+				}
+				for i, entry := range []example{got.Failure, *got.Success} {
+					if entry.ElapsedMs == nil || *entry.ElapsedMs != tc.elapsed[i] || entry.LatencyUnknown != tc.unknown[i] ||
+						got.Differences.ElapsedMs[i] != tc.elapsed[i] || got.Differences.LatencyUnknown[i] != tc.unknown[i] {
+						t.Errorf("%s comparison side %d = %s", source, i, b)
+					}
+				}
+			}
+			id := strings.TrimPrefix(tc.path, "/") + "-0"
+			resp, err := http.Get(base + "/api/entry/" + id + "/comparison")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("REST comparison: status %d, read error %v, body %s", resp.StatusCode, err, body)
+			}
+			check("REST", body)
+			res := call("tools/call", map[string]any{
+				"name": "compare_http_examples", "arguments": map[string]any{"failure_id": id},
+			})["result"].(map[string]any)
+			check("MCP structuredContent", []byte(mustJSON(res["structuredContent"])))
+		})
+	}
+}

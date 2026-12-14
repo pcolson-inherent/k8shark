@@ -116,6 +116,13 @@ too large for an empty page uses shorter previews and sets
 `before_seq` argument is still available. `sort=slowest` ranks by
 `elapsedMs` descending, breaking ties by descending sequence.
 
+In `list_entries` and the default `get_entry` summary, `latencyUnknown: true`
+means elapsed timing is unavailable. A numeric zero with the flag absent
+is valid measured timing. One-sided observations include `pairing` and any
+`pairingReason`. The list reports HTTP response framing in
+`responseBodyState`, while the summary uses `response.http.bodyState`. The
+`open` state identifies a provisional response, such as a live SSE stream.
+
 The hub increases `get_timeline`'s bucket width when needed to fit the full
 time range. Use the returned `bucketSeconds` for the effective width.
 
@@ -236,20 +243,26 @@ connection may have no verdict at all.
 `compare_http_examples` (`failure_id`, `since`, `until`, `same_caller`) calls
 `GET /api/entry/{id}/comparison` (REST `sameCaller`). The hub finds the
 nearest retained HTTP entry in time that has the same destination, `Host`,
-method and path. The query string is ignored. The entry must be paired and
-successful (status below 400). With `same_caller`, it must also have the same
-source.
+method and path, ignoring the query string. A success must have a confirmed
+HTTP outcome. With `same_caller`, it must also have the same source.
+Confirmed successes remain eligible when timing is unavailable.
 
-The result contains:
+The REST and MCP results include the following fields.
 
-- `failure` and `success`: compact records.
-- `matchedOn` and `timeDeltaMs`.
-- `differences`: the query strings, caller, status code, latency, request
-  size, and header names present on only one side. Header values are not
-  compared.
-- `coverage`: the retained span and the counts of other same-route calls,
-  successes and failures.
+- `failure` and `success` are compact examples. Each has a numeric
+  `elapsedMs` and carries `latencyUnknown: true` when timing is unavailable.
+- `matchedOn` lists the route keys. `timeDeltaMs` is the signed difference
+  between the timestamps of the two observations.
+- `differences` includes the numeric `elapsedMs` pair and a parallel
+  `latencyUnknown` boolean pair, both ordered as failure then success.
+  Interpret an elapsed value only when the corresponding flag is false.
+  Other differences can include status codes, query strings, caller, request
+  sizes and header names present on only one side.
+- `coverage` includes the retained span and the `sameRoute` count of other
+  calls. `sameRouteSuccesses`, `sameRouteFailures` and
+  `sameRouteInconclusive` add up to `sameRoute`. Unpaired calls, open
+  responses and HTTP/2 streams without a complete outcome are inconclusive.
+  Confirmed HTTP 4xx/5xx and completed nonzero gRPC statuses count as failures.
 
-When no success exists, `success` is null and `reason` says whether every
-same-route call failed or there were no other calls. Only HTTP entries are
-supported; an expired ID returns a tool error.
+When no confirmed success exists, `success` is null and `reason` describes
+the matching evidence. An expired ID returns a tool error.
