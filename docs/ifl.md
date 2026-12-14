@@ -8,7 +8,9 @@ This page is the field reference. The live catalog is served at
 `GET /api/fields` (that's what the FilterBar autocompletes from); this doc
 mirrors it. If you add a field, keep `internal/hub/filter.go` (`fieldGetter`)
 and `internal/hub/facets.go` (the catalog) in sync — `TestFieldCatalogMatchesGetter`
-enforces it — then regenerate this list.
+enforces it — then regenerate this list. The `protocol` row is pinned to the
+catalog by `TestIFLDocsProtocolListMatchesCatalog`, so a new protocol without
+a doc update fails CI.
 
 ## Grammar
 
@@ -54,7 +56,8 @@ Which operators a given field accepts depends on its **type**:
 
 | Field | Type |
 |-------|------|
-| `protocol` | enum (`http` `dns` `redis` `valkey` `postgres` `mysql` `amqp` `ws` `tcp` `udp` `icmp`) |
+| `entry.id` | string (exact, case-sensitive match; accepts `==` `!=` only) |
+| `protocol` | enum (`http` `dns` `redis` `valkey` `memcached` `postgres` `mysql` `mongodb` `kafka` `tcp` `udp` `icmp` `amqp` `ws` `cilium`) |
 | `status` | enum (`success` `warning` `error`) |
 | `pairing` | enum (`unpaired-request` `unpaired-response`; absent for normal entries) |
 | `node` | string |
