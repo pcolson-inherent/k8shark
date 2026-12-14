@@ -90,6 +90,17 @@ it("uses explicit equal fixed windows and supports editing the baseline", async 
   await screen.findByText("shop/checkout");
 });
 
+it("requests an exact preceding window for a sub-millisecond incident", async () => {
+  const params = stubDiff();
+  const narrow = { since: "2026-01-01T10:00:00.000100Z", until: "2026-01-01T10:00:00.000900Z" };
+  render(<TrafficDiffView filter="" range={narrow} onPivot={vi.fn()} />);
+  await screen.findByText("shop/checkout");
+  expect(params().get("baselineSince")).toBe("2026-01-01T09:59:59.9993Z");
+  expect(params().get("baselineUntil")).toBe(narrow.since);
+  expect(params().get("currentSince")).toBe(narrow.since);
+  expect(params().get("currentUntil")).toBe(narrow.until);
+});
+
 it("advances the Live current window on each poll when the baseline is custom", async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(current.until));
