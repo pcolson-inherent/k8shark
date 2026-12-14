@@ -124,6 +124,37 @@ describe("Timeline", () => {
     expect(until).toBe(new Date(new Date(buckets[2].start).getTime() + 60_000).toISOString());
   });
 
+  it.each([
+    { gesture: "click", endX: 450, firstMinute: 2 },
+    { gesture: "reverse drag", endX: 50, firstMinute: 0 },
+  ])("keeps the original bars through a live poll during a $gesture", async ({ endX, firstMinute }) => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(Date.parse(bucket(10, 0).start)));
+      let buckets = [bucket(0, 10), bucket(1, 5), bucket(2, 20), bucket(3, 8)];
+      const request = vi.fn(async () => ({ ok: true, json: async () => ({ bucketSeconds: 60, buckets }) }));
+      vi.stubGlobal("fetch", request);
+      const onRangeSelect = vi.fn();
+      render(<Timeline filter="" onRangeSelect={onRangeSelect} />);
+      await act(async () => {});
+      const svg = screen.getByRole("img", { name: /4 buckets of 60s/ });
+      fireEvent.mouseDown(svg, { clientX: 450 });
+
+      buckets = [bucket(1, 5), bucket(2, 20), bucket(3, 8), bucket(4, 9), bucket(5, 6)];
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(svg).toHaveAccessibleName(/4 buckets of 60s/);
+
+      if (endX !== 450) fireEvent.mouseMove(svg, { clientX: endX });
+      fireEvent.mouseUp(svg, { clientX: endX });
+      expect(onRangeSelect).toHaveBeenCalledExactlyOnceWith(bucket(firstMinute, 0).start, bucket(3, 0).start);
+      expect(svg).toHaveAccessibleName(/5 buckets of 60s/);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("does not call onRangeSelect for a mouse-leave with no prior mousedown", async () => {
     stubTimeline([bucket(0, 10), bucket(1, 5)]);
     const onRangeSelect = vi.fn();

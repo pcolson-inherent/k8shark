@@ -40,30 +40,32 @@ export function useTimelineCoverage(since: string | undefined, until?: string) {
 
   useEffect(() => {
     if (!since) return;
-    let controller: AbortController | undefined;
+    const controller = new AbortController();
+    let pending = false;
 
     const load = async () => {
-      controller?.abort();
-      const request = new AbortController();
-      controller = request;
+      if (pending) return;
+      pending = true;
       let result: CoverageResult;
       try {
         const query = new URLSearchParams({ since });
         if (until) query.set("until", until);
-        const response = await fetch(`/api/coverage?${query}`, { signal: request.signal });
+        const response = await fetch(`/api/coverage?${query}`, { signal: controller.signal });
         if (response.ok) result = { kind: "loaded", report: await response.json() };
         else result = { kind: response.status === 503 ? "unconfigured" : "error" };
       } catch {
         result = { kind: "error" };
+      } finally {
+        pending = false;
       }
-      if (!request.signal.aborted) setSnapshot({ since, until, result });
+      if (!controller.signal.aborted) setSnapshot({ since, until, result });
     };
 
     void load();
     const id = setInterval(load, 10_000);
     return () => {
       clearInterval(id);
-      controller?.abort();
+      controller.abort();
     };
   }, [since, until]);
 
