@@ -363,6 +363,7 @@ worker:
     # are masked with '*' in place (same length, so PCAP export still frames).
     # Other secrets in raw bodies are not detected — set rawBytes to -1 to
     # close the raw path entirely.
+    # Only boolean false disables redaction; null retains the enabled default.
     redactHeaders: true
     # redactPGParams: replace every Postgres Bind parameter value with
     # [REDACTED]. Off by default — unlike redactHeaders, bind params carry no
@@ -395,7 +396,8 @@ worker:
   tls:
     enabled: false # attach OpenSSL/boringssl uprobes to decrypt TLS traffic
     goTLS: false   # Go crypto/tls uprobes — Phase 2b, not implemented yet
-    debugfs: false # mount /sys/kernel/debug; usually unnecessary on modern kernels
+    # Only boolean true mounts /sys/kernel/debug when TLS is enabled; null leaves it off.
+    debugfs: false # usually unnecessary on modern kernels
   # AF_PACKET capture needs elevated privileges and the host network namespace.
   hostNetwork: true
   # privileged: false relies on the capabilities listed above (NET_RAW/

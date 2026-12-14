@@ -274,3 +274,38 @@ check(standalone_worker.dig("containers", 0, "securityContext") ==
       "standalone AF_PACKET worker security context must match Helm")
 check(!standalone_worker["hostPID"] && !standalone_worker["volumes"],
       "standalone AF_PACKET worker must omit host PID and eBPF mounts")
+
+# Security-sensitive booleans must not use YAML/template truthiness.
+%w[full metadata].each do |profile|
+  [nil, "null", "true", "false"].each do |value|
+    options = ["--set", "worker.capture.profile=#{profile}"]
+    options += ["--set", "worker.capture.redactHeaders=#{value}"] if value
+    args = pod(chart(*options), "k8shark-worker").dig("containers", 0, "args")
+    check(args.include?("--redact-headers=false") == (value == "false"),
+          "redactHeaders #{value.inspect} must preserve the secure default for #{profile}")
+  end
+  [["--set-string", ""], ["--set", "0"], ["--set-string", "false"], ["--set-string", "true"]].each do |flag, value|
+    _, errors, status = render("--set", "worker.capture.profile=#{profile}", flag, "worker.capture.redactHeaders=#{value}")
+    check(!status.success? && errors.include?("worker.capture.redactHeaders must be a boolean or null"),
+          "redactHeaders #{value.inspect} must be rejected for #{profile}")
+  end
+end
+
+[false, true].each do |tls|
+  [nil, "null", "false", "true"].each do |value|
+    options = ["--set", "worker.tls.enabled=#{tls}"]
+    options += ["--set", "worker.tls.debugfs=#{value}"] if value
+    spec = pod(chart(*options), "k8shark-worker")
+    mounts = spec.dig("containers", 0, "volumeMounts") || []
+    volumes = spec["volumes"] || []
+    expected = tls && value == "true"
+    check(mounts.any? { |mount| mount["name"] == "debugfs" } == expected &&
+          volumes.any? { |volume| volume["name"] == "debugfs" } == expected,
+          "debugfs mount and volume must require TLS and explicit true (#{tls}, #{value.inspect})")
+  end
+  [["--set-string", "false"], ["--set-string", "true"], ["--set-string", ""], ["--set", "0"]].each do |flag, value|
+    _, errors, status = render("--set", "worker.tls.enabled=#{tls}", flag, "worker.tls.debugfs=#{value}")
+    check(!status.success? && errors.include?("worker.tls.debugfs must be a boolean or null"),
+          "debugfs #{value.inspect} must be rejected with TLS #{tls}")
+  end
+end
