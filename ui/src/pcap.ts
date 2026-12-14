@@ -14,6 +14,12 @@ import { rawBytes } from "./rawView";
 // packet — see ipv4Bytes.
 
 const LINKTYPE_ETHERNET = 1;
+const SNAPLEN = 65535;
+const IPV4_MAX_LENGTH = 65535;
+const ETHERNET_HEADER_LENGTH = 14;
+const IPV4_HEADER_LENGTH = 20;
+const TCP_HEADER_LENGTH = 20;
+const DATAGRAM_HEADER_LENGTH = 8; // UDP and ICMP echo
 const ETHERTYPE_IPV4 = 0x0800;
 const PROTO_ICMP = 1;
 const PROTO_TCP = 6;
@@ -42,7 +48,7 @@ function checksum16(bytes: Uint8Array): number {
     const lo = i + 1 < bytes.length ? bytes[i + 1] : 0;
     sum += (hi << 8) | lo;
   }
-  while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+  while (sum >>> 16) sum = (sum & 0xffff) + (sum >>> 16);
   return ~sum & 0xffff;
 }
 
@@ -84,7 +90,14 @@ function payloadBytes(entry: Entry, p: Payload | undefined): Uint8Array {
   // Encode first: the comparison must be byte-vs-byte, since a UTF-8 body is
   // longer in bytes than in JS string units.
   const body = p.body ? new TextEncoder().encode(p.body) : new Uint8Array(0);
-  if (raw.length > 0 && raw.length >= body.length) return raw;
+  if (raw.length > 0 && raw.length >= body.length) {
+    // Workers strip the TCP length word. Partial samples stay unframed.
+    if (entry.protocol === "dns" && protocolNumber(entry) === PROTO_TCP &&
+        !p.raw?.truncated && (!p.raw?.bytes || p.raw.bytes === raw.length) && raw.length <= 65535) {
+      return concatBytes([u16be(raw.length), raw]);
+    }
+    return raw;
+  }
   if (body.length > 0) return body;
   return p.summary ? new TextEncoder().encode(p.summary) : new Uint8Array(0);
 }
@@ -99,7 +112,7 @@ function ipv4Header(
   ttl: number,
   id: number
 ): Uint8Array {
-  const totalLen = 20 + payloadLen;
+  const totalLen = IPV4_HEADER_LENGTH + payloadLen;
   const header = concatBytes([
     new Uint8Array([0x45, 0x00]), // version/IHL, TOS
     u16be(totalLen),
@@ -181,7 +194,12 @@ function icmpSegment(isEcho: boolean, payload: Uint8Array): Uint8Array {
 
 function protocolNumber(entry: Entry): number {
   switch (entry.protocol) {
-    case "dns":
+    case "dns": {
+      const requestTransport = entry.request?.dns?.transport;
+      if (requestTransport === "tcp") return PROTO_TCP;
+      if (requestTransport === "udp") return PROTO_UDP;
+      return entry.response?.dns?.transport === "tcp" ? PROTO_TCP : PROTO_UDP;
+    }
     case "udp":
       return PROTO_UDP;
     case "icmp":
@@ -218,6 +236,11 @@ function buildFrame(
   const ethernet = concatBytes([dstMac, srcMac, u16be(ETHERTYPE_IPV4)]);
 
   const protocol = protocolNumber(entry);
+  const l4HeaderLength = protocol === PROTO_TCP ? TCP_HEADER_LENGTH : DATAGRAM_HEADER_LENGTH;
+  // Trim before building headers so lengths and checksums match the emitted bytes.
+  const maxPayload = Math.min(SNAPLEN - ETHERNET_HEADER_LENGTH, IPV4_MAX_LENGTH) -
+    IPV4_HEADER_LENGTH - l4HeaderLength;
+  payload = payload.subarray(0, maxPayload);
   const fromPort = forward ? entry.src.port : entry.dst.port;
   const toPort = forward ? entry.dst.port : entry.src.port;
 
@@ -229,7 +252,7 @@ function buildFrame(
     // request's payload length. Real per-direction seq/ack tracking isn't
     // available per-entry, so this is an approximation, not a real capture.
     const seq = forward ? seqBase : ackBase;
-    const ack = forward ? ackBase : seqBase + reqLen;
+    const ack = forward ? ackBase : seqBase + Math.min(reqLen, maxPayload);
     l4Segment = tcpSegment(fromIP, toIP, fromPort, toPort, seq, ack, entry.l4?.window ?? 64240, payload);
   } else if (protocol === PROTO_UDP) {
     l4Segment = udpSegment(fromIP, toIP, fromPort, toPort, payload);
@@ -248,7 +271,7 @@ function globalHeader(): Uint8Array {
     new Uint8Array([0xd4, 0xc3, 0xb2, 0xa1]), // magic, little-endian byte order
     new Uint8Array([2, 0, 4, 0]), // version 2.4
     new Uint8Array(8), // thiszone, sigfigs
-    new Uint8Array([0xff, 0xff, 0, 0]), // snaplen 65535 (LE)
+    new Uint8Array([SNAPLEN & 0xff, SNAPLEN >>> 8, 0, 0]), // snaplen (LE)
     new Uint8Array([LINKTYPE_ETHERNET, 0, 0, 0]),
   ]);
 }
