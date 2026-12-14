@@ -486,28 +486,9 @@ func buildFieldPredicate(field string, match func(actual string) bool) (Predicat
 	fieldLower := strings.ToLower(field)
 	if fieldLower == "policy.decision" {
 		return func(e *api.Entry) bool {
-			if e.Policy == nil {
-				return false
-			}
-			pv := e.Policy
-			var refs []api.PolicyRef
-			switch pv.Verdict {
-			case "FORWARDED":
-				refs = pv.AllowedBy
-			case "DROPPED":
-				refs = pv.DeniedBy
-				if len(refs) == 0 && pv.DropReason == "POLICY_DENIED" && match("implicit|"+defaultDenyKey) {
-					return true
-				}
-			case "AUDIT":
-				refs = append(append([]api.PolicyRef(nil), pv.AllowedBy...), pv.DeniedBy...)
-			}
-			for _, ref := range refs {
-				if match(policyCounterKey(ref)) {
-					return true
-				}
-			}
-			return false
+			matched := false
+			forEachPolicyDecision(e, func(value string) { matched = matched || match(value) })
+			return matched
 		}, nil
 	}
 	if fieldLower == "crossing.signal" {
@@ -953,6 +934,16 @@ func fieldGetter(field string) func(*api.Entry) string {
 				return e.Policy.Verdict
 			}
 			return ""
+		}
+	case "policy.decision":
+		return func(e *api.Entry) string {
+			first := ""
+			forEachPolicyDecision(e, func(value string) {
+				if first == "" {
+					first = value
+				}
+			})
+			return first
 		}
 	case "policy.name":
 		// The deciding policy as namespace/name (bare name when cluster-wide):

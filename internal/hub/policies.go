@@ -72,6 +72,32 @@ func newPolicyStats(r *resolver) *policyStats {
 
 func policyCounterKey(r api.PolicyRef) string { return r.Kind + "|" + r.Key() }
 
+// forEachPolicyDecision enumerates the policy keys credited for an entry.
+func forEachPolicyDecision(e *api.Entry, yield func(string)) {
+	if e.Policy == nil {
+		return
+	}
+	pv := e.Policy
+	var refs []api.PolicyRef
+	switch pv.Verdict {
+	case "FORWARDED":
+		refs = pv.AllowedBy
+	case "DROPPED":
+		refs = pv.DeniedBy
+		if len(refs) == 0 && pv.DropReason == "POLICY_DENIED" {
+			yield("implicit|" + defaultDenyKey)
+		}
+	case "AUDIT":
+		for _, ref := range pv.AllowedBy {
+			yield(policyCounterKey(ref))
+		}
+		refs = pv.DeniedBy
+	}
+	for _, ref := range refs {
+		yield(policyCounterKey(ref))
+	}
+}
+
 // observe credits one verdict to the policies that decided it.
 func (p *policyStats) observe(pv *api.PolicyVerdict, at time.Time) {
 	if p == nil || pv == nil {

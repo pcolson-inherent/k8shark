@@ -114,3 +114,44 @@ func TestPolicyRowsAttributeKindlessOnlyWhenUnique(t *testing.T) {
 		t.Fatal("matched another kind")
 	}
 }
+
+func TestPolicyDecisionObservedValues(t *testing.T) {
+	a := api.PolicyRef{Kind: "NetworkPolicy", Namespace: "shop", Name: "a"}
+	b := api.PolicyRef{Kind: "CiliumNetworkPolicy", Namespace: "shop", Name: "b"}
+	f := newFacetIndex()
+	entries := []*api.Entry{
+		{Policy: &api.PolicyVerdict{Verdict: "FORWARDED", AllowedBy: []api.PolicyRef{a, b, a}}},
+		{Policy: &api.PolicyVerdict{Verdict: "AUDIT", AllowedBy: []api.PolicyRef{b}, DeniedBy: []api.PolicyRef{a}}},
+		{Policy: &api.PolicyVerdict{Verdict: "DROPPED", DropReason: "POLICY_DENIED"}},
+		{},
+	}
+	for _, entry := range entries {
+		f.observe(entry)
+	}
+	values, tracked := f.values("policy.decision", "", 10)
+	if !tracked {
+		t.Fatal("policy.decision is not tracked")
+	}
+	counts := make(map[string]int64)
+	for _, value := range values {
+		counts[value.Value] = value.Count
+	}
+	for key, want := range map[string]int64{policyCounterKey(a): 2, policyCounterKey(b): 2, "implicit|(default deny)": 1} {
+		if counts[key] != want {
+			t.Errorf("%q count = %d, want %d", key, counts[key], want)
+		}
+	}
+	if len(counts) != 3 {
+		t.Fatalf("unexpected values: %v", counts)
+	}
+	get := fieldGetter("policy.decision")
+	if got := get(entries[0]); got != policyCounterKey(a) {
+		t.Errorf("getter = %q", got)
+	}
+	if got := get(entries[2]); got != "implicit|(default deny)" {
+		t.Errorf("implicit getter = %q", got)
+	}
+	if got := get(entries[3]); got != "" {
+		t.Errorf("empty getter = %q", got)
+	}
+}

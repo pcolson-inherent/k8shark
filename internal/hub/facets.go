@@ -98,7 +98,7 @@ var fieldCatalog = []FieldSpec{
 	// Cilium policy verdicts streamed from Hubble (protocol == cilium).
 	{Name: "policy.verdict", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
 		EnumValues: []string{"FORWARDED", "DROPPED", "AUDIT", "ERROR"}},
-	{Name: "policy.decision", Type: FieldTypeString, Operators: opsString},
+	{Name: "policy.decision", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "policy.name", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "policy.direction", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
 		EnumValues: []string{"ingress", "egress"}},
@@ -262,6 +262,7 @@ const (
 // name on every observed entry, since fieldGetter's switch would otherwise be
 // re-traversed (and a fresh closure allocated) ~45 times per entry ingested.
 type fieldCounter struct {
+	getAll func(*api.Entry, func(string))
 	get    func(*api.Entry) string
 	counts map[string]int64
 }
@@ -330,7 +331,7 @@ var facetGates = []facetGate{
 	{func(e *api.Entry) bool { return e.Request.Kafka != nil }, []string{"kafka.topic", "kafka.apikey", "kafka.groupId"}},
 	{func(e *api.Entry) bool { return e.Response.Kafka != nil }, []string{"kafka.errorCode"}},
 	{func(e *api.Entry) bool { return e.Policy != nil }, []string{
-		"policy.verdict", "policy.name", "policy.direction", "policy.dropReason", "policy.matchType",
+		"policy.verdict", "policy.decision", "policy.name", "policy.direction", "policy.dropReason", "policy.matchType",
 	}},
 	{func(e *api.Entry) bool { return e.L4 != nil }, []string{
 		"l4.ttl", "l4.mss", "l4.ipversion", "l4.ipflags", "l4.clienttcpflags", "l4.servertcpflags", "tls.sni",
@@ -386,7 +387,11 @@ func newFacetIndex() *facetIndex {
 		if get == nil {
 			continue // catalog/getter drift — never panic the ingest path
 		}
-		f.fields[spec.Name] = &fieldCounter{get: get, counts: map[string]int64{}}
+		counter := &fieldCounter{get: get, counts: map[string]int64{}}
+		if spec.Name == "policy.decision" {
+			counter.getAll = forEachPolicyDecision
+		}
+		f.fields[spec.Name] = counter
 	}
 
 	// Split the counters into the ingest-path views. A field named by a gate but
@@ -438,11 +443,20 @@ func (f *facetIndex) observe(e *api.Entry) {
 			continue
 		}
 		for _, fc := range g.counters {
-			v := fc.get(e)
-			if v == "" {
+			if fc.getAll != nil {
+				seen := make(map[string]bool)
+				fc.getAll(e, func(v string) {
+					if v != "" && !seen[v] {
+						seen[v] = true
+						fc.increment(v)
+					}
+				})
 				continue
 			}
-			fc.increment(v)
+			v := fc.get(e)
+			if v != "" {
+				fc.increment(v)
+			}
 		}
 	}
 	for name := range e.Request.Headers {
