@@ -168,6 +168,12 @@ type TLSInfo struct {
 // every consumer must read Data first and fall back to parsing Hex. See
 // pcapPayloadBytes (internal/hub/pcap.go) and payloadBytes (ui/src/pcap.ts) for
 // the two decoders that implement that order.
+//
+// Scope caveat (issue #177): for HTTP entries the streaming dissector's sample
+// is the *connection head*, not per-message bytes — every entry on a
+// keep-alive connection shares the same RawView, so a later entry's sample can
+// hold an earlier message's bytes. Consumers that must not mix messages (the
+// pcap exporters) therefore use message-local data only for HTTP.
 type RawView struct {
 	Data      []byte `json:"data,omitempty"`  // captured bytes, base64-encoded on the wire
 	Hex       string `json:"hex,omitempty"`   // legacy pre-rendered "0000  48 54 54 50 ...  HTTP..." block

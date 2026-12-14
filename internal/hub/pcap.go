@@ -37,7 +37,9 @@ var (
 // k8shark retains only bounded L7 payload bytes (RawView), never full frames,
 // so each entry becomes a *synthesized* request/response pair: real endpoints
 // and, when known, real L4 metadata (MACs, TTL, TCP seq/ack/window), but
-// reconstructed headers — not a wire capture. Ports it from the client-side
+// reconstructed headers — not a wire capture. HTTP entries synthesize their
+// payload from message-local bytes only — the raw sample is connection-scoped
+// (see pcapPayloadBytes). Ports it from the client-side
 // ui/src/pcap.ts synthesis. IPv6 entries are skipped (an IPv4 header can't
 // carry them) rather than emitted as malformed frames.
 func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
@@ -103,7 +105,7 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 // entry time and entry+elapsed respectively. A direction with no recoverable
 // bytes is skipped (ICMP is the exception — an empty echo is still a packet).
 func writeEntryPackets(pw *pcapgo.Writer, e *api.Entry, ipID *uint16) error {
-	reqBytes := pcapPayloadBytes(&e.Request)
+	reqBytes := pcapPayloadBytes(e, &e.Request)
 	if len(reqBytes) > 0 || e.Protocol == api.ProtocolICMP {
 		if frame, ok := buildFrame(e, true, reqBytes, 0, ipID); ok {
 			if err := writePcapPacket(pw, e.Timestamp, frame); err != nil {
@@ -111,7 +113,7 @@ func writeEntryPackets(pw *pcapgo.Writer, e *api.Entry, ipID *uint16) error {
 			}
 		}
 	}
-	respBytes := pcapPayloadBytes(&e.Response)
+	respBytes := pcapPayloadBytes(e, &e.Response)
 	if len(respBytes) > 0 {
 		ts := e.Timestamp
 		if e.ElapsedMs > 0 {
@@ -295,21 +297,32 @@ func parseIPv4(s string) net.IP {
 // whichever carries more bytes, else the one-line summary so an entry without
 // either still contributes readable content. Mirrors ui/src/pcap.ts
 // payloadBytes.
-func pcapPayloadBytes(p *api.Payload) []byte {
+//
+// HTTP entries never use RawView (issue #177): the worker's capReader records
+// the *connection head* of one direction, not per-message bytes, so every
+// entry on a keep-alive connection shares the same sample — for the second
+// and later requests it contains another message's bytes (plus any read-ahead
+// of the next one), and even the first entry's sample can run past its own
+// message. The exporter cannot tell a connection-scoped sample from a
+// message-local one, so HTTP exports use only message-local data (Body) or
+// the synthesized summary. Other protocols keep the raw-vs-body comparison.
+func pcapPayloadBytes(e *api.Entry, p *api.Payload) []byte {
 	if p == nil {
 		return nil
 	}
 	var raw []byte
-	switch {
-	case p.Raw == nil:
-	case len(p.Raw.Data) > 0:
-		// Current workers ship the bytes directly (base64 on the wire).
-		raw = p.Raw.Data
-	case p.Raw.Hex != "":
-		// Legacy path: a worker older than this hub pre-rendered the sample as
-		// a hexdump -C block, so decode it back. Kept for rolling upgrades and
-		// for replaying entries captured by an older build.
-		raw = parseHexDump(p.Raw.Hex)
+	if e == nil || e.Protocol != api.ProtocolHTTP {
+		switch {
+		case p.Raw == nil:
+		case len(p.Raw.Data) > 0:
+			// Current workers ship the bytes directly (base64 on the wire).
+			raw = p.Raw.Data
+		case p.Raw.Hex != "":
+			// Legacy path: a worker older than this hub pre-rendered the sample as
+			// a hexdump -C block, so decode it back. Kept for rolling upgrades and
+			// for replaying entries captured by an older build.
+			raw = parseHexDump(p.Raw.Hex)
+		}
 	}
 	// Raw and Body are capped independently (worker raw-capture cap vs. the
 	// body cap), so Raw can be a much SHORTER sample of the same exchange than

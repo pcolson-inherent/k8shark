@@ -10,8 +10,10 @@ import { rawBytes } from "./rawView";
 // TCP seq/ack/window/flags), but reconstructed headers, not a wire capture.
 // Payload bytes are recovered from the entry's RawView when present (see
 // rawView.ts, which handles both the current base64 form and the legacy
-// pre-rendered hexdump), falling back to the decoded body/summary text. IPv6
-// entries are skipped (not emitted) rather than writing a malformed IPv4
+// pre-rendered hexdump), falling back to the decoded body/summary text. HTTP
+// entries are the exception: their raw sample is connection-scoped, so their
+// payload comes from message-local body/summary only (see payloadBytes).
+// IPv6 entries are skipped (not emitted) rather than writing a malformed IPv4
 // packet — see ipv4Bytes.
 
 const LINKTYPE_ETHERNET = 1;
@@ -85,9 +87,18 @@ function ipv4Bytes(ip: string): Uint8Array | null {
 // protocols, so at equal length raw is the more faithful source. Only lengths
 // are compared — the two views are never merged, since they don't necessarily
 // cover the same bytes. Mirrors hub pcapPayloadBytes.
-function payloadBytes(p: Payload | undefined): Uint8Array {
+//
+// HTTP entries never use the RawView (issue #177): the worker's capReader
+// records the *connection head* of one direction, not per-message bytes, so
+// every entry on a keep-alive connection shares the same sample — for the
+// second and later requests it contains another message's bytes (plus any
+// read-ahead of the next one), and even the first entry's sample can run past
+// its own message. The exporter cannot tell a connection-scoped sample from a
+// message-local one, so HTTP exports use only message-local data (body) or
+// the synthesized summary. Other protocols keep the raw-vs-body comparison.
+function payloadBytes(entry: Entry, p: Payload | undefined): Uint8Array {
   if (!p) return new Uint8Array(0);
-  const raw = rawBytes(p.raw);
+  const raw = entry.protocol === "http" ? new Uint8Array(0) : rawBytes(p.raw);
   // Encode first: the comparison must be byte-vs-byte, since a UTF-8 body is
   // longer in bytes than in JS string units.
   const body = p.body ? new TextEncoder().encode(p.body) : new Uint8Array(0);
@@ -280,7 +291,7 @@ export function entriesToPcap(entries: Entry[]): Uint8Array {
     const baseMs = Date.parse(entry.timestamp);
     if (Number.isNaN(baseMs)) continue;
 
-    const reqBytes = payloadBytes(entry.request);
+    const reqBytes = payloadBytes(entry, entry.request);
     if (reqBytes.length > 0 || entry.protocol === "icmp") {
       const frame = buildFrame(entry, "req", reqBytes, ++packetId, reqBytes.length);
       if (frame) {
@@ -290,7 +301,7 @@ export function entriesToPcap(entries: Entry[]): Uint8Array {
       }
     }
 
-    const respBytes = payloadBytes(entry.response);
+    const respBytes = payloadBytes(entry, entry.response);
     if (respBytes.length > 0) {
       const frame = buildFrame(entry, "resp", respBytes, ++packetId, reqBytes.length);
       if (frame) {
