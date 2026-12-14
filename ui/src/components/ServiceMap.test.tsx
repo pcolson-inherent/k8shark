@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ServiceMap } from "./ServiceMap";
 import type { Entry } from "../types";
@@ -140,6 +140,55 @@ describe("ServiceMap", () => {
     const selfCall = (id: string) => entry({ id, src: self, dst: self });
     render(<ServiceMap entries={[selfCall("a"), selfCall("b"), selfCall("c")]} />);
     expect(screen.getByText("×3")).toBeInTheDocument();
+  });
+
+  it("averages only measured latency while retaining calls and errors", () => {
+    const { container, rerender } = render(<ServiceMap entries={[
+      entry({ id: "timed", elapsedMs: 100 }),
+      entry({ id: "open", elapsedMs: 0, response: { http: { bodyState: "open" } }, status: "error" }),
+      entry({ id: "unpaired", pairing: "unpaired-request" }),
+      entry({ id: "unknown", latencyUnknown: true }),
+    ]} />);
+    const hoverEdge = () => fireEvent.mouseEnter(container.querySelector('line[stroke="transparent"]')!);
+    hoverEdge();
+    expect(container.querySelector(".map-tooltip")).toHaveTextContent("calls4");
+    expect(container.querySelector(".map-tooltip")).toHaveTextContent("avg latency100 ms");
+    expect(container.querySelector(".map-tooltip")).toHaveTextContent("errors1");
+    rerender(<ServiceMap filter="zero" entries={[entry({ id: "zero", elapsedMs: 0 }), entry({ id: "hundred", elapsedMs: 100 })]} />);
+    hoverEdge();
+    expect(container.querySelector(".map-tooltip")).toHaveTextContent("avg latency50 ms");
+    rerender(<ServiceMap filter="none" entries={[entry({ id: "missing", latencyUnknown: true })]} />);
+    hoverEdge();
+    expect(container.querySelector(".map-tooltip")).toHaveTextContent("avg latency—");
+  });
+
+  it("shows server p95 for focused edges", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({
+      edges: [{ src: "shop/frontend", dst: "shop/backend", count: 2, errors: 0, p95Ms: 125 }],
+      totalEdges: 1, truncated: false,
+    })));
+    const { container } = render(<ServiceMap entries={[]} focus="shop/frontend" />);
+    await screen.findByText("Showing 1 of 1 edges.");
+    fireEvent.mouseEnter(container.querySelector('line[stroke="transparent"]')!);
+    expect(container.querySelector(".map-tooltip")).toHaveTextContent("p95 latency125 ms");
+  });
+
+  it("removes stale nodes immediately on filter change and clear", () => {
+    vi.useFakeTimers();
+    try {
+      const onFocus = vi.fn();
+      const first = [entry({ id: "a" })];
+      const replacement = [entry({ id: "b", src: { ip: "10.0.0.9", port: 5, name: "cache", namespace: "shop" } })];
+      const { rerender } = render(<ServiceMap entries={first} filter="a" onFocus={onFocus} />);
+      rerender(<ServiceMap entries={replacement} filter="b" onFocus={onFocus} />);
+      expect(screen.queryByRole("button", { name: /frontend\.shop/i })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /cache\.shop/i })).toBeInTheDocument();
+      rerender(<ServiceMap entries={[]} filter="b" onFocus={onFocus} />);
+      expect(screen.queryByRole("button", { name: /cache\.shop/i })).not.toBeInTheDocument();
+      expect(onFocus).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("switches the entry window via the toolbar buttons", async () => {

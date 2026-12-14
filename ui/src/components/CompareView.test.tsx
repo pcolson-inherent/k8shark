@@ -54,6 +54,16 @@ describe("CompareView", () => {
     expect(diffRows[0]!.textContent).toContain("99 ms");
   });
 
+  it.each([
+    { response: { http: { bodyState: "open" as const } } },
+    { pairing: "unpaired-response" as const },
+    { latencyUnknown: true },
+  ])("shows unavailable timing while preserving measured zero", (overrides) => {
+    const { container } = renderCompare(entry({ id: "missing", elapsedMs: 0, ...overrides }), entry({ id: "zero", elapsedMs: 0 }));
+    const latency = container.querySelectorAll("tbody tr")[2]!;
+    expect(Array.from(latency.querySelectorAll("td")).map((cell) => cell.textContent)).toEqual(["latency", "—", "0 ms"]);
+  });
+
   it("diffs the response bodies line by line", () => {
     const { container } = renderCompare(a, b);
     expect(screen.getByText("response body diff")).toBeInTheDocument();
