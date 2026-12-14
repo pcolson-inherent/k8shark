@@ -1,7 +1,10 @@
 package hub
 
 import (
+	"cmp"
 	"encoding/json"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +21,7 @@ type store struct {
 	capacity      int
 	next          int // write cursor into buf
 	live          int
+	orderedSuffix int // slots since the last Seq inversion, or zero when ordered
 	byteBudget    int64
 	retainedBytes int64
 
@@ -113,13 +117,6 @@ func (s *store) add(e *api.Entry) []byte {
 	// (~2.4us of 3.3us), and this lock is the funnel every worker
 	// connection's ingest goroutine passes through. The entry isn't published
 	// anywhere until the Lock() below, so no reader can observe it half-built.
-	//
-	// The one thing this gives up is that Seq order and ring order are no
-	// longer assigned atomically together: two concurrent adds can take seq
-	// N and N+1 and then land in the ring in the opposite order. Nothing
-	// depends on the two agreeing — recentBeforeSeq compares Seq per entry
-	// rather than trusting position, and the ring has only ever been in
-	// *arrival* order, which already only approximates capture time.
 	e.Seq = s.total.Add(1)
 	raw, _ := json.Marshal(e)
 
@@ -132,6 +129,15 @@ func (s *store) add(e *api.Entry) []byte {
 		s.mu.Unlock()
 		s.facets.observe(e)
 		return raw
+	}
+
+	// Track the most recent adjacent inversion. Both ends of any older
+	// inversion leave the ring before the older end of this one does.
+	if s.orderedSuffix > 0 {
+		s.orderedSuffix++
+	}
+	if s.live > 0 && s.buf[s.slotFromNewest(0)].Seq > e.Seq {
+		s.orderedSuffix = 1
 	}
 
 	// Invariant: the slot index is chosen and *both* mirrors (buf and raw) are
@@ -191,7 +197,8 @@ func (s *store) countEntry(e *api.Entry) {
 	}
 }
 
-// enforceByteBudget evicts oldest entries first. Caller holds s.mu.
+// enforceByteBudget evicts oldest entries first and clears the inversion marker
+// when its older slot has been evicted. Caller holds s.mu.
 func (s *store) enforceByteBudget() {
 	for s.retainedBytes > s.byteBudget && s.live > 0 {
 		oldest := (s.next - s.live + s.capacity) % s.capacity
@@ -205,6 +212,9 @@ func (s *store) enforceByteBudget() {
 		s.buf[oldest] = nil
 		s.raw[oldest] = nil
 		s.live--
+	}
+	if s.orderedSuffix >= s.live {
+		s.orderedSuffix = 0
 	}
 }
 
@@ -309,7 +319,7 @@ func (s *store) liveLen() int {
 }
 
 // snapshotEntries copies up to depth of the live ring's entry pointers,
-// newest first, under RLock.
+// newest sequence first. The copy is taken under RLock.
 //
 // Callers evaluate their match predicate on the returned slice *after* the
 // lock is released. That is safe because an entry is immutable once add() has
@@ -320,44 +330,92 @@ func (s *store) liveLen() int {
 // of garbage, copying the same number of pointers costs tens of microseconds,
 // and only the copy needs to hold the lock every ingest goroutine contends on.
 func (s *store) snapshotEntries(depth int) []*api.Entry {
+	return s.snapshotEntryPage(depth, nil)
+}
+
+func (s *store) snapshotEntryPage(depth int, beforeSeq *int64) []*api.Entry {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	n := min(depth, s.liveLen())
-	if n < 0 {
-		n = 0
-	}
-	out := make([]*api.Entry, 0, n)
-	for i := 0; i < n; i++ {
-		if e := s.buf[(s.next-1-i+s.capacity)%s.capacity]; e != nil {
+	start, end, inverted := s.snapshotRange(depth, beforeSeq)
+	out := make([]*api.Entry, 0, end-start)
+	for i := start; i < end; i++ {
+		e := s.buf[s.slotFromNewest(i)]
+		if !inverted || beforeSeq == nil || e.Seq < *beforeSeq {
 			out = append(out, e)
 		}
+	}
+	s.mu.RUnlock()
+	if inverted {
+		slices.SortFunc(out, func(a, b *api.Entry) int { return cmp.Compare(b.Seq, a.Seq) })
+		out = out[:min(len(out), depth)]
 	}
 	return out
 }
 
 // snapshotRaw is snapshotEntries plus each entry's cached JSON, as parallel
-// slices. Slots whose JSON is missing (a marshal failure in add) are skipped
-// entirely so the two slices always line up. See add's invariant for why an
-// entry and the raw bytes taken from the same slot always belong together.
+// slices. Slots whose JSON is missing (a marshal failure in add) are skipped.
 func (s *store) snapshotRaw(depth int) ([]*api.Entry, [][]byte) {
+	return s.snapshotRawPage(depth, nil)
+}
+
+func (s *store) snapshotRawPage(depth int, beforeSeq *int64) ([]*api.Entry, [][]byte) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	n := min(depth, s.liveLen())
-	if n < 0 {
-		n = 0
+	start, end, inverted := s.snapshotRange(depth, beforeSeq)
+	page := rawSnapshot{
+		entries: make([]*api.Entry, 0, end-start),
+		raws:    make([][]byte, 0, end-start),
 	}
-	entries := make([]*api.Entry, 0, n)
-	raws := make([][]byte, 0, n)
-	for i := 0; i < n; i++ {
-		idx := (s.next - 1 - i + s.capacity) % s.capacity
-		e, r := s.buf[idx], s.raw[idx]
-		if e == nil || r == nil {
-			continue
+	for i := start; i < end; i++ {
+		idx := s.slotFromNewest(i)
+		e, raw := s.buf[idx], s.raw[idx]
+		if raw == nil && !inverted && end < s.live {
+			end++
 		}
-		entries = append(entries, e)
-		raws = append(raws, r)
+		if raw != nil && (!inverted || beforeSeq == nil || e.Seq < *beforeSeq) {
+			page.entries = append(page.entries, e)
+			page.raws = append(page.raws, raw)
+		}
 	}
-	return entries, raws
+	s.mu.RUnlock()
+	if inverted {
+		sort.Sort(page)
+		n := min(page.Len(), depth)
+		page.entries, page.raws = page.entries[:n], page.raws[:n]
+	}
+	return page.entries, page.raws
+}
+
+type rawSnapshot struct {
+	entries []*api.Entry
+	raws    [][]byte
+}
+
+func (p rawSnapshot) Len() int           { return len(p.entries) }
+func (p rawSnapshot) Less(i, j int) bool { return p.entries[i].Seq > p.entries[j].Seq }
+func (p rawSnapshot) Swap(i, j int) {
+	p.entries[i], p.entries[j] = p.entries[j], p.entries[i]
+	p.raws[i], p.raws[j] = p.raws[j], p.raws[i]
+}
+
+// snapshotRange selects offsets from the newest slot. An inverted ring needs
+// a full scan and sorts the copied candidates off-lock before truncating.
+// Caller holds at least RLock.
+func (s *store) snapshotRange(depth int, beforeSeq *int64) (start, end int, inverted bool) {
+	if depth <= 0 {
+		return 0, 0, false
+	}
+	if s.orderedSuffix > 0 {
+		return 0, s.live, true
+	}
+	if beforeSeq != nil {
+		start = sort.Search(s.live, func(i int) bool {
+			return s.buf[s.slotFromNewest(i)].Seq < *beforeSeq
+		})
+	}
+	return start, start + min(depth, s.live-start), false
+}
+
+func (s *store) slotFromNewest(offset int) int {
+	return (s.next - 1 - offset + s.capacity) % s.capacity
 }
 
 // scanDepth is how far into the ring a limit-bounded query has to look: with
@@ -373,37 +431,19 @@ func (s *store) scanDepth(limit int, match func(*api.Entry) bool) int {
 // page walks a newest-first snapshot and returns the indices of up to limit
 // entries that satisfy the query.
 //
-// Whether each cursor applies is carried by its own bool rather than inferred
-// from the value being non-zero, because for both cursors the zero value is a
-// *legal* cursor, not an absent one: before_seq=0 means "everything strictly
-// older than seq 0", i.e. nothing (Seq is 1-indexed — see add), and before=""
-// means "older than an anchor that isn't in the ring", i.e. also nothing. An
-// `if beforeSeq != 0` style guard silently turns both of those into "no
-// constraint at all" and hands the caller the newest full page instead — which
-// makes a client paging backwards past the start of the buffer wrap to the head
-// and loop forever. useAnchor/useSeq keep the sentinel out of the value space
-// so that inversion cannot come back.
-//
-// When useAnchor is set, everything up to and including anchorID is skipped
-// (and nothing is yielded when it isn't present — see recentBefore); when
-// useSeq is set, only entries with a strictly smaller Seq than beforeSeq are
-// kept; match, when non-nil, is the IFL predicate, evaluated here — off the
-// store lock — for the reason given on snapshotEntries.
-//
+// A non-nil anchor skips everything through the first entry with that ID.
+// The page is empty when the anchor is absent. Predicates run off-lock.
 // Indices (rather than entries) are returned so the struct-returning and
 // cached-JSON variants of each query share one implementation and can never
 // disagree about what a page contains.
-func page(entries []*api.Entry, useAnchor bool, anchorID string, useSeq bool, beforeSeq int64, limit int, match func(*api.Entry) bool) []int {
+func page(entries []*api.Entry, anchorID *string, limit int, match func(*api.Entry) bool) []int {
 	out := make([]int, 0, min(limit, resultPrealloc))
-	skipping := useAnchor
+	skipping := anchorID != nil
 	for i, e := range entries {
 		if skipping {
-			if e.ID == anchorID {
+			if e.ID == *anchorID {
 				skipping = false
 			}
-			continue
-		}
-		if useSeq && e.Seq >= beforeSeq {
 			continue
 		}
 		if match != nil && !match(e) {
@@ -442,7 +482,7 @@ func (s *store) recent(limit int, match func(*api.Entry) bool) []*api.Entry {
 	if match == nil {
 		return cand // the snapshot is already capped at limit
 	}
-	return pick(cand, page(cand, false, "", false, 0, limit, match))
+	return pick(cand, page(cand, nil, limit, match))
 }
 
 // recentRaw returns the cached JSON of up to limit of the most recent entries
@@ -453,7 +493,7 @@ func (s *store) recentRaw(limit int, match func(*api.Entry) bool) [][]byte {
 	if match == nil {
 		return raws // the snapshot is already capped at limit
 	}
-	return pickRaw(raws, page(entries, false, "", false, 0, limit, match))
+	return pickRaw(raws, page(entries, nil, limit, match))
 }
 
 // recentBefore returns up to limit entries strictly older than beforeID,
@@ -466,13 +506,13 @@ func (s *store) recentRaw(limit int, match func(*api.Entry) bool) [][]byte {
 // can sit anywhere in the ring, and only the entries behind it count.
 func (s *store) recentBefore(beforeID string, limit int, match func(*api.Entry) bool) []*api.Entry {
 	cand := s.snapshotEntries(s.capacity)
-	return pick(cand, page(cand, true, beforeID, false, 0, limit, match))
+	return pick(cand, page(cand, &beforeID, limit, match))
 }
 
 // recentBeforeRaw is recentBefore returning the entries' cached JSON.
 func (s *store) recentBeforeRaw(beforeID string, limit int, match func(*api.Entry) bool) [][]byte {
 	entries, raws := s.snapshotRaw(s.capacity)
-	return pickRaw(raws, page(entries, true, beforeID, false, 0, limit, match))
+	return pickRaw(raws, page(entries, &beforeID, limit, match))
 }
 
 // recentBeforeSeq returns up to limit entries with Seq strictly less than
@@ -485,16 +525,21 @@ func (s *store) recentBeforeRaw(beforeID string, limit int, match func(*api.Entr
 //
 // Seq is 1-indexed, so beforeSeq <= 1 legitimately matches nothing — that is
 // how a client paging backwards learns it has reached the start of the stream.
-// See page for why that is expressed with a flag instead of a zero sentinel.
 func (s *store) recentBeforeSeq(beforeSeq int64, limit int, match func(*api.Entry) bool) []*api.Entry {
-	cand := s.snapshotEntries(s.capacity)
-	return pick(cand, page(cand, false, "", true, beforeSeq, limit, match))
+	cand := s.snapshotEntryPage(s.scanDepth(limit, match), &beforeSeq)
+	if match == nil {
+		return cand
+	}
+	return pick(cand, page(cand, nil, limit, match))
 }
 
 // recentBeforeSeqRaw is recentBeforeSeq returning the entries' cached JSON.
 func (s *store) recentBeforeSeqRaw(beforeSeq int64, limit int, match func(*api.Entry) bool) [][]byte {
-	entries, raws := s.snapshotRaw(s.capacity)
-	return pickRaw(raws, page(entries, false, "", true, beforeSeq, limit, match))
+	entries, raws := s.snapshotRawPage(s.scanDepth(limit, match), &beforeSeq)
+	if match == nil {
+		return raws
+	}
+	return pickRaw(raws, page(entries, nil, limit, match))
 }
 
 // get returns the entry with the given id, or nil. O(1) via the byID index.

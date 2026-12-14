@@ -1161,11 +1161,8 @@ type frontClient struct {
 	mu   sync.RWMutex
 	pred Predicate
 	// filterKey identifies pred for the purpose of sharing one assembled
-	// batch frame between clients (see flushBroadcast). It is derived from the
-	// filter *source*, never from the Predicate value: CompileFilter("")
-	// returns a non-nil always-true closure, so "no filter" can't be detected
-	// with a nil check, and two closures compiled from the same source are
-	// never comparable as values.
+	// batch frame between clients (see flushBroadcast). Closures cannot be
+	// compared, so the key is derived from the filter source.
 	//
 	// The empty string is reserved for "unknown" — a frontClient built without
 	// going through handleFront/frontReader, i.e. a test — and is never
@@ -1192,6 +1189,14 @@ func filterKeySource(filter string) string { return "f:" + filter }
 // those clients pool only with each other.
 const filterKeyReject = "!reject"
 
+// compileFrontFilter lets an empty filter use the store's bounded replay path.
+func compileFrontFilter(source string) (Predicate, error) {
+	if strings.TrimSpace(source) == "" {
+		return nil, nil
+	}
+	return CompileFilter(source)
+}
+
 func (s *Server) handleFront(w http.ResponseWriter, r *http.Request) {
 	const maxFrontClients = 64
 	if s.frontSlots.Add(1) > maxFrontClients {
@@ -1217,7 +1222,7 @@ func (s *Server) handleFront(w http.ResponseWriter, r *http.Request) {
 		return conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 	})
 
-	pred, filterErr := CompileFilter(r.URL.Query().Get("filter"))
+	pred, filterErr := compileFrontFilter(r.URL.Query().Get("filter"))
 	if filterErr != nil {
 		// A bad ?filter= must not fall back to nil (which matches everything and
 		// replays the whole firehose); match nothing until the client sends a
@@ -1310,7 +1315,7 @@ func (s *Server) frontReader(ctx context.Context, c *frontClient) {
 				}
 			}
 			nextFilter = time.Now().Add(250 * time.Millisecond)
-			pred, err := CompileFilter(env.Filter)
+			pred, err := compileFrontFilter(env.Filter)
 			if err != nil {
 				if b, merr := json.Marshal(api.Envelope{Type: api.MsgFilterError, Error: err.Error()}); merr == nil {
 					c.trySend(b)
@@ -1825,12 +1830,17 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Preserve the bounded store path when there is no history predicate.
+	q := r.URL.Query()
+	if strings.TrimSpace(q.Get("filter")) == "" && q.Get("since") == "" && q.Get("until") == "" {
+		pred = nil
+	}
 	// before_seq is the robust pagination anchor (see recentBeforeSeq): unlike
 	// before (an entry ID that must still be present in the ring to locate
 	// the starting point), it keeps working once the anchoring entry itself
 	// has aged out, since it's a plain numeric comparison. Preferred over
 	// before when both are given.
-	if beforeSeq := r.URL.Query().Get("before_seq"); beforeSeq != "" {
+	if beforeSeq := q.Get("before_seq"); beforeSeq != "" {
 		n, err := strconv.ParseInt(beforeSeq, 10, 64)
 		if err != nil {
 			http.Error(w, "invalid before_seq: "+err.Error(), http.StatusBadRequest)
@@ -1839,7 +1849,7 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 		writeJSONArray(w, s.store.recentBeforeSeqRaw(n, limit, pred))
 		return
 	}
-	if before := r.URL.Query().Get("before"); before != "" {
+	if before := q.Get("before"); before != "" {
 		writeJSONArray(w, s.store.recentBeforeRaw(before, limit, pred))
 		return
 	}
