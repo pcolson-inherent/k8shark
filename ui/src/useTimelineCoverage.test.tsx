@@ -61,3 +61,48 @@ it("aborts pending coverage on scope change, close and unmount", async () => {
   await act(() => vi.advanceTimersByTimeAsync(10_000));
   expect(requests).toHaveLength(3);
 });
+
+it.each(["headers", "body"])("times out stalled coverage %s, recovers and ignores late results", async (stage) => {
+  vi.useFakeTimers();
+  let finish!: (value: Response) => void;
+  let finishBody!: (value: unknown) => void;
+  const stalled = stage === "headers"
+    ? new Promise<Response>((resolve) => { finish = resolve; })
+    : Promise.resolve({ ok: true, json: () => new Promise((resolve) => { finishBody = resolve; }) } as Response);
+  const request = vi.fn()
+    .mockResolvedValueOnce(Response.json(report))
+    .mockReturnValueOnce(stalled)
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValue(Response.json(report));
+  vi.stubGlobal("fetch", request);
+  const { result } = renderHook(() => useTimelineCoverage(since, until));
+  await act(async () => {});
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+  const signal = request.mock.calls[1][1].signal as AbortSignal;
+  await act(() => vi.advanceTimersByTimeAsync(31_000));
+  expect(signal.aborted).toBe(true);
+  expect(result.current).toEqual({ kind: "error" });
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+  expect(result.current).toEqual({ kind: "unconfigured" });
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+  expect(result.current).toEqual({ kind: "loaded", report });
+  await act(async () => {
+    if (stage === "headers") finish(Response.json({ series: [{ source: "obsolete" }] }));
+    else finishBody({ series: [{ source: "obsolete" }] });
+  });
+  expect(result.current).toEqual({ kind: "loaded", report });
+});
+
+it("reports an initial timeout and cancels a retry on unmount", async () => {
+  vi.useFakeTimers();
+  const request = vi.fn((_url: string, _options: { signal: AbortSignal }) => new Promise<Response>(() => {}));
+  vi.stubGlobal("fetch", request);
+  const { result, unmount } = renderHook(() => useTimelineCoverage(since, until));
+  await act(() => vi.advanceTimersByTimeAsync(31_000));
+  expect(result.current).toEqual({ kind: "error" });
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+  expect(request.mock.calls.length).toBeGreaterThanOrEqual(2);
+  const signal = (request.mock.calls[request.mock.calls.length - 1] as unknown as [string, { signal: AbortSignal }])[1].signal;
+  unmount();
+  expect(signal.aborted).toBe(true);
+});

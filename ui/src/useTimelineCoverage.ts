@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { boundedRequest } from "./boundedRequest";
 import type { HistoricalRange } from "./query";
 import { NS_PER_MINUTE, timestampNs } from "./timelineTime";
 
@@ -40,32 +41,36 @@ export function useTimelineCoverage(since: string | undefined, until?: string) {
 
   useEffect(() => {
     if (!since) return;
-    const controller = new AbortController();
-    let pending = false;
+    let active: ReturnType<typeof boundedRequest<CoverageResult>> | undefined;
+    let cancelled = false;
 
     const load = async () => {
-      if (pending) return;
-      pending = true;
-      let result: CoverageResult;
-      try {
+      if (active) return;
+      const attempt = boundedRequest<CoverageResult>(async (signal) => {
         const query = new URLSearchParams({ since });
         if (until) query.set("until", until);
-        const response = await fetch(`/api/coverage?${query}`, { signal: controller.signal });
-        if (response.ok) result = { kind: "loaded", report: await response.json() };
-        else result = { kind: response.status === 503 ? "unconfigured" : "error" };
+        const response = await fetch(`/api/coverage?${query}`, { signal });
+        if (response.ok) return { kind: "loaded", report: await response.json() };
+        return { kind: response.status === 503 ? "unconfigured" : "error" };
+      }, 31_000);
+      active = attempt;
+      let result: CoverageResult;
+      try {
+        result = await attempt.promise;
       } catch {
         result = { kind: "error" };
       } finally {
-        pending = false;
+        if (active === attempt) active = undefined;
       }
-      if (!controller.signal.aborted) setSnapshot({ since, until, result });
+      if (!cancelled) setSnapshot({ since, until, result });
     };
 
     void load();
     const id = setInterval(load, 10_000);
     return () => {
       clearInterval(id);
-      controller.abort();
+      cancelled = true;
+      active?.cancel();
     };
   }, [since, until]);
 
