@@ -97,3 +97,60 @@ func TestDNSRecordTTLPresenceJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestDNSTXTWireBoundariesWithoutRaw(t *testing.T) {
+	// DNS response with six TXT RRs. Each RDATA contains length-prefixed strings.
+	wire := []byte{0, 7, 0x81, 0x80, 0, 0, 0, 6, 0, 0, 0, 0}
+	for _, rdata := range [][]byte{
+		{2, 'a', 'b', 2, 'c', 'd'},
+		{5, 'a', 'b', ' ', 'c', 'd'},
+		{0},
+		{1, 'a', 0, 1, 'b'},
+		{3, '"', '\\', 'x'},
+		{3, 0, 0xff, 'a'},
+	} {
+		wire = append(wire, 0, 0, 16, 0, 1, 0, 0, 0, 1, 0, byte(len(rdata)))
+		wire = append(wire, rdata...)
+	}
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	p.rawCap = -1
+	ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: net.IPv4(10, 0, 0, 2), DstIP: net.IPv4(10, 0, 0, 1)}
+	udp := &layers.UDP{SrcPort: 53, DstPort: 50000}
+	if err := udp.SetNetworkLayerForChecksum(ip); err != nil {
+		t.Fatal(err)
+	}
+	buf := gopacket.NewSerializeBuffer()
+	if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, ip, udp, gopacket.Payload(wire)); err != nil {
+		t.Fatal(err)
+	}
+	p.route(nil, gopacket.NewPacket(buf.Bytes(), layers.LayerTypeIPv4, gopacket.Default))
+	entries := drain(s)
+	if len(entries) != 1 {
+		t.Fatalf("got %d entries", len(entries))
+	}
+	if entries[0].Response.Raw != nil {
+		t.Fatal("raw capture was not disabled")
+	}
+	data, err := json.Marshal(entries[0].Response.DNS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Answers []struct {
+			Data string `json:"data"`
+		} `json:"answers"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{`"ab" "cd"`, `ab cd`, `""`, `"a" "" "b"`, `"\"\\x"`, `"\x00\xffa"`}
+	if len(result.Answers) != len(want) {
+		t.Fatalf("answers: %s", data)
+	}
+	for i, value := range want {
+		if result.Answers[i].Data != value {
+			t.Errorf("answer %d: %q, want %q", i, result.Answers[i].Data, value)
+		}
+	}
+}

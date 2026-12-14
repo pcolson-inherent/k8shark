@@ -2259,14 +2259,46 @@ func dnsRecordData(rr layers.DNSResourceRecord) string {
 	case len(rr.PTR) > 0:
 		return string(rr.PTR)
 	case len(rr.TXTs) > 0:
-		parts := make([]string, len(rr.TXTs))
-		for i, t := range rr.TXTs {
-			parts[i] = string(t)
-		}
-		return strings.Join(parts, " ")
+		return dnsTXTData(rr.TXTs)
 	default:
 		return ""
 	}
+}
+
+// dnsTXTData leaves simple single strings readable. Other values use quoted
+// chunks with byte escapes, preserving boundaries and arbitrary wire bytes.
+func dnsTXTData(chunks [][]byte) string {
+	if len(chunks) == 1 && len(chunks[0]) > 0 {
+		safe := true
+		for _, b := range chunks[0] {
+			if b < 0x20 || b > 0x7e || b == '"' || b == '\\' {
+				safe = false
+				break
+			}
+		}
+		if safe {
+			return string(chunks[0])
+		}
+	}
+	parts := make([]string, len(chunks))
+	for i, chunk := range chunks {
+		var b strings.Builder
+		b.WriteByte('"')
+		for _, c := range chunk {
+			switch {
+			case c == '"' || c == '\\':
+				b.WriteByte('\\')
+				b.WriteByte(c)
+			case c < 0x20 || c > 0x7e:
+				fmt.Fprintf(&b, "\\x%02x", c)
+			default:
+				b.WriteByte(c)
+			}
+		}
+		b.WriteByte('"')
+		parts[i] = b.String()
+	}
+	return strings.Join(parts, " ")
 }
 
 func dnsTarget(name []byte) string {
