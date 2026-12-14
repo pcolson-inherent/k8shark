@@ -17,8 +17,26 @@ type packetReadFunc func() ([]byte, gopacket.CaptureInfo, error)
 
 func (read packetReadFunc) ReadPacketData() ([]byte, gopacket.CaptureInfo, error) { return read() }
 
+func liveTCPFrame(t *testing.T) []byte {
+	t.Helper()
+	eth := &layers.Ethernet{
+		SrcMAC: []byte{2, 0, 0, 0, 0, 1}, DstMAC: []byte{2, 0, 0, 0, 0, 2},
+		EthernetType: layers.EthernetTypeIPv4,
+	}
+	ip := &layers.IPv4{
+		Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP,
+		SrcIP: []byte{10, 0, 0, 1}, DstIP: []byte{10, 0, 0, 2},
+	}
+	tcp := &layers.TCP{SrcPort: 49152, DstPort: 22, SYN: true}
+	buf := gopacket.NewSerializeBuffer()
+	if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true}, eth, ip, tcp); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
 func TestStreamLivePacketsHandlesPollErrors(t *testing.T) {
-	frame := ipv4Frame(protoTCP, 0, tcpSeg(49152, 80))
+	frame := liveTCPFrame(t)
 	reads := 0
 	src := gopacket.NewPacketSource(packetReadFunc(func() ([]byte, gopacket.CaptureInfo, error) {
 		reads++
@@ -46,7 +64,7 @@ func TestStreamLivePacketsHandlesPollErrors(t *testing.T) {
 
 func TestStreamLivePacketsStopsWithBackpressure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		frame := ipv4Frame(protoTCP, 0, tcpSeg(49152, 80))
+		frame := liveTCPFrame(t)
 		src := gopacket.NewPacketSource(packetReadFunc(func() ([]byte, gopacket.CaptureInfo, error) {
 			return frame, gopacket.CaptureInfo{Length: len(frame), CaptureLength: len(frame)}, nil
 		}), layers.LayerTypeEthernet)
@@ -66,7 +84,7 @@ func TestStreamLivePacketsStopsWithBackpressure(t *testing.T) {
 }
 
 func TestStreamLivePacketsAdmitsBeforeHandoff(t *testing.T) {
-	frame := ipv4Frame(protoTCP, 0, tcpSeg(49152, 80))
+	frame := liveTCPFrame(t)
 	start := time.Unix(1, 0)
 	reads := 0
 	src := gopacket.NewPacketSource(packetReadFunc(func() ([]byte, gopacket.CaptureInfo, error) {

@@ -75,12 +75,14 @@ jobs:
       - name: Deploy an HTTP traffic target + generator
         run: |
           kubectl create namespace demo-traffic
-          kubectl -n demo-traffic create deployment nginx-target --image=nginx:stable
-          kubectl -n demo-traffic expose deployment nginx-target --port=80
+          # An unlisted port exercises capture without a port allowlist.
+          kubectl -n demo-traffic create deployment nginx-target --image=nginx:stable \
+            -- sh -ec 'sed -i "/^[[:space:]]*listen /s/80/18080/" /etc/nginx/conf.d/default.conf; exec nginx -g "daemon off;"'
+          kubectl -n demo-traffic expose deployment nginx-target --port=18080
           kubectl -n demo-traffic rollout status deployment/nginx-target --timeout=120s
 
           kubectl -n demo-traffic create deployment curl-generator --image=curlimages/curl:latest \
-            -- sh -c 'while true; do curl -s -o /dev/null http://nginx-target.demo-traffic.svc.cluster.local/; sleep 1; done'
+            -- sh -c 'while true; do curl -s -o /dev/null -H "Host: nginx-target.demo-traffic.svc.cluster.local" http://nginx-target.demo-traffic.svc.cluster.local:18080/; sleep 1; done'
           kubectl -n demo-traffic rollout status deployment/curl-generator --timeout=120s
 
       - name: Verify real capture + k8s enrichment via the hub API
@@ -125,7 +127,7 @@ jobs:
           echo "waiting for real HTTP entries with k8s enrichment (dst.namespace populated)..."
           ok=0
           for i in $(seq 1 40); do
-            n=$(curl -fsS -G --data-urlencode 'filter=protocol == http and dst.namespace == demo-traffic' "$HUB/api/entries" 2>/dev/null | jq 'length' 2>/dev/null)
+            n=$(curl -fsS -G --data-urlencode 'filter=protocol == http and dst.namespace == demo-traffic and dst.port == 18080' "$HUB/api/entries" 2>/dev/null | jq 'length' 2>/dev/null)
             if [ -n "$n" ] && [ "$n" -gt 0 ] 2>/dev/null; then ok=1; break; fi
             sleep 5
           done

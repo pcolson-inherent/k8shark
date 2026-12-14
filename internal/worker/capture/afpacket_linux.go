@@ -42,7 +42,7 @@ func afpacketComputeSize(targetMB, snaplen, pageSize int) (frameSize, blockSize,
 	return frameSize, blockSize, numBlocks
 }
 
-func newLive(iface string, snaplen int, ports Ports, log *slog.Logger, admit func(gopacket.Packet) bool) (PacketSource, error) {
+func newLive(iface string, snaplen int, log *slog.Logger, admit func(gopacket.Packet) bool) (PacketSource, error) {
 	frameSize, blockSize, numBlocks := afpacketComputeSize(48, snaplen, os.Getpagesize())
 	opts := []interface{}{
 		afpacket.OptFrameSize(frameSize),
@@ -60,20 +60,6 @@ func newLive(iface string, snaplen int, ports Ports, log *slog.Logger, admit fun
 	if err != nil {
 		return nil, err
 	}
-	// Load the in-kernel filter before we start reading so the ring only ever
-	// holds dissectable traffic (see bpf.go: on a busy Cilium node the
-	// "any"-interface firehose is hundreds of thousands to millions of
-	// packets/sec, which instantly overruns the ring without this).
-	filter, err := buildL7Filter(ports.TCP, ports.UDP)
-	if err != nil {
-		tp.Close()
-		return nil, err
-	}
-	if err := tp.SetBPF(filter); err != nil {
-		tp.Close()
-		return nil, err
-	}
-
 	src := gopacket.NewPacketSource(tp, layers.LayerTypeEthernet)
 	src.NoCopy = true
 	queueSize := 1000

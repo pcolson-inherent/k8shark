@@ -27,20 +27,10 @@ type PacketSource interface {
 	Close() error
 }
 
-// Ports configures which TCP/UDP ports the kernel-level BPF filter accepts,
-// in addition to ICMP/ICMPv6 (always accepted regardless of these lists —
-// see buildL7Filter). This is what makes operator-configured ports
-// (--redis-ports, --valkey-ports, --amqp-ports, --http-ports, ...) actually
-// reach the kernel filter, not just userspace protocol dispatch.
-type Ports struct {
-	TCP []int
-	UDP []int
-}
-
 // NewLive opens a live capture on the given interface ("" = auto/any). Only
-// implemented on Linux; elsewhere it returns ErrUnsupported. When admit
-// is set, rejected packets are discarded before handoff and no userspace
-// queue retains packets while the admission policy changes.
-func NewLive(iface string, snaplen int, ports Ports, log *slog.Logger, admit func(gopacket.Packet) bool) (PacketSource, error) {
-	return newLive(iface, snaplen, ports, log, admit)
+// implemented on Linux; elsewhere it returns ErrUnsupported. All ports are
+// captured. When admit is set, rejected packets are discarded before handoff
+// and no userspace queue retains packets while the policy changes.
+func NewLive(iface string, snaplen int, log *slog.Logger, admit func(gopacket.Packet) bool) (PacketSource, error) {
+	return newLive(iface, snaplen, log, admit)
 }
