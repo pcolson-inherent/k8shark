@@ -22,9 +22,12 @@ func TestEntryIDsAcrossWorkerLifetimes(t *testing.T) {
 		p.consumeHTTP(rNet, rTr, strings.NewReader("GET / HTTP/1.1\r\nHost: test\r\n\r\n"))
 		p.consumeHTTP(sNet, sTr, strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
 		p.emitWSFrame(api.Endpoint{}, api.Endpoint{}, wsOpcodeText, []byte("hello"), 5)
+		p.emitFlow(&flowState{proto: api.ProtocolTCP, firstSeen: now, lastSeen: now}, "idle")
+		p.emitFlow(&flowState{proto: api.ProtocolUDP, firstSeen: now, lastSeen: now}, "idle")
 		captured := drain(s)
-		if len(captured) != 2 || captured[0].Protocol != api.ProtocolHTTP || captured[1].Protocol != api.ProtocolWS {
-			t.Fatalf("want one HTTP and one WebSocket entry, got %+v", captured)
+		if len(captured) != 4 || captured[0].Protocol != api.ProtocolHTTP || captured[1].Protocol != api.ProtocolWS ||
+			captured[2].Protocol != api.ProtocolTCP || captured[3].Protocol != api.ProtocolUDP {
+			t.Fatalf("want HTTP, WebSocket, TCP and UDP entries, got %+v", captured)
 		}
 
 		demo := s.genEntry(rand.New(rand.NewSource(42)), node, nodeIP, 1)

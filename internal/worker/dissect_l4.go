@@ -536,7 +536,7 @@ func (p *pipeline) emitFlow(f *flowState, reason string) {
 		status = "error"
 	}
 	p.emit(&api.Entry{
-		ID:          p.node + "-l4-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:          p.sink.nextEntryID(),
 		Protocol:    f.proto,
 		Timestamp:   f.firstSeen,
 		ElapsedMs:   f.lastSeen.Sub(f.firstSeen).Milliseconds(),
