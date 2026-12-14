@@ -816,6 +816,7 @@ func (s *Server) handleGetEntry(ctx context.Context, args map[string]any) (strin
 		return "", fmt.Errorf("decoding entry: %w", err)
 	}
 	if argString(args, "detail") != "full" {
+		e.LatencyUnknown = !e.HasLatency()
 		e.Request = payloadSummary(e.Request)
 		e.Response = payloadSummary(e.Response)
 		if e.L4 != nil {
@@ -826,10 +827,14 @@ func (s *Server) handleGetEntry(ctx context.Context, args map[string]any) (strin
 }
 
 func payloadSummary(p api.Payload) api.Payload {
-	return api.Payload{
+	summary := api.Payload{
 		Summary: p.Summary, Size: p.Size, Method: p.Method, Path: p.Path,
 		StatusCode: p.StatusCode, ContentType: p.ContentType,
 	}
+	if p.HTTP != nil && p.HTTP.BodyState != "" {
+		summary.HTTP = &api.HTTPDetail{BodyState: p.HTTP.BodyState}
+	}
+	return summary
 }
 
 // handleTrafficSummary proxies /api/summary: per-group counts, error totals

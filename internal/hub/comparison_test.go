@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -145,5 +146,46 @@ func TestCompareHTTPIgnoresCallerPort(t *testing.T) {
 	}
 	if body, _ := json.Marshal(res.Coverage.Window); string(body) != "{}" {
 		t.Errorf("open window = %s, want {}", body)
+	}
+}
+
+func TestCompareHTTPCountsConfirmedOutcomes(t *testing.T) {
+	now := time.Now()
+	makeCall := func(id string, code int) *api.Entry {
+		return routeEntry(id, now, api.Endpoint{}, api.Endpoint{}, "GET", "api", "/x", code)
+	}
+	failure := makeCall("failure", 500)
+	unanswered := makeCall("unanswered", 0)
+	unanswered.Pairing = api.PairingUnpairedRequest
+	result := compareHTTP([]*api.Entry{failure, unanswered}, failure, queryWindow{}, false)
+	if c := result.Coverage; result.Success != nil || c.SameRoute != 1 || c.SameRouteSuccesses != 0 ||
+		c.SameRouteFailures != 0 || c.SameRouteInconclusive != 1 ||
+		!strings.Contains(result.Reason, "0 other failures, 1 inconclusive") {
+		t.Fatalf("comparison with unanswered request = %+v", result)
+	}
+
+	open := makeCall("open", 200)
+	open.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyOpen}
+	unknown := makeCall("unknown", 200)
+	unknown.HTTP2 = &api.HTTP2Detail{Outcome: "unknown"}
+	reset := makeCall("reset", 503)
+	reset.HTTP2 = &api.HTTP2Detail{Outcome: "reset"}
+	incomplete := makeCall("incomplete", 503)
+	incomplete.HTTP2 = &api.HTTP2Detail{Outcome: "incomplete"}
+	grpc := makeCall("grpc-error", 200)
+	grpc.Status = "error"
+	grpc.HTTP2 = &api.HTTP2Detail{Outcome: "complete", GRPC: &api.GRPCDetail{Status: new(13)}}
+	warning := makeCall("client-error", 404)
+	success := makeCall("success", 200)
+	success.Timestamp = now.Add(-time.Second)
+	success.LatencyUnknown = true
+	result = compareHTTP([]*api.Entry{failure, unanswered, open, unknown, reset, incomplete, grpc, warning, success},
+		failure, queryWindow{}, false)
+	if result.Success == nil || result.Success.ID != success.ID {
+		t.Fatalf("success = %+v, want the confirmed untimed success", result.Success)
+	}
+	if c := result.Coverage; c.SameRoute != 8 || c.SameRouteSuccesses != 1 ||
+		c.SameRouteFailures != 2 || c.SameRouteInconclusive != 5 {
+		t.Errorf("coverage = %+v", c)
 	}
 }

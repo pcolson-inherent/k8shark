@@ -167,3 +167,77 @@ func TestGetEntryDetail(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactMCPEntryTiming(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		state   api.HTTPBodyState
+		pairing string
+		reason  string
+		rev     int
+		elapsed int64
+		unknown bool
+	}{
+		{name: "open SSE", state: api.HTTPBodyOpen, unknown: true},
+		{name: "final SSE revision", state: api.HTTPBodyComplete, rev: 1, elapsed: 50},
+		{name: "unpaired", pairing: api.PairingUnpairedRequest, reason: "no reply observed", unknown: true},
+		{name: "completed zero", state: api.HTTPBodyComplete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := api.Entry{ID: "entry", Seq: 2, Rev: tc.rev, Protocol: api.ProtocolHTTP,
+				ElapsedMs: tc.elapsed, Pairing: tc.pairing, PairingReason: tc.reason}
+			if tc.state != "" {
+				e.Response = api.Payload{Body: "payload", Headers: map[string]string{"X-Full": "detail"},
+					HTTP: &api.HTTPDetail{BodyState: tc.state}}
+			}
+			s, ts := fakeHub(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/entries":
+					_ = json.NewEncoder(w).Encode([]api.Entry{e, {ID: "older", Seq: 1}})
+				case "/api/entry/entry":
+					_ = json.NewEncoder(w).Encode(e)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}, "")
+			defer ts.Close()
+
+			result, isErr := callToolResult(t, s, "list_entries", map[string]any{"limit": 1})
+			page := decodePage(t, result, isErr)
+			if !page.Truncated || page.NextCursor != "2" || len(page.Entries) != 1 {
+				t.Fatalf("page = %+v", page)
+			}
+			var row struct {
+				ElapsedMs         *int64
+				LatencyUnknown    bool
+				Pairing           string
+				PairingReason     string
+				ResponseBodyState api.HTTPBodyState
+			}
+			if err := json.Unmarshal(page.Entries[0], &row); err != nil {
+				t.Fatal(err)
+			}
+			if row.ElapsedMs == nil || *row.ElapsedMs != tc.elapsed || row.LatencyUnknown != tc.unknown ||
+				row.Pairing != tc.pairing || row.PairingReason != tc.reason || row.ResponseBodyState != tc.state ||
+				strings.Contains(string(page.Entries[0]), "payload") {
+				t.Errorf("list record = %s", page.Entries[0])
+			}
+
+			result, isErr = callToolResult(t, s, "get_entry", map[string]any{"id": e.ID})
+			var summary api.Entry
+			if err := json.Unmarshal([]byte(resultText(t, result)), &summary); isErr || err != nil {
+				t.Fatalf("get_entry: isError=%v, decode=%v", isErr, err)
+			}
+			var state api.HTTPBodyState
+			if summary.Response.HTTP != nil {
+				state = summary.Response.HTTP.BodyState
+			}
+			if summary.Seq != e.Seq || summary.Rev != tc.rev || summary.ElapsedMs != tc.elapsed ||
+				summary.LatencyUnknown != tc.unknown || summary.Pairing != tc.pairing || summary.PairingReason != tc.reason ||
+				state != tc.state || summary.Response.Body != "" || len(summary.Response.Headers) != 0 {
+				t.Errorf("get_entry summary = %s", resultText(t, result))
+			}
+		})
+	}
+}
