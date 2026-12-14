@@ -164,6 +164,25 @@ check(capture_args.call("--set", "worker.capture.profile=metadata") == ["--captu
 overrides = capture_args.call("--set", "worker.capture.profile=metadata,worker.capture.captureBodies=true,worker.capture.rawBytes=256,worker.capture.headers=all")
 check(overrides == ["--capture-profile=metadata", "--capture-bodies=true", "--capture-headers=all", "--raw-bytes=256"],
       "explicit options must override the metadata profile")
+check(capture_args.call("--set", "worker.capture.profile=metadata,worker.capture.captureBodies=false") ==
+      ["--capture-profile=metadata", "--capture-bodies=false"],
+      "metadata profile must keep an explicit captureBodies=false flag")
+# A quoted captureBodies (--set-string ...=false or a YAML "false") is a
+# string, not a boolean: it must fail rendering instead of being treated as
+# unset, which would silently leave body capture enabled under the full
+# profile.
+[["full", ""], ["metadata", "worker.capture.profile=metadata,"]].each do |profile, prefix|
+  ["false", "true"].each do |value|
+    _, errors, status = render("--set-string", "#{prefix}worker.capture.captureBodies=#{value}")
+    check(!status.success? && errors.include?("worker.capture.captureBodies must be"),
+          "quoted captureBodies=#{value} must fail rendering under the #{profile} profile")
+  end
+end
+# An explicit null must behave like the chart default under both profiles.
+check(capture_args.call("--set", "worker.capture.captureBodies=null") == ["--raw-bytes=512"],
+      "explicit null captureBodies must match the full profile default")
+check(capture_args.call("--set", "worker.capture.profile=metadata,worker.capture.captureBodies=null") == ["--capture-profile=metadata"],
+      "explicit null captureBodies must match the metadata profile default")
 _, errors, status = render("--set", "worker.capture.profile=tiny")
 check(!status.success? && errors.include?("worker.capture.profile must be full or metadata"), "unknown profile should fail rendering")
 
