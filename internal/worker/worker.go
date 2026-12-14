@@ -179,7 +179,15 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 }
 
 func runCaptureSources(ctx context.Context, log *slog.Logger, opts Options, s *sink, captureFailed chan<- error) error {
-	if opts.Demo {
+	return runCaptureSourcesWithFactories(ctx, log, opts, s, captureFailed, capture.NewFileSource, capture.NewLive, startTLSCapture)
+}
+
+func runCaptureSourcesWithFactories(ctx context.Context, log *slog.Logger, opts Options, s *sink, captureFailed chan<- error,
+	openFile func(string) (capture.PacketSource, error),
+	newLive func(string, int, *slog.Logger, func(gopacket.Packet) bool) (capture.PacketSource, error),
+	startTLS func(context.Context, *slog.Logger, *pipeline, Options) <-chan struct{},
+) error {
+	if opts.Demo && opts.PcapFile == "" {
 		log.Info("worker started (demo mode)", "node", opts.Node, "rps", opts.DemoRPS)
 		runDemo(s, opts.Node, opts.NodeIP, opts.DemoRPS, ctx.Done())
 		return nil
@@ -196,7 +204,7 @@ func runCaptureSources(ctx context.Context, log *slog.Logger, opts Options, s *s
 		admit = s.scope.admitPacket
 	}
 	openLive := func() (capture.PacketSource, error) {
-		return capture.NewLive(opts.Iface, snaplen, log, admit)
+		return newLive(opts.Iface, snaplen, log, admit)
 	}
 
 	// Offline pcap ingest (EXT-2) takes precedence over live capture and needs
@@ -209,7 +217,7 @@ func runCaptureSources(ctx context.Context, log *slog.Logger, opts Options, s *s
 	// toggle, so they leave this nil and keep today's instant pause/resume.
 	var reopenLive func() (capture.PacketSource, error)
 	if opts.PcapFile != "" {
-		fs, err := capture.NewFileSource(opts.PcapFile)
+		fs, err := openFile(opts.PcapFile)
 		if err != nil {
 			return fmt.Errorf("opening --pcap-file: %w", err)
 		}
@@ -241,8 +249,8 @@ func runCaptureSources(ctx context.Context, log *slog.Logger, opts Options, s *s
 	tlsCtx, stopTLS := context.WithCancel(ctx)
 	defer stopTLS()
 	var tlsDone <-chan struct{}
-	if opts.EnableTLS {
-		tlsDone = startTLSCapture(tlsCtx, log, p, opts)
+	if opts.EnableTLS && opts.PcapFile == "" {
+		tlsDone = startTLS(tlsCtx, log, p, opts)
 	}
 
 	if src == nil && tlsDone == nil {
