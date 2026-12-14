@@ -7,13 +7,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// Keep the 30s deadline between poll ticks so observing the timeout does not depend on timer ordering.
 it("times out stalled headers and recovers automatically", async () => {
   vi.useFakeTimers();
   const fetchMock = vi.fn()
     .mockImplementationOnce(() => new Promise<Response>(() => {}))
     .mockResolvedValue(Response.json({ value: 2 }));
   vi.stubGlobal("fetch", fetchMock);
-  const { result } = renderHook(() => usePollingJson<{ value: number }>("/api/test"));
+  const { result } = renderHook(() => usePollingJson<{ value: number }>("/api/test", 7_000));
   await act(() => vi.advanceTimersByTimeAsync(29_999));
   expect(fetchMock).toHaveBeenCalledTimes(1);
   await act(() => vi.advanceTimersByTimeAsync(1));
@@ -32,10 +33,10 @@ it("retains data on a stalled body and ignores its late completion after retry",
     .mockResolvedValueOnce({ ok: true, json: () => new Promise((resolve) => { finishBody = resolve; }) })
     .mockResolvedValue(Response.json({ value: 3 }));
   vi.stubGlobal("fetch", fetchMock);
-  const { result } = renderHook(() => usePollingJson<{ value: number }>("/api/test"));
+  const { result } = renderHook(() => usePollingJson<{ value: number }>("/api/test", 7_000));
   await act(async () => {});
   const updatedAt = result.current.result?.updatedAt;
-  await act(() => vi.advanceTimersByTimeAsync(35_000));
+  await act(() => vi.advanceTimersByTimeAsync(37_000));
   expect(result.current.result).toMatchObject({ data: { value: 1 }, updatedAt, error: true });
   await act(async () => result.current.retry());
   expect(result.current.result?.data).toEqual({ value: 3 });
