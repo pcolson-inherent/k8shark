@@ -3,7 +3,10 @@
 // with its response) captured on the wire.
 package api
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Protocol identifies the L7 protocol of an Entry.
 type Protocol string
@@ -230,10 +233,44 @@ type DNSQuestion struct {
 
 // DNSRecord is one resource record (answer/authority/additional).
 type DNSRecord struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-	TTL  uint32 `json:"ttl,omitempty"`
-	Data string `json:"data"` // rendered rdata (IP, target, TXT, ...)
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	TTL        uint32 `json:"ttl,omitempty"` // cache TTL in seconds
+	Data       string `json:"data"`          // rendered rdata (IP, target, TXT, ...)
+	TTLPresent bool   `json:"-"`             // distinguishes an observed zero TTL from an absent TTL
+}
+
+// MarshalJSON retains legacy omission of zero TTLs unless explicitly observed.
+func (r DNSRecord) MarshalJSON() ([]byte, error) {
+	var ttl *uint32
+	if r.TTLPresent || r.TTL != 0 {
+		ttl = &r.TTL
+	}
+	return json.Marshal(struct {
+		Name string  `json:"name"`
+		Type string  `json:"type"`
+		TTL  *uint32 `json:"ttl,omitempty"`
+		Data string  `json:"data"`
+	}{Name: r.Name, Type: r.Type, TTL: ttl, Data: r.Data})
+}
+
+// UnmarshalJSON remembers whether a cache TTL was present on the wire.
+func (r *DNSRecord) UnmarshalJSON(data []byte) error {
+	type record DNSRecord
+	var decoded struct {
+		*record
+		TTL *uint32 `json:"ttl"`
+	}
+	decoded.record = (*record)(r)
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	r.TTL = 0
+	r.TTLPresent = decoded.TTL != nil
+	if decoded.TTL != nil {
+		r.TTL = *decoded.TTL
+	}
+	return nil
 }
 
 // DNSDetail is the fully decoded DNS message.
