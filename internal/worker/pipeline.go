@@ -1360,24 +1360,24 @@ func dnsWireQuestions(qs []layers.DNSQuestion) []dnsQuestion {
 // the undecoded DNS message bytes (gopacket Layer.LayerContents()) for the
 // Raw tab — DNS has no bufio.Reader-based capture path like the TCP
 // dissectors, so it's captured directly from the packet layer instead.
-func (p *pipeline) handleDNS(netFlow gopacket.Flow, udp *layers.UDP, dns *layers.DNS, raw []byte) {
+func (p *pipeline) handleDNS(netFlow gopacket.Flow, udp *layers.UDP, dns *layers.DNS, raw []byte, ts time.Time) {
 	srcIP, dstIP := netFlow.Src().String(), netFlow.Dst().String()
 	if !dns.QR {
 		// Query: the sender is the client.
 		p.dnsQuery(
 			api.Endpoint{IP: srcIP, Port: int(udp.SrcPort)},
 			api.Endpoint{IP: dstIP, Port: int(udp.DstPort), Name: "dns"},
-			"udp", dns, raw)
+			"udp", dns, raw, ts)
 		return
 	}
 	// Response: the client is now the destination.
 	p.dnsResponse(
 		api.Endpoint{IP: dstIP, Port: int(udp.DstPort)},
 		api.Endpoint{IP: srcIP, Port: int(udp.SrcPort), Name: "dns"},
-		"udp", dns, raw)
+		"udp", dns, raw, ts)
 }
 
-func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte) {
+func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte, ts time.Time) {
 	key := dnsKey(client, server, transport, dns.ID)
 	detail := &api.DNSDetail{ID: int(dns.ID), Questions: dnsQuestions(dns.Questions), Transport: transport, Truncated: dns.TC}
 	req := api.Payload{DNS: detail, Raw: rawViewFromBytes(raw, p.rawCap), Summary: "DNS query"}
@@ -1385,7 +1385,7 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 		q := detail.Questions[0]
 		req.Question, req.Summary = q.Name, q.Type+"? "+q.Name
 	}
-	pend := &dnsPending{req: req, questions: dnsWireQuestions(dns.Questions), src: client, dst: server, ts: time.Now()}
+	pend := &dnsPending{req: req, questions: dnsWireQuestions(dns.Questions), src: client, dst: server, ts: ts}
 	charge := pendingOverhead + payloadBytes(&req)
 	p.mu.Lock()
 	previous := p.dns[key]
@@ -1426,7 +1426,7 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 	}
 }
 
-func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte) {
+func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte, ts time.Time) {
 	key := dnsKey(client, server, transport, dns.ID)
 	p.mu.Lock()
 	pend := p.dns[key]
@@ -1482,7 +1482,7 @@ func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dn
 	entry := &api.Entry{
 		ID:          p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolDNS,
-		Timestamp:   time.Now(),
+		Timestamp:   captureTimestamp(ts),
 		Node:        p.node,
 		NodeIP:      p.nodeIP,
 		Source:      client,
@@ -1493,8 +1493,11 @@ func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dn
 	if pend == nil {
 		entry.Pairing, entry.PairingReason = api.PairingUnpairedResponse, reason
 	} else {
-		entry.ElapsedMs = entry.Timestamp.Sub(pend.ts).Milliseconds()
-		entry.Timestamp, entry.Request = pend.ts, pend.req
+		setCaptureLatency(entry, pend.ts, ts)
+		if !pend.ts.IsZero() {
+			entry.Timestamp = pend.ts
+		}
+		entry.Request = pend.req
 	}
 	p.emit(entry)
 }
@@ -1509,7 +1512,7 @@ func (p *pipeline) emitDNSNoReply(pend *dnsPending, reason string) {
 func (p *pipeline) emitDNSQueryOnly(pend *dnsPending, reason string) {
 	p.emit(&api.Entry{
 		ID: p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: api.ProtocolDNS,
-		Timestamp: pend.ts, Node: p.node, NodeIP: p.nodeIP,
+		Timestamp: captureTimestamp(pend.ts), Node: p.node, NodeIP: p.nodeIP,
 		Source: pend.src, Destination: pend.dst, Request: pend.req, Status: "warning",
 		Pairing: api.PairingUnpairedRequest, PairingReason: reason,
 	})
@@ -1533,10 +1536,16 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 	}
 	srv.Name = "dns"
 
+	wire := tcpHTTPWireReader(r)
+	if wire != nil {
+		r = wire
+	}
+	br := bufio.NewReaderSize(r, httpReadBuffer)
 	marked := false
 	var lenBuf [2]byte
 	for {
-		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		start := wire.frameStart(br)
+		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
 			_, _ = io.Copy(io.Discard, r)
 			return
 		}
@@ -1547,7 +1556,7 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 			return
 		}
 		msg := make([]byte, n)
-		if _, err := io.ReadFull(r, msg); err != nil {
+		if _, err := io.ReadFull(br, msg); err != nil {
 			return // stream ended mid-message
 		}
 		var dns layers.DNS
@@ -1561,10 +1570,10 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 			marked = true
 		}
 		if !dns.QR {
-			p.dnsQuery(cli, srv, "tcp", &dns, msg)
+			p.dnsQuery(cli, srv, "tcp", &dns, msg, start)
 			continue
 		}
-		p.dnsResponse(cli, srv, "tcp", &dns, msg)
+		p.dnsResponse(cli, srv, "tcp", &dns, msg, wire.boundary(br, nil, true))
 	}
 }
 
@@ -1638,18 +1647,27 @@ func sweepStale[K comparable, V any](mu *sync.Mutex, m map[K]V, expired func(V) 
 	}
 }
 
-// gc drops stale pending state so a lossy capture can't leak memory.
-func (p *pipeline) gc() {
-	cutoff := time.Now().Add(-unansweredTimeout)
-	sweepStale(&p.mu, p.dns, func(d *dnsPending) bool { return d.ts.Before(cutoff) },
+// gcCorrelations ages the protocols whose pending timestamps come from packets.
+func (p *pipeline) gcCorrelations(now time.Time, eof bool) {
+	cutoff := now.Add(-unansweredTimeout)
+	sweepStale(&p.mu, p.dns, func(d *dnsPending) bool { return eof || d.ts.Before(cutoff) },
 		func(d *dnsPending) {
 			p.releasePending(&d.charge)
 			p.emitDNSNoReply(d, "no reply observed")
 		})
-	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool { return m.ts.Before(cutoff) },
+	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool { return eof || m.ts.Before(cutoff) },
 		func(m *mongoPending) { p.releasePending(&m.charge) })
-	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool { return m.ts.Before(cutoff) },
+	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool { return eof || m.ts.Before(cutoff) },
 		func(m *kafkaPending) { p.releasePending(&m.charge) })
+}
+
+// gc drops stale pending state so a lossy capture can't leak memory.
+func (p *pipeline) gc() {
+	now := time.Now()
+	if p.captureOpts.PcapFile == "" {
+		p.gcCorrelations(now, false)
+	}
+	cutoff := now.Add(-unansweredTimeout)
 
 	// Requests are append-ordered: once the oldest expires there is a hole,
 	// so even the newer requests on that connection are no longer pairable.
@@ -1661,7 +1679,7 @@ func (p *pipeline) gc() {
 	// bounded by reqBacklogCap. Live streams therefore only expire past
 	// livePendingTimeout, a backstop against a dissector that stopped reading
 	// responses; the 30s cutoff stays for connections no stream feeds.
-	liveCutoff := time.Now().Add(-livePendingTimeout)
+	liveCutoff := now.Add(-livePendingTimeout)
 	p.mu.Lock()
 	var stale []connTuple
 	for k, cs := range p.conns {

@@ -68,12 +68,17 @@ type mongoPending struct {
 // decided from the header's responseTo (0 = request), so both directions feed
 // the same requestID-keyed pairing map correctly.
 func (p *pipeline) consumeMongoID(c connID, r io.Reader, isRequest bool) {
+	wire := tcpHTTPWireReader(r)
+	if wire != nil {
+		r = wire
+	}
 	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolMongo, isRequest))
-	br := bufio.NewReader(r)
+	br := bufio.NewReaderSize(r, httpReadBuffer)
 	key := c.key()
 	src, dst := c.endpoints()
 	marked := false
 	for {
+		start := wire.frameStart(br)
 		var hdr [16]byte
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			return
@@ -93,13 +98,14 @@ func (p *pipeline) consumeMongoID(c connID, r io.Reader, isRequest bool) {
 			p.markL7(key) // L7-dissected: don't also emit a generic L4 flow
 			marked = true
 		}
+		end := wire.boundary(br, nil, true)
 		switch opCode {
 		case opMsg:
-			p.mongoOpMsg(key, src, dst, requestID, responseTo, body, rawOf(cr))
+			p.mongoOpMsg(key, src, dst, requestID, responseTo, body, rawOf(cr), start, end)
 		case opQuery:
-			p.mongoOpQuery(key, src, dst, requestID, body, rawOf(cr))
+			p.mongoOpQuery(key, src, dst, requestID, body, rawOf(cr), start)
 		case opReply:
-			p.mongoOpReply(key, responseTo, body, rawOf(cr))
+			p.mongoOpReply(key, responseTo, body, rawOf(cr), end)
 		default:
 			// OP_COMPRESSED (2012) and others — skip cleanly (body consumed).
 		}
@@ -129,7 +135,7 @@ func readMongoBody(br *bufio.Reader, length, cap int) ([]byte, error) {
 }
 
 // mongoOpMsg handles an OP_MSG in either direction, pairing on responseTo.
-func (p *pipeline) mongoOpMsg(key connTuple, src, dst api.Endpoint, requestID, responseTo int32, body []byte, raw *api.RawView) {
+func (p *pipeline) mongoOpMsg(key connTuple, src, dst api.Endpoint, requestID, responseTo int32, body []byte, raw *api.RawView, start, end time.Time) {
 	doc := opMsgBodyDoc(body)
 	if doc == nil {
 		return
@@ -139,14 +145,14 @@ func (p *pipeline) mongoOpMsg(key connTuple, src, dst api.Endpoint, requestID, r
 		if command == "" {
 			return
 		}
-		p.mongoStore(key, requestID, mongoPendingFor(command, collection, database, src, dst, raw))
+		p.mongoStore(key, requestID, mongoPendingFor(command, collection, database, src, dst, raw, start))
 		return
 	}
 	ok, hasOK, errmsg := mongoParseReply(doc)
 	if !hasOK {
 		ok = true
 	}
-	p.mongoComplete(key, responseTo, ok, errmsg, raw)
+	p.mongoComplete(key, responseTo, ok, errmsg, raw, end)
 }
 
 // mongoOpQuery handles a legacy OP_QUERY request. Layout after the header:
@@ -154,7 +160,7 @@ func (p *pipeline) mongoOpMsg(key connTuple, src, dst api.Endpoint, requestID, r
 // + query(BSON). For a command query on "<db>.$cmd" the command name is the
 // query document's first key; otherwise it's a plain find on the named
 // collection.
-func (p *pipeline) mongoOpQuery(key connTuple, src, dst api.Endpoint, requestID int32, body []byte, raw *api.RawView) {
+func (p *pipeline) mongoOpQuery(key connTuple, src, dst api.Endpoint, requestID int32, body []byte, raw *api.RawView, start time.Time) {
 	if len(body) < 4 {
 		return
 	}
@@ -186,14 +192,14 @@ func (p *pipeline) mongoOpQuery(key connTuple, src, dst api.Endpoint, requestID 
 			}
 		}
 	}
-	p.mongoStore(key, requestID, mongoPendingFor(command, collection, database, src, dst, raw))
+	p.mongoStore(key, requestID, mongoPendingFor(command, collection, database, src, dst, raw, start))
 }
 
 // mongoOpReply handles a legacy OP_REPLY. Layout after the header:
 // responseFlags(4) + cursorID(8) + startingFrom(4) + numberReturned(4) + docs.
 // The first document, for a command query, carries ok/errmsg; a plain query
 // result has neither, so it defaults to success.
-func (p *pipeline) mongoOpReply(key connTuple, responseTo int32, body []byte, raw *api.RawView) {
+func (p *pipeline) mongoOpReply(key connTuple, responseTo int32, body []byte, raw *api.RawView, end time.Time) {
 	ok, errmsg := true, ""
 	if len(body) >= 20 {
 		if doc := body[20:]; len(doc) >= 5 {
@@ -202,17 +208,17 @@ func (p *pipeline) mongoOpReply(key connTuple, responseTo int32, body []byte, ra
 			}
 		}
 	}
-	p.mongoComplete(key, responseTo, ok, errmsg, raw)
+	p.mongoComplete(key, responseTo, ok, errmsg, raw, end)
 }
 
-func mongoPendingFor(command, collection, database string, src, dst api.Endpoint, raw *api.RawView) *mongoPending {
+func mongoPendingFor(command, collection, database string, src, dst api.Endpoint, raw *api.RawView, start time.Time) *mongoPending {
 	summary := command
 	if collection != "" {
 		summary = command + " " + collection
 	}
 	return &mongoPending{
 		command: command, collection: collection, database: database,
-		summary: summary, src: src, dst: dst, ts: time.Now(), raw: raw,
+		summary: summary, src: src, dst: dst, ts: start, raw: raw,
 	}
 }
 
@@ -245,7 +251,7 @@ func (p *pipeline) mongoEntry(pend *mongoPending, pairing, reason string) *api.E
 	e := &api.Entry{
 		ID:          p.node + "-mongo-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolMongo,
-		Timestamp:   pend.ts,
+		Timestamp:   captureTimestamp(pend.ts),
 		Node:        p.node,
 		NodeIP:      p.nodeIP,
 		Source:      pend.src,
@@ -265,7 +271,7 @@ func (p *pipeline) mongoEntry(pend *mongoPending, pairing, reason string) *api.E
 	return e
 }
 
-func (p *pipeline) mongoComplete(key connTuple, respTo int32, ok bool, errmsg string, raw *api.RawView) {
+func (p *pipeline) mongoComplete(key connTuple, respTo int32, ok bool, errmsg string, raw *api.RawView, end time.Time) {
 	mk := reqKey{key, respTo}
 	p.mu.Lock()
 	pend := p.mongo[mk]
@@ -286,7 +292,7 @@ func (p *pipeline) mongoComplete(key connTuple, respTo int32, ok bool, errmsg st
 		}
 	}
 	e := p.mongoEntry(pend, "", "")
-	e.ElapsedMs = time.Since(pend.ts).Milliseconds()
+	setCaptureLatency(e, pend.ts, end)
 	e.Response = api.Payload{
 		Summary: summary,
 		Raw:     raw,

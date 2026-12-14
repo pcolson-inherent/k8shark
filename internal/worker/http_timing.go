@@ -77,6 +77,32 @@ func (w *httpWireReader) boundary(br, sniff *bufio.Reader, last bool) time.Time 
 	return time.Time{}
 }
 
+// frameStart fills an empty parser buffer before looking up the first byte.
+func (w *httpWireReader) frameStart(br *bufio.Reader) time.Time {
+	if w == nil {
+		return time.Time{}
+	}
+	if _, err := br.Peek(1); err != nil {
+		return time.Time{}
+	}
+	return w.boundary(br, nil, false)
+}
+
+func captureTimestamp(ts time.Time) time.Time {
+	if ts.IsZero() {
+		return time.Now()
+	}
+	return ts
+}
+
+func setCaptureLatency(entry *api.Entry, start, end time.Time) {
+	if start.IsZero() || end.IsZero() || end.Before(start) {
+		entry.LatencyUnknown = true
+		return
+	}
+	entry.ElapsedMs = wireMilliseconds(start, end)
+}
+
 func wireMilliseconds(from, to time.Time) int64 {
 	return max(0, to.Sub(from).Milliseconds())
 }

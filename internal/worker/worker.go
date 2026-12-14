@@ -438,10 +438,12 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 		}()
 	}
 
+	offline := p.captureOpts.PcapFile != ""
 	flush := time.NewTicker(30 * time.Second)
 	defer flush.Stop()
 	gc := time.NewTicker(15 * time.Second)
 	defer gc.Stop()
+	var correlationSweep time.Time
 
 	for {
 		if ctx.Err() != nil {
@@ -483,7 +485,9 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 			}
 		case <-flush.C:
 			syncScope()
-			assembler.FlushOlderThan(time.Now().Add(-2 * time.Minute))
+			if !offline {
+				assembler.FlushOlderThan(time.Now().Add(-2 * time.Minute))
+			}
 			// tcpassembly's page cache retains its peak allocation for the
 			// lifetime of an Assembler. Retire it only after the normal stale
 			// flush has closed every stream; active connections keep their
@@ -519,10 +523,21 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 				}
 				assembler.FlushAll() // pcap EOF: finish incomplete streams without waiting for wall-clock expiry
 				packets = nil        // keep the hub connection and periodic flow flushes alive
+				if offline {
+					p.scopeReaders.Wait()
+					p.gcCorrelations(time.Time{}, true)
+				}
 				continue
 			}
 			syncScope()
 			p.route(assembler, pkt)
+			if offline {
+				ts := pkt.Metadata().Timestamp
+				if !ts.IsZero() && (correlationSweep.IsZero() || ts.Sub(correlationSweep) >= 15*time.Second) {
+					p.gcCorrelations(ts, false)
+					correlationSweep = ts
+				}
+			}
 		}
 	}
 }
@@ -622,7 +637,7 @@ func (p *pipeline) route(assembler *workerAssembler, pkt gopacket.Packet) {
 		udp, _ := ul.(*layers.UDP)
 		if dl := pkt.Layer(layers.LayerTypeDNS); dl != nil {
 			dns, _ := dl.(*layers.DNS)
-			p.handleDNS(net.NetworkFlow(), udp, dns, dl.LayerContents())
+			p.handleDNS(net.NetworkFlow(), udp, dns, dl.LayerContents(), ts)
 			return
 		}
 		p.trackUDP(net.NetworkFlow(), udp.TransportFlow(), length, ts, udp.Payload)
