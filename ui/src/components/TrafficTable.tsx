@@ -174,6 +174,8 @@ interface Props {
   entries: Entry[];
   selectedId: string | null;
   onSelect: (e: Entry, keepListFocus?: boolean) => void;
+  onRowPress?: () => void;
+  onRowPressCancel?: () => void;
   onLoadOlder: () => void;
   loadingOlder: boolean;
   noMoreHistory: boolean;
@@ -190,6 +192,8 @@ export const TrafficTable = memo(function TrafficTable({
   entries,
   selectedId,
   onSelect,
+  onRowPress,
+  onRowPressCancel,
   onLoadOlder,
   loadingOlder,
   noMoreHistory,
@@ -543,6 +547,8 @@ export const TrafficTable = memo(function TrafficTable({
                   columns={columns}
                   selected={e.id === selectedId}
                   onSelect={onSelect}
+                  onRowPress={onRowPress}
+                  onRowPressCancel={onRowPressCancel}
                   pinned={pinnedIds.has(e.id)}
                   onTogglePin={onTogglePin}
                   onCompare={pinnedIds.size === 2 && pinnedIds.has(e.id) ? compareFromRow : undefined}
@@ -673,6 +679,8 @@ const Row = memo(function Row({
   columns,
   selected,
   onSelect,
+  onRowPress,
+  onRowPressCancel,
   pinned,
   onTogglePin,
   onCompare,
@@ -681,10 +689,15 @@ const Row = memo(function Row({
   columns: ColumnDef[];
   selected: boolean;
   onSelect: (e: Entry) => void;
+  onRowPress?: () => void;
+  onRowPressCancel?: () => void;
   pinned: boolean;
   onTogglePin: (e: Entry) => void;
   onCompare?: (id: string) => void;
 }) {
+  const pressed = useRef(false);
+  const cancelGesture = useRef<(() => void) | null>(null);
+  useEffect(() => () => cancelGesture.current?.(), []);
   return (
     <tr
       className={`row ${selected ? "sel" : ""} st-${e.status || "na"}`}
@@ -692,7 +705,38 @@ const Row = memo(function Row({
       tabIndex={0}
       data-entry-id={e.id}
       aria-keyshortcuts={onCompare ? "C" : undefined}
-      onClick={() => onSelect(e)}
+      onPointerDown={(ev) => {
+        if (ev.pointerType !== "mouse" || ev.button !== 0 || (ev.target as HTMLElement).closest(".col-pin")) return;
+        cancelGesture.current?.();
+        pressed.current = true;
+        onRowPress?.();
+        const row = ev.currentTarget;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = () => {
+          window.removeEventListener("pointerup", finish);
+          window.removeEventListener("pointercancel", finish);
+          window.removeEventListener("blur", cancel);
+          if (timer !== undefined) clearTimeout(timer);
+          cancelGesture.current = null;
+        };
+        const cancel = () => {
+          cleanup();
+          if (pressed.current) {
+            pressed.current = false;
+            onRowPressCancel?.();
+          }
+        };
+        const finish = (up: PointerEvent) => {
+          if (up.pointerId !== ev.pointerId) return;
+          if (up.type === "pointercancel" || !row.contains(up.target as Node)) cancel();
+          else timer = setTimeout(cancel, 0);
+        };
+        cancelGesture.current = cancel;
+        window.addEventListener("pointerup", finish);
+        window.addEventListener("pointercancel", finish);
+        window.addEventListener("blur", cancel);
+      }}
+      onClick={() => { pressed.current = false; cancelGesture.current?.(); onSelect(e); }}
       onKeyDown={(ev) => {
         if (ev.target !== ev.currentTarget) return;
         if (onCompare && ev.key.toLowerCase() === "c" && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {

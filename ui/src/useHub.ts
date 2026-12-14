@@ -207,7 +207,9 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   const bufRef = useRef(new Map<string, Entry>());
   const correctionsRef = useRef(new Map<string, Entry>());
   const bufTruncatedRef = useRef(false);
+  const bufferedCapturesRef = useRef(0);
   const frameRef = useRef<number | null>(null);
+  const flushGenerationRef = useRef(0);
   const frameKindRef = useRef<"raf" | "timeout">("raf");
 
   // Mirrors the last committed entries.length so flush() can decide whether a
@@ -226,6 +228,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   }, [paused, entriesLength]);
 
   const cancelScheduledFlush = useCallback(() => {
+    flushGenerationRef.current++;
     if (frameRef.current === null) return;
     if (frameKindRef.current === "raf") cancelAnimationFrame(frameRef.current);
     else clearTimeout(frameRef.current);
@@ -237,6 +240,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     bufRef.current.clear();
     correctionsRef.current.clear();
     bufTruncatedRef.current = false;
+    bufferedCapturesRef.current = 0;
     capRef.current = MAX_ENTRIES;
   }, [cancelScheduledFlush]);
 
@@ -265,8 +269,12 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
 
   const scheduleFlush = useCallback(() => {
     if (frameRef.current !== null) return;
+    const generation = flushGenerationRef.current;
     const flush = () => {
+      if (generation !== flushGenerationRef.current) return;
       frameRef.current = null;
+      if (pausedRef.current) return;
+      bufferedCapturesRef.current = 0;
       const buf = [...bufRef.current.values(), ...correctionsRef.current.values()].reverse();
       const overflow = bufTruncatedRef.current;
       bufRef.current.clear();
@@ -294,6 +302,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       setPausedCount((c) => c + captured);
       return;
     }
+    bufferedCapturesRef.current += batch.filter((e) => !e.rev && !e.httpStreamRevision).length;
     for (const e of batch) {
       const seq = e.seq ?? 0;
       if (e.rev && seq <= clearedSeqRef.current) continue;
@@ -475,9 +484,20 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   // Wraps setPaused so resuming clears the "arrived while paused" count —
   // otherwise it would keep climbing from the previous pause window.
   const togglePause = useCallback((p: boolean) => {
+    pausedRef.current = p;
+    if (p) {
+      cancelScheduledFlush();
+      const skipped = bufferedCapturesRef.current;
+      bufRef.current.clear();
+      correctionsRef.current.clear();
+      bufTruncatedRef.current = false;
+      bufferedCapturesRef.current = 0;
+      if (skipped) setPausedCount((count) => count + skipped);
+    } else {
+      setPausedCount(0);
+    }
     setPaused(p);
-    if (!p) setPausedCount(0);
-  }, []);
+  }, [cancelScheduledFlush]);
 
   // The range and filter identify one REST snapshot. Abort both its first
   // page and any in-flight pagination when the query changes.
@@ -515,6 +535,8 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     bufRef.current.clear();
     correctionsRef.current.clear();
     bufTruncatedRef.current = false;
+    bufferedCapturesRef.current = 0;
+    cancelScheduledFlush();
     clearedSeqRef.current = maxSeqRef.current;
     setEntries([]);
     setTruncated(false);
@@ -524,7 +546,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     // baseline (workers/rate are live and stay untouched).
     const s = statsRef.current;
     setBaseline(s ? { total: s.totalEntries, byProto: { ...s.byProtocol } } : null);
-  }, []);
+  }, [cancelScheduledFlush]);
 
   // Pages further back than the WS replay/live buffer via the REST history
   // endpoint, anchored on the oldest entry currently shown. Appended results
