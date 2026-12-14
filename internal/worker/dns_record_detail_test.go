@@ -3,6 +3,7 @@ package worker
 import (
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"testing"
 
 	"github.com/pablocolson/k8shark/pkg/api"
@@ -17,15 +18,19 @@ func TestDNSRecordWireDetailsWithoutRaw(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var msg layers.DNS
-	if err := msg.DecodeFromBytes(wire, gopacket.NilDecodeFeedback); err != nil {
-		t.Fatal(err)
-	}
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
 	p.rawCap = -1
-	_, _, flow, _ := flows(50000, 53)
-	p.handleDNS(flow, &layers.UDP{SrcPort: 53, DstPort: 50000}, &msg, wire)
+	ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: net.IPv4(10, 0, 0, 2), DstIP: net.IPv4(10, 0, 0, 1)}
+	udp := &layers.UDP{SrcPort: 53, DstPort: 50000}
+	if err := udp.SetNetworkLayerForChecksum(ip); err != nil {
+		t.Fatal(err)
+	}
+	buf := gopacket.NewSerializeBuffer()
+	if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, ip, udp, gopacket.Payload(wire)); err != nil {
+		t.Fatal(err)
+	}
+	p.route(nil, gopacket.NewPacket(buf.Bytes(), layers.LayerTypeIPv4, gopacket.Default))
 	entries := drain(s)
 	if len(entries) != 1 {
 		t.Fatalf("got %d entries", len(entries))
@@ -68,14 +73,13 @@ func TestDNSRecordWireDetailsWithoutRaw(t *testing.T) {
 }
 
 func TestDNSRecordTTLPresenceJSON(t *testing.T) {
-	zero, positive := uint32(0), uint32(60)
 	for _, tc := range []struct {
 		record api.DNSRecord
 		want   string
 	}{
 		{api.DNSRecord{Name: "legacy", Type: "A"}, `{"name":"legacy","type":"A","data":""}`},
-		{api.DNSRecord{Name: "zero", Type: "A", TTL: &zero}, `{"name":"zero","type":"A","ttl":0,"data":""}`},
-		{api.DNSRecord{Name: "positive", Type: "A", TTL: &positive}, `{"name":"positive","type":"A","ttl":60,"data":""}`},
+		{api.DNSRecord{Name: "zero", Type: "A", TTL: 0, TTLPresent: true}, `{"name":"zero","type":"A","ttl":0,"data":""}`},
+		{api.DNSRecord{Name: "positive", Type: "A", TTL: 60, TTLPresent: true}, `{"name":"positive","type":"A","ttl":60,"data":""}`},
 	} {
 		data, err := json.Marshal(tc.record)
 		if err != nil {
@@ -88,7 +92,7 @@ func TestDNSRecordTTLPresenceJSON(t *testing.T) {
 		if err := json.Unmarshal(data, &decoded); err != nil {
 			t.Fatal(err)
 		}
-		if (decoded.TTL == nil) != (tc.record.TTL == nil) {
+		if decoded.TTLPresent != tc.record.TTLPresent || decoded.TTL != tc.record.TTL {
 			t.Errorf("TTL presence lost: %s", data)
 		}
 	}

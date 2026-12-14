@@ -2225,17 +2225,16 @@ func dnsRecords(rrs []layers.DNSResourceRecord) []api.DNSRecord {
 	}
 	out := make([]api.DNSRecord, 0, len(rrs))
 	for _, rr := range rrs {
-		var ttl *uint32
-		if rr.Type != layers.DNSTypeOPT {
-			value := rr.TTL
-			ttl = &value
-		}
 		out = append(out, api.DNSRecord{
-			Name: string(rr.Name),
-			Type: rr.Type.String(),
-			TTL:  ttl,
-			Data: dnsRecordData(rr),
+			Name:       string(rr.Name),
+			Type:       rr.Type.String(),
+			TTL:        rr.TTL,
+			TTLPresent: rr.Type != layers.DNSTypeOPT,
+			Data:       dnsRecordData(rr),
 		})
+		if rr.Type == layers.DNSTypeOPT {
+			out[len(out)-1].TTL = 0
+		}
 	}
 	return out
 }
