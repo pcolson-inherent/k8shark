@@ -1472,8 +1472,20 @@ func (p *pipeline) extendDNSStrictLocked(age, now time.Time) {
 
 func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte, ts time.Time) {
 	key := dnsKey(client, server, transport, dns.ID)
+	now := time.Now()
+	age := ts
+	if age.IsZero() && p.captureOpts.PcapFile == "" {
+		age = now
+	}
 	p.mu.Lock()
 	pend := p.dns[key]
+	var expired *dnsPending
+	if pend != nil && (pend.ts.IsZero() || !age.IsZero()) &&
+		correlationExpired(pend.ts, pend.fallbackAge, age.Add(-unansweredTimeout), now.Add(-unansweredTimeout)) {
+		expired = pend
+		p.expireDNSLocked(key, pend, age, now)
+		pend = nil
+	}
 	reason := pairingNoRequest
 	if pend != nil {
 		switch {
@@ -1489,6 +1501,9 @@ func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dn
 		}
 	}
 	p.mu.Unlock()
+	if expired != nil {
+		p.emitDNSNoReply(expired, "no reply observed")
+	}
 
 	var questions []dnsQuestion
 	if pend != nil {
@@ -1691,6 +1706,26 @@ func sweepStale[K comparable, V any](mu *sync.Mutex, m map[K]V, expired func(V) 
 	}
 }
 
+// expireDNSLocked removes one pending query and protects its key from reuse.
+func (p *pipeline) expireDNSLocked(key dnsPairKey, d *dnsPending, age, now time.Time) {
+	delete(p.dns, key)
+	markerTime := age
+	if p.captureOpts.PcapFile == "" {
+		markerTime = now
+	}
+	if markerTime.IsZero() {
+		p.extendDNSStrictLocked(markerTime, now)
+	} else {
+		until := markerTime.Add(unansweredTimeout)
+		if _, ok := p.dnsExpired[key]; ok || len(p.dnsExpired) < p.maxPending {
+			p.dnsExpired[key] = until
+		} else if until.After(p.dnsStrictUntil) {
+			p.dnsStrictUntil = until
+		}
+	}
+	p.releasePendingLocked(&d.charge)
+}
+
 // sweepDNS records ambiguity while holding the same lock as deletion, so a
 // reused key cannot slip between expiry and the marker. Markers are capped;
 // overflow falls back to the existing global strict interval.
@@ -1717,18 +1752,7 @@ func (p *pipeline) sweepDNS(now, cutoff, fallbackCutoff time.Time) {
 		p.mu.Lock()
 		for _, key := range stale[i:end] {
 			if d := p.dns[key]; d != nil && correlationExpired(d.ts, d.fallbackAge, cutoff, fallbackCutoff) {
-				delete(p.dns, key)
-				markerTime := now
-				if p.captureOpts.PcapFile == "" {
-					markerTime = time.Now()
-				}
-				until := markerTime.Add(unansweredTimeout)
-				if _, ok := p.dnsExpired[key]; ok || len(p.dnsExpired) < p.maxPending {
-					p.dnsExpired[key] = until
-				} else if until.After(p.dnsStrictUntil) {
-					p.dnsStrictUntil = until
-				}
-				p.releasePendingLocked(&d.charge)
+				p.expireDNSLocked(key, d, now, time.Now())
 				removed = append(removed, d)
 			}
 		}

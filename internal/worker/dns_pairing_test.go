@@ -358,3 +358,81 @@ func TestDNSReuseUntimestampedFallbackExpiry(t *testing.T) {
 		})
 	}
 }
+
+func TestDNSResponseExpiryMatchesSweep(t *testing.T) {
+	for _, transport := range []string{"udp", "tcp"} {
+		for _, replay := range []bool{false, true} {
+			for _, sweep := range []bool{false, true} {
+				for _, delta := range []time.Duration{unansweredTimeout - time.Second, unansweredTimeout, unansweredTimeout + time.Second} {
+					t.Run(fmt.Sprintf("%s/replay=%t/sweep=%t/delta=%s", transport, replay, sweep, delta), func(t *testing.T) {
+						s := newSink("", "", "n", discardLogger())
+						p := newPipeline(s, "n", "", discardLogger())
+						if replay {
+							p.captureOpts.PcapFile = "replay.pcap"
+						}
+						client := api.Endpoint{IP: "10.0.0.1", Port: 40000}
+						server := api.Endpoint{IP: "10.0.0.2", Port: 53}
+						start := time.Now().Add(-time.Minute)
+						query := &layers.DNS{ID: 7, Questions: dnsTestQuestion("a.example", layers.DNSTypeA)}
+						p.dnsQuery(client, server, transport, query, nil, start)
+						if sweep {
+							p.gcCorrelations(start.Add(delta), false)
+						}
+						p.dnsResponse(client, server, transport, &layers.DNS{ID: 7, QR: true, Questions: query.Questions}, nil, start.Add(delta))
+						got := drain(s)
+						if delta <= unansweredTimeout {
+							if len(got) != 1 || got[0].Pairing != "" || !got[0].HasLatency() {
+								t.Fatalf("paired response = %+v", got)
+							}
+						} else {
+							if len(got) != 2 || got[0].PairingReason != "no reply observed" || got[1].Pairing != api.PairingUnpairedResponse {
+								t.Fatalf("expired response = %+v", got)
+							}
+							p.dnsQuery(client, server, transport, query, nil, start.Add(delta))
+							p.dnsResponse(client, server, transport, &layers.DNS{ID: 7, QR: true}, nil, start.Add(delta))
+							if entries := drain(s); len(entries) != 1 || entries[0].PairingReason != "ambiguous transaction ID without echoed question" {
+								t.Fatalf("reused key = %+v", entries)
+							}
+							p.dnsResponse(client, server, transport, &layers.DNS{ID: 7, QR: true, Questions: query.Questions}, nil, start.Add(delta))
+							drain(s)
+						}
+						if n := pendingBytesNow(p); n != 0 {
+							t.Fatalf("pending bytes = %d", n)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestDNSUntimedResponseExpiry(t *testing.T) {
+	for _, replay := range []bool{false, true} {
+		for _, sweep := range []bool{false, true} {
+			t.Run(fmt.Sprintf("replay=%t/sweep=%t", replay, sweep), func(t *testing.T) {
+				s := newSink("", "", "n", discardLogger())
+				p := newPipeline(s, "n", "", discardLogger())
+				if replay {
+					p.captureOpts.PcapFile = "replay.pcap"
+				}
+				client := api.Endpoint{IP: "10.0.0.1", Port: 40000}
+				server := api.Endpoint{IP: "10.0.0.2", Port: 53}
+				query := &layers.DNS{ID: 7, Questions: dnsTestQuestion("a.example", layers.DNSTypeA)}
+				p.dnsQuery(client, server, "udp", query, nil, time.Time{})
+				p.mu.Lock()
+				p.dns[dnsKey(client, server, "udp", 7)].fallbackAge = time.Now().Add(-unansweredTimeout - time.Second)
+				p.mu.Unlock()
+				if sweep {
+					p.gcCorrelations(time.Now(), false)
+				}
+				p.dnsResponse(client, server, "udp", &layers.DNS{ID: 7, QR: true, Questions: query.Questions}, nil, time.Time{})
+				if got := drain(s); len(got) != 2 || got[0].PairingReason != "no reply observed" || got[1].Pairing != api.PairingUnpairedResponse {
+					t.Fatalf("untimed response = %+v", got)
+				}
+				if n := pendingBytesNow(p); n != 0 {
+					t.Fatalf("pending bytes = %d", n)
+				}
+			})
+		}
+	}
+}
