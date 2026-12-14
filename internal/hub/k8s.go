@@ -230,19 +230,19 @@ func (r *resolver) get(ctx context.Context, path, accept string, out any) bool {
 }
 
 func (r *resolver) getJSON(ctx context.Context, path, accept string, out any) (int, error) {
-	return r.getBody(ctx, path, accept, r.token, func(body io.Reader) error {
+	token, err := serviceAccountToken(r.tokenFile, r.token)
+	if err != nil {
+		return 0, err
+	}
+	return r.getBody(ctx, path, accept, token, func(body io.Reader) error {
 		return json.NewDecoder(body).Decode(out)
 	})
 }
 
 func (r *resolver) getScopeJSON(ctx context.Context, path string, out any) (int, error) {
-	token := r.token
-	if r.tokenFile != "" {
-		data, err := os.ReadFile(r.tokenFile)
-		if err != nil {
-			return 0, err
-		}
-		token = string(data)
+	token, err := serviceAccountToken(r.tokenFile, r.token)
+	if err != nil {
+		return 0, err
 	}
 	return r.getBody(ctx, path, "", token, func(body io.Reader) error {
 		const limit = 32 << 20
@@ -256,6 +256,19 @@ func (r *resolver) getScopeJSON(ctx context.Context, path string, out any) (int,
 		}
 		return nil
 	})
+}
+
+// serviceAccountToken reads the current projected token on each request. A
+// configured but unreadable file must not fall back to a stale token.
+func serviceAccountToken(path, fallback string) (string, error) {
+	if path == "" {
+		return fallback, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
 }
 
 // getBody calls read only for a successful response and closes the body afterward.

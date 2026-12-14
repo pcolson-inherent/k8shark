@@ -55,6 +55,7 @@ type captureManager struct {
 	client          *http.Client
 	api             string
 	token           string
+	tokenFile       string
 	namespace       string
 	name            string
 	defaultDuration time.Duration
@@ -123,7 +124,7 @@ func newCaptureManager(namespace, name string, defaultDuration, maxDuration time
 	if !r.enabled() {
 		return &captureManager{namespace: namespace, name: name, defaultDuration: defaultDuration, maxDuration: maxDuration}
 	}
-	return &captureManager{client: r.client, api: r.api, token: r.token, namespace: namespace, name: name, defaultDuration: defaultDuration, maxDuration: maxDuration}
+	return &captureManager{client: r.client, api: r.api, token: r.token, tokenFile: r.tokenFile, namespace: namespace, name: name, defaultDuration: defaultDuration, maxDuration: maxDuration}
 }
 
 func (m *captureManager) available() bool { return m != nil && m.client != nil }
@@ -309,7 +310,11 @@ func (m *captureManager) get(ctx context.Context) (daemonSet, error) {
 	if err != nil {
 		return ds, err
 	}
-	req.Header.Set("Authorization", "Bearer "+m.token)
+	token, err := serviceAccountToken(m.tokenFile, m.token)
+	if err != nil {
+		return ds, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := m.client.Do(req)
 	if err != nil {
 		return ds, err
@@ -359,7 +364,11 @@ func (m *captureManager) patch(ctx context.Context, ds daemonSet, state string, 
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+m.token)
+	token, err := serviceAccountToken(m.tokenFile, m.token)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/merge-patch+json")
 	resp, err := m.client.Do(req)
 	if err != nil {
