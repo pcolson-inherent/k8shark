@@ -431,6 +431,42 @@ func TestSniffedRedisRepliesOnOpenStreams(t *testing.T) {
 	}
 }
 
+func TestSniffedRedisArrayReplyBeforeRequestEnqueued(t *testing.T) {
+	for _, transport := range []string{"nonstandard-port", "decrypted"} {
+		t.Run(transport, func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "", discardLogger())
+			client := connID{srcIP: "client", dstIP: "server", srcPort: 50000, dstPort: 6380}
+			server := connID{srcIP: client.dstIP, dstIP: client.srcIP, srcPort: client.dstPort, dstPort: client.srcPort}
+			reader, writer := io.Pipe()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if transport == "nonstandard-port" {
+					p.consumeStreamID(server, reader)
+				} else {
+					h2 := p.newH2Pair(client)
+					p.consumeSniffedStream(server, reader, false, &h2Direction{pair: h2, side: 1})
+				}
+			}()
+			defer func() { _ = writer.Close(); <-done }()
+			if _, err := io.WriteString(writer, "*1\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			p.consumeSniffedID(client, strings.NewReader("*2\r\n$4\r\nMGET\r\n$1\r\na\r\n"), true)
+			go func() { _, _ = io.WriteString(writer, "$1\r\na\r\n") }()
+			select {
+			case e := <-s.ch:
+				if e.Request.Command != "MGET a" || e.Response.Summary == "" || e.Pairing != "" {
+					t.Fatalf("unexpected entry: %+v", e)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("array reply was not paired")
+			}
+		})
+	}
+}
+
 // TestChanPipeTruncatesOnLag exercises chanPipe's backpressure policy directly:
 // push must never block, and once the buffer overflows the pipe delivers the
 // already-buffered prefix in order and then EOF (a clean truncation) rather than

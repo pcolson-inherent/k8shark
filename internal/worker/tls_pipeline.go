@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -276,6 +277,13 @@ func (p *pipeline) consumeSniffedStream(c connID, r io.Reader, isRequest bool, h
 		// An array may be either a command or a reply. A queued request
 		// supplies stronger direction evidence than the array marker.
 		if first, _ := br.Peek(1); len(first) == 1 && first[0] == '*' {
+			req = isRequest
+			// TLS read/write is a process-relative hint. Inspect the first
+			// array element before consulting the queue, since the opposite
+			// reader may not have enqueued its request yet.
+			if h2 != nil && wire == nil && redisArrayStartsCommand(br) {
+				req = true
+			}
 			p.mu.Lock()
 			if cs := p.conns[c.key()]; cs != nil && len(cs.reqs) > 0 && cs.reqs[0].protocol == api.ProtocolRedis {
 				src, _ := c.endpoints()
@@ -297,6 +305,45 @@ func (p *pipeline) consumeSniffedStream(c connID, r io.Reader, isRequest bool, h
 		// can't parse — so it is also the safe fallback for unrecognized data.
 		p.consumeHTTPWithTiming(c, br, wire, br)
 	}
+}
+
+// redisArrayStartsCommand recognizes common command names without consuming
+// bytes or waiting for the rest of a potentially large array.
+func redisArrayStartsCommand(br *bufio.Reader) bool {
+	for n := 1; n <= 128; n++ {
+		b, err := br.Peek(n)
+		if err != nil {
+			return false
+		}
+		first := strings.Index(string(b), "\r\n")
+		if first < 0 || len(b) <= first+2 {
+			continue
+		}
+		if b[first+2] != '$' {
+			return false
+		}
+		second := strings.Index(string(b[first+2:]), "\r\n")
+		if second < 0 {
+			continue
+		}
+		start := first + 2 + second + 2
+		length, err := strconv.Atoi(string(b[first+3 : first+2+second]))
+		if err != nil || length < 1 || length > 32 {
+			return false
+		}
+		if len(b) < start+length+2 {
+			continue
+		}
+		if string(b[start+length:start+length+2]) != "\r\n" {
+			return false
+		}
+		switch strings.ToUpper(string(b[start : start+length])) {
+		case "PING", "GET", "SET", "MGET", "MSET", "DEL", "EXISTS", "AUTH", "HELLO", "SELECT", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE", "PUBLISH", "SPUBLISH", "LRANGE", "HGET", "HGETALL", "HSET", "SCAN", "MULTI", "EXEC", "QUIT", "COMMAND", "CLIENT", "CONFIG", "INFO", "EVAL", "EVALSHA":
+			return true
+		}
+		return false
+	}
+	return false
 }
 
 // sniffTLS peeks the head of a decrypted stream and returns the L7 protocol
