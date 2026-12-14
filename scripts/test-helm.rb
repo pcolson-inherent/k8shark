@@ -98,6 +98,20 @@ peers = chart("--set", "networkPolicy.hubExtraFrom[0].namespaceSelector.matchLab
 check(ingress(peers, "k8shark-hub").dig(0, "from") == [worker_peer, front_peer, prom_peer], "hub must append extra peers")
 check(ingress(peers, "k8shark-front").dig(0, "from") == [ingress_peer], "front must allow only configured peers")
 
+[80, 8080].each do |port|
+  documents = chart("--set", "networkPolicy.frontExtraFrom[0].podSelector.matchLabels.app=ingress",
+                    *(port == 80 ? [] : ["--set", "front.port=#{port}"]))
+  front = pod(documents, "k8shark-front").dig("containers", 0)
+  service = documents.find { |doc| doc["kind"] == "Service" && doc.dig("metadata", "name") == "k8shark-front" }
+  check(service.dig("spec", "ports", 0) == { "name" => "http", "port" => port, "targetPort" => 80 },
+        "the named front Service port must expose #{port} and target nginx on 80")
+  check(front.dig("ports", 0, "containerPort") == 80 &&
+        front.dig("readinessProbe", "httpGet", "port") == 80 &&
+        front.dig("livenessProbe", "httpGet", "port") == 80 &&
+        ingress(documents, "k8shark-front").dig(0, "ports", 0, "port") == 80,
+        "front container, probes and NetworkPolicy must use the nginx listener port")
+end
+
 ["hub.apiToken=read", "hub.apiToken=read,hub.workerToken=read,hub.adminToken=admin",
  "hub.apiToken=read,hub.workerToken=worker,hub.adminToken=worker"].each do |values|
   _, errors, status = render("--set-string", values)

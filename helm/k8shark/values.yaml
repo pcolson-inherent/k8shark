@@ -162,6 +162,7 @@ hub:
   extraLabels: {}
 
 front:
+  # Port exposed by the Service. The front container listens on port 80.
   port: 80
   # List each DNS hostname an Ingress or load balancer sends in its Host header.
   # Add the Service FQDN here if the cluster uses a custom DNS suffix.

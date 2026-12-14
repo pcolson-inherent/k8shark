@@ -22,18 +22,13 @@ func proxyCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			pf, err := k8s.PortForward(ctx, namespace, "k8shark-front", frontPort, config.DefaultFrontPort)
-			if err != nil {
-				return err
-			}
-			url := fmt.Sprintf("http://localhost:%d", frontPort)
-			fmt.Printf("\n  Dashboard: %s\n  Press Ctrl-C to stop.\n\n", url)
-			if !noBrowser {
-				k8s.OpenBrowser(url)
-			}
-			<-ctx.Done()
-			_ = pf.Process.Kill()
-			return nil
+			return k8s.PortForward(ctx, namespace, "k8shark-front", frontPort, "http", func(port int) {
+				url := fmt.Sprintf("http://localhost:%d", port)
+				fmt.Printf("\n  Dashboard: %s\n  Press Ctrl-C to stop.\n\n", url)
+				if !noBrowser {
+					k8s.OpenBrowser(url)
+				}
+			})
 		},
 	}
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", config.DefaultNamespace, "namespace of the install")

@@ -47,7 +47,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       ports:
         - protocol: TCP
-          port: {{ $.Values.front.port }}
+          port: 80
   {{- else }}
   ingress: []
   {{- end }}
