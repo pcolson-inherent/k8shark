@@ -1,3 +1,8 @@
+{{- range $field, $value := dict "worker.demo" .Values.worker.demo "worker.tls.enabled" .Values.worker.tls.enabled "worker.tls.goTLS" .Values.worker.tls.goTLS }}
+{{- if not (or (kindIs "bool" $value) (kindIs "invalid" $value)) }}
+{{- fail (printf "%s must be a boolean (true or false)" $field) }}
+{{- end }}
+{{- end }}
 {{- $target := .Values.capture.target }}
 {{- $targeted := or $target.namespaces $target.podName $target.podSelector }}
 {{- if and $targeted (or .Values.worker.demo .Values.worker.tls.enabled .Values.worker.tls.goTLS .Values.cilium.hubble.enabled .Values.isolation.demo) }}
@@ -20,6 +25,10 @@ metadata:
      shipped in the TLS secret (cert-manager includes one). Only the ca.crt
      key is projected — the DaemonSet must never see the hub's private key. */}}
 {{- $hubCA := and .Values.hub.tls.enabled .Values.hub.tls.caFromSecret }}
+{{- $debugfs := .Values.worker.tls.debugfs }}
+{{- if not (or (kindIs "invalid" $debugfs) (kindIs "bool" $debugfs)) }}
+{{- fail "worker.tls.debugfs must be a boolean or null" }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -97,7 +106,11 @@ spec:
             {{- if .Values.worker.httpPorts }}
             - --http-ports={{ join "," .Values.worker.httpPorts }}
             {{- end }}
-            {{- if not .Values.worker.capture.redactHeaders }}
+            {{- $redactHeaders := .Values.worker.capture.redactHeaders }}
+            {{- if not (or (kindIs "invalid" $redactHeaders) (kindIs "bool" $redactHeaders)) }}
+            {{- fail "worker.capture.redactHeaders must be a boolean or null" }}
+            {{- end }}
+            {{- if and (kindIs "bool" $redactHeaders) (not $redactHeaders) }}
             - --redact-headers=false
             {{- end }}
             {{- if .Values.worker.capture.redactPGParams }}
@@ -135,8 +148,17 @@ spec:
             {{- if eq $profile "full" }}
             - --raw-bytes=512
             {{- end }}
-            {{- else if or $raw (eq $profile "metadata") }}
-            - --raw-bytes={{ int64 $raw }}
+            {{- else }}
+            {{- /* Check the decimal magnitude before int64 can coerce invalid input to zero. */}}
+            {{- $rawText := toString $raw }}
+            {{- $rawDigits := trimPrefix "-" (trimPrefix "+" $rawText) }}
+            {{- $rawLimit := ternary "9223372036854775808" "9223372036854775807" (hasPrefix "-" $rawText) }}
+            {{- if or (not (regexMatch "^[+-]?(0|[1-9][0-9]*)$" $rawText)) (gt (len $rawDigits) 19) (and (eq (len $rawDigits) 19) (gt $rawDigits $rawLimit)) }}
+            {{- fail "worker.capture.rawBytes must be null or a signed 64-bit decimal integer without leading zeros" }}
+            {{- end }}
+            {{- if or $raw (eq $profile "metadata") }}
+            - --raw-bytes={{ int64 $rawText }}
+            {{- end }}
             {{- end }}
             {{- with dig "budgets" "pendingBytes" 0 .Values.worker | int64 }}
             - --pending-budget-bytes={{ . }}
@@ -209,7 +231,7 @@ spec:
             - { name: bpffs, mountPath: /sys/fs/bpf, mountPropagation: HostToContainer }
             - { name: btf, mountPath: /sys/kernel/btf, readOnly: true }
             - { name: hostproc, mountPath: /host/proc, readOnly: true }
-            {{- if .Values.worker.tls.debugfs }}
+            {{- if $debugfs }}
             - { name: debugfs, mountPath: /sys/kernel/debug }
             {{- end }}
             {{- end }}
@@ -225,7 +247,7 @@ spec:
         - { name: bpffs, hostPath: { path: /sys/fs/bpf, type: DirectoryOrCreate } }
         - { name: btf, hostPath: { path: /sys/kernel/btf, type: Directory } }
         - { name: hostproc, hostPath: { path: /proc, type: Directory } }
-        {{- if .Values.worker.tls.debugfs }}
+        {{- if $debugfs }}
         - { name: debugfs, hostPath: { path: /sys/kernel/debug, type: Directory } }
         {{- end }}
         {{- end }}

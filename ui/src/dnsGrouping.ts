@@ -16,7 +16,7 @@ import type { Entry } from "./types";
 // Bounds: a sequence is a short run of queries, and the view stays bounded.
 export const DNS_SEQ_GAP_MS = 5_000; // max gap between consecutive queries in a sequence
 export const DNS_SEQ_MAX = 8;        // max queries kept per sequence
-export const DNS_SEQ_OPEN_MAX = 32;  // max pending suffix candidates per pod and qtype
+export const DNS_SEQ_OPEN_MAX = 32;  // max pending suffix candidates per pod, type and class
 
 export type DnsReplyState =
   | "observed"       // paired entry: a reply with a known outcome was observed
@@ -31,6 +31,7 @@ export interface DnsObservation {
   pod: string;           // source identity: namespace/name, or ip when unenriched
   qname: string;
   qtype: string;         // "" when the wire question carried no type
+  qclass: string;        // "" when neither side carried the class
   transport: "udp" | "tcp" | "";
   outcome: string;       // dns outcome: "", "answer", "nxdomain", … or "no-reply"
   rcode: string;         // wire rcode when observed
@@ -76,6 +77,7 @@ function toObservation(e: Entry): DnsObservation {
     pod: podLabel(e),
     qname: question?.name ?? e.request.question ?? e.response.question ?? "",
     qtype: question?.type ?? "",
+    qclass: rq?.questions?.[0]?.class || rs?.questions?.[0]?.class || "",
     transport: rq?.transport ?? rs?.transport ?? "",
     outcome: rs?.outcome ?? rq?.outcome ?? "",
     rcode: rs?.rcode ?? rq?.rcode ?? "",
@@ -94,6 +96,12 @@ function byTime(a: DnsObservation, b: DnsObservation): number {
 // without its query is not evidence that a query was sent.
 function isQuerySide(o: DnsObservation): boolean {
   return o.replyState !== "response-only";
+}
+
+// Paired entries are timestamped at query start. Elapsed time locates the
+// observed reply, to the millisecond precision reported by the worker.
+function replyReachedBy(o: DnsObservation, nextTs: number): boolean {
+  return o.elapsedMs >= 0 && o.ts + o.elapsedMs <= nextTs;
 }
 
 // A TCP retry is only inferred when the UDP attempt did not yield a usable
@@ -143,6 +151,7 @@ function findSearchSuffixChains(list: DnsObservation[], sequences: DnsSequence[]
     for (const [candidate, observation] of [...pending].reverse()) {
       if (lastTs - observation.ts > DNS_SEQ_GAP_MS) break;
       if (!candidate.startsWith(name + ".")) continue;
+      if (!replyReachedBy(observation, lastTs)) continue;
       lastTs = observation.ts;
       pending.delete(candidate);
       if (run.length < DNS_SEQ_MAX) run.push(observation);
@@ -163,41 +172,48 @@ function findSequences(observations: DnsObservation[]): DnsSequence[] {
   const sequences: DnsSequence[] = [];
   const queries = observations.filter(isQuerySide);
 
-  // UDP→TCP fallback: same pod, qname and qtype, UDP attempt first, TCP
-  // query observed within the retry window. Never inferred from a UDP
-  // attempt that got a usable answer.
+  // Legacy questions with no class can group with one another. Keep them
+  // separate from every known class rather than assuming IN.
   const byName = new Map<string, DnsObservation[]>();
   for (const o of queries) {
     if (!o.qname || !o.qtype) continue; // never correlate without a full question
-    const key = `${o.pod}\n${o.qname}\n${o.qtype}`;
+    const key = `${o.pod}\n${o.qname}\n${o.qtype}\n${o.qclass}`;
     const list = byName.get(key);
     if (list) list.push(o);
     else byName.set(key, [o]);
   }
   for (const list of byName.values()) {
+    const matchedUdp = new Set<DnsObservation>();
     for (let i = 0; i < list.length; i++) {
-      const udp = list[i];
-      if (udp.transport !== "udp" || !udpAttemptWarrantsTcpRetry(udp)) continue;
-      const tcp = list.slice(i + 1).find((o) => o.transport === "tcp");
-      if (!tcp || tcp.ts - udp.ts > DNS_SEQ_GAP_MS) continue;
-      sequences.push({
-        kind: "udp-tcp-fallback",
-        inferred: true,
-        observations: [udp, tcp],
-        answerObserved: tcp.replyState === "observed" && tcp.outcome === "answer",
-        summary: udp.truncated
-          ? `UDP→TCP fallback (inferred): truncated UDP reply for "${udp.qname}", then a TCP query observed.`
-          : `UDP→TCP fallback (inferred): no usable UDP answer for "${udp.qname}", then a TCP query observed.`,
-      });
+      const tcp = list[i];
+      if (tcp.transport !== "tcp") continue;
+      // Use the most recent eligible, unmatched UDP query for each TCP query.
+      for (let j = i - 1; j >= 0; j--) {
+        const udp = list[j];
+        if (tcp.ts - udp.ts > DNS_SEQ_GAP_MS) break;
+        if (udp.transport !== "udp" || matchedUdp.has(udp) || !udpAttemptWarrantsTcpRetry(udp)) continue;
+        if (udp.replyState === "observed" && !replyReachedBy(udp, tcp.ts)) continue;
+        matchedUdp.add(udp);
+        sequences.push({
+          kind: "udp-tcp-fallback",
+          inferred: true,
+          observations: [udp, tcp],
+          answerObserved: tcp.replyState === "observed" && tcp.outcome === "answer",
+          summary: udp.replyState === "observed" && udp.truncated
+            ? `UDP→TCP fallback (inferred): truncated UDP reply for "${udp.qname}", then a TCP query observed.`
+            : `UDP→TCP fallback (inferred): no usable UDP answer for "${udp.qname}", then a TCP query observed.`,
+        });
+        break;
+      }
     }
   }
 
-  // Search-suffix candidates must be in the same pod and qtype as the
+  // Search-suffix candidates must share the pod, type and class of the
   // eventual unsuffixed query.
   const byType = new Map<string, DnsObservation[]>();
   for (const o of queries) {
     if (!o.qtype || !o.qname) continue; // never correlate without a full question
-    const key = `${o.pod}\n${o.qtype}`;
+    const key = `${o.pod}\n${o.qtype}\n${o.qclass}`;
     const list = byType.get(key);
     if (list) list.push(o);
     else byType.set(key, [o]);

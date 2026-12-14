@@ -42,6 +42,7 @@ function paired(opts: {
   pod: string;
   qname: string;
   qtype: string;
+  qclass?: string | null;
   transport: "udp" | "tcp";
   outcome: DnsOutcome;
   rcode: string;
@@ -49,9 +50,14 @@ function paired(opts: {
   at: number;
   elapsedMs?: number;
 }): Entry {
+  const question = {
+    name: opts.qname,
+    type: opts.qtype,
+    ...(opts.qclass === null ? {} : { class: opts.qclass ?? "IN" }),
+  };
   const respDns: DNSDetail = {
     id: 1234,
-    questions: [{ name: opts.qname, type: opts.qtype, class: "IN" }],
+    questions: [question],
     transport: opts.transport,
     truncated: opts.truncated ?? false,
     outcome: opts.outcome,
@@ -73,7 +79,7 @@ function paired(opts: {
       question: opts.qname,
       dns: {
         id: 1234,
-        questions: [{ name: opts.qname, type: opts.qtype, class: "IN" }],
+        questions: [question],
         transport: opts.transport,
         truncated: false,
         authoritative: false,
@@ -175,6 +181,18 @@ function responseOnly(opts: {
 }
 
 describe("groupDns: search-suffix retry chains", () => {
+  it("uses each NXDOMAIN reply time when building a suffix chain", () => {
+    const first = paired({ pod: POD_A, qname: "svc.first.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000, elapsedMs: 100 });
+    const second = paired({ pod: POD_A, qname: "svc.second.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_020 });
+    const bare = paired({ pod: POD_A, qname: "svc", qtype: "A", transport: "udp", outcome: "answer", rcode: "0", at: 1_200 });
+
+    expect(groupDns([first, second, bare]).sequences.map((s) => s.observations.map((o) => o.id)))
+      .toEqual([[second.id, bare.id]]);
+    const sequentialSecond = { ...second, timestamp: new Date(1_100).toISOString() };
+    expect(groupDns([first, sequentialSecond, bare]).sequences.map((s) => s.observations.map((o) => o.id)))
+      .toEqual([[first.id, second.id, bare.id]]);
+  });
+
   it("joins a suffix chain that ends on the bare name, labelled inferred, success only on an observed answer", () => {
     const entries: Entry[] = [
       paired({ pod: POD_A, qname: "svc.shop.svc.cluster.local", qtype: "A", transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000 }),
@@ -399,6 +417,37 @@ describe("groupDns: conservative non-joining", () => {
 });
 
 describe("groupDns: UDP→TCP fallback inference", () => {
+  const truncatedUdp = (at: number, elapsedMs = 3) =>
+    paired({ pod: POD_A, qname: "big.example.com", qtype: "A", transport: "udp", outcome: "other", rcode: "0", truncated: true, at, elapsedMs });
+  const tcpAnswer = (at: number) =>
+    paired({ pod: POD_A, qname: "big.example.com", qtype: "A", transport: "tcp", outcome: "answer", rcode: "0", at });
+
+  it("requires the truncated UDP reply to precede the TCP query", () => {
+    const udp = truncatedUdp(1_000, 100);
+    const overlappingTcp = tcpAnswer(1_020);
+    const laterTcp = tcpAnswer(1_101);
+    expect(groupDns([udp, overlappingTcp]).sequences).toEqual([]);
+    expect(groupDns([udp, overlappingTcp, laterTcp]).sequences.map((s) => s.observations.map((o) => o.id)))
+      .toEqual([[udp.id, laterTcp.id]]);
+  });
+
+  it("uses a single TCP query once when multiple UDP attempts qualify", () => {
+    const first = truncatedUdp(1_000);
+    const second = truncatedUdp(1_100);
+    const tcp = tcpAnswer(1_200);
+    expect(groupDns([first, second, tcp]).sequences.map((s) => s.observations.map((o) => o.id)))
+      .toEqual([[second.id, tcp.id]]);
+  });
+
+  it("keeps two distinct UDP/TCP pairs", () => {
+    const first = truncatedUdp(1_000);
+    const firstTcp = tcpAnswer(1_100);
+    const second = truncatedUdp(1_200);
+    const secondTcp = tcpAnswer(1_300);
+    expect(groupDns([first, firstTcp, second, secondTcp]).sequences.map((s) => s.observations.map((o) => o.id)))
+      .toEqual([[first.id, firstTcp.id], [second.id, secondTcp.id]]);
+  });
+
   it("labels a fallback when a truncated UDP reply is followed by a TCP query", () => {
     const entries: Entry[] = [
       paired({ pod: POD_A, qname: "big.example.com", qtype: "A", transport: "udp", outcome: "other", rcode: "0", truncated: true, at: 1_000 }),
@@ -422,14 +471,18 @@ describe("groupDns: UDP→TCP fallback inference", () => {
     expect(groupDns(entries).sequences.filter((s) => s.kind === "udp-tcp-fallback")).toHaveLength(0);
   });
 
-  it("infers a fallback when the UDP attempt went untracked or no-reply and TCP follows in-window", () => {
+  it.each([
+    { outcome: undefined, reason: "pending memory budget exhausted", replyState: "untracked" },
+    { outcome: "no-reply" as const, reason: "no reply observed", replyState: "no-reply" },
+  ])("infers a fallback from a UDP attempt with reply state $replyState", ({ outcome, reason, replyState }) => {
     const entries: Entry[] = [
-      queryOnly({ pod: POD_A, qname: "big.example.com", qtype: "A", transport: "udp", pairingReason: "pending memory budget exhausted", at: 1_000 }),
+      queryOnly({ pod: POD_A, qname: "big.example.com", qtype: "A", transport: "udp", outcome, pairingReason: reason, at: 1_000 }),
       paired({ pod: POD_A, qname: "big.example.com", qtype: "A", transport: "tcp", outcome: "answer", rcode: "0", at: 1_500 }),
     ];
     const g = groupDns(entries);
     const fb = g.sequences.filter((s) => s.kind === "udp-tcp-fallback");
     expect(fb).toHaveLength(1);
+    expect(fb[0].observations[0].replyState).toBe(replyState);
     // No truncation was observed, so the summary must not claim one.
     expect(fb[0].summary).toContain("no usable UDP answer");
     expect(fb[0].summary).not.toContain("truncated");
@@ -442,6 +495,24 @@ describe("groupDns: UDP→TCP fallback inference", () => {
       paired({ pod: POD_A, qname: "big.example.com", qtype: "A", transport: "tcp", outcome: "answer", rcode: "0", at: 1_000 + DNS_SEQ_GAP_MS + 1 }),
     ];
     expect(groupDns(entries).sequences.filter((s) => s.kind === "udp-tcp-fallback")).toHaveLength(0);
+  });
+});
+
+describe("groupDns: question classes", () => {
+  it.each([
+    { first: "CH", second: "IN", matches: false },
+    { first: "CH", second: "CH", matches: true },
+    { first: null, second: "IN", matches: false },
+    { first: null, second: null, matches: true },
+  ])("groups fallback and suffix retries for classes $first and $second only when compatible", ({ first, second, matches }) => {
+    const question = { pod: POD_A, qtype: "TXT", qname: "svc" };
+    const truncated = paired({ ...question, qclass: first, transport: "udp", outcome: "other", rcode: "0", truncated: true, at: 1_000 });
+    const tcp = paired({ ...question, qclass: second, transport: "tcp", outcome: "answer", rcode: "0", at: 1_100 });
+    const suffixed = paired({ ...question, qname: "svc.search.local", qclass: first, transport: "udp", outcome: "nxdomain", rcode: "3", at: 1_000 });
+    const bare = paired({ ...question, qclass: second, transport: "udp", outcome: "answer", rcode: "0", at: 1_100 });
+
+    expect(groupDns([truncated, tcp]).sequences.map((s) => s.kind)).toEqual(matches ? ["udp-tcp-fallback"] : []);
+    expect(groupDns([suffixed, bare]).sequences.map((s) => s.kind)).toEqual(matches ? ["search-suffix"] : []);
   });
 });
 

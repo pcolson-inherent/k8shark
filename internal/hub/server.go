@@ -884,6 +884,8 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			row.info.Version = version
 			row.info.Connected = true
 			row.info.CaptureLive = false // wait for this connection's first report
+			row.info.CaptureTLS = false
+			row.info.CapturePaused = false
 			row.info.ConnectedAt = now
 			row.info.LastSeen = now
 			s.workerConns[node] = send

@@ -285,7 +285,7 @@ worker:
   terminationGracePeriodSeconds: 10
   # demo: generate synthetic traffic instead of capturing real packets.
   # Handy for a first look on clusters where privileged capture is disallowed.
-  demo: false
+  demo: false    # YAML boolean true/false (null leaves demo off)
   # Capture interface ("" = any). If the running packet source fails, the
   # worker exits so Kubernetes can restart it. Startup without NET_RAW
   # can still run eBPF TLS capture when enabled.
@@ -329,7 +329,10 @@ worker:
     captureBodies: null # true/false (full: true, metadata: false); quoted values are rejected
     headers: ""         # all | essential (full: all, metadata: essential)
     bodyBytes: 0        # 0 = default 4096; max body bytes per direction
-    # rawBytes: max raw bytes hex-dumped per direction; null = 512 with the
+    # rawBytes: max raw bytes hex-dumped per direction. Accepts null, a decimal
+    # integer, or its decimal string form (signed 64-bit, no leading zeros).
+    # Negative disables raw samples, zero selects the binary default (2048),
+    # and positive values set the byte limit. Null = 512 with the
     # full profile, disabled with metadata. An upgrade with --reuse-values from
     # an older chart carries 512 forward, which keeps raw samples on under
     # metadata: pass rawBytes=null there. The full profile ships 512
@@ -363,6 +366,7 @@ worker:
     # are masked with '*' in place (same length, so PCAP export still frames).
     # Other secrets in raw bodies are not detected — set rawBytes to -1 to
     # close the raw path entirely.
+    # Only boolean false disables redaction; null retains the enabled default.
     redactHeaders: true
     # redactPGParams: replace every Postgres Bind parameter value with
     # [REDACTED]. Off by default — unlike redactHeaders, bind params carry no
@@ -392,10 +396,12 @@ worker:
   # BPF/PERFMON/SYS_ADMIN/SYS_RESOURCE/SYS_PTRACE capabilities and bpffs/btf/
   # hostproc mounts below — all gated on tls.enabled so the default
   # AF_PACKET-only install keeps today's narrower privilege set.
+  # enabled and goTLS take YAML booleans true/false. Null leaves them off.
   tls:
     enabled: false # attach OpenSSL/boringssl uprobes to decrypt TLS traffic
     goTLS: false   # Go crypto/tls uprobes — Phase 2b, not implemented yet
-    debugfs: false # mount /sys/kernel/debug; usually unnecessary on modern kernels
+    # Only boolean true mounts /sys/kernel/debug when TLS is enabled; null leaves it off.
+    debugfs: false # usually unnecessary on modern kernels
   # AF_PACKET capture needs elevated privileges and the host network namespace.
   hostNetwork: true
   # privileged: false relies on the capabilities listed above (NET_RAW/
