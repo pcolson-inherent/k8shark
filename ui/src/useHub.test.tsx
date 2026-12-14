@@ -193,12 +193,22 @@ describe("useHub", () => {
     act(() => {
       reconnect.onopen?.();
       reconnect.emit({ type: "stats", stats });
-      reconnect.emit({ type: "entryBatch", entries: [row(1), row(2, 1), row(3), row(3, 1), row(4), row(4)] });
+      reconnect.emit({ type: "entryBatch", replaySeqs: [1, 3, 4], entries: [row(1), row(2, 1), row(3), row(3, 1), row(4), row(4)] });
     });
     act(() => latest?.setPaused(true));
     act(() => { vi.advanceTimersByTime(1000); rafCallbacks[rafCallbacks.length - 1]?.(0); });
     expect(latest?.entries.map((entry) => entry.seq)).toEqual([3]);
     expect(latest?.pausedCount).toBe(1);
+  });
+
+  it.each(["visible", "hidden"] as const)("counts out-of-order live captures once before pause in %s mode", (visibility) => {
+    const ws = FakeWebSocket.instances[0];
+    const row = (seq: number, rev = 0) => ({ ...fakeEntry(`row-${seq}`), seq, rev });
+    setVisibility(visibility);
+    act(() => ws.emit({ type: "entryBatch", entries: [row(3), row(2), row(2), row(2, 1)] }));
+    act(() => latest?.setPaused(true));
+    expect(latest?.pausedCount).toBe(2);
+    expect(latest?.entries).toEqual([]);
   });
 
   it("marks truncation only when a merged row or staging buffer is dropped", () => {
@@ -213,6 +223,19 @@ describe("useHub", () => {
     expect(latest?.truncated).toBe(false);
     act(() => ws.emit({ type: "entry", entry: { ...fakeEntry("new"), seq: MAX_ENTRIES + 1 } }));
     flush();
+    expect(latest?.truncated).toBe(true);
+  });
+
+  it("uses the preceding queued flush when deciding whether rows were truncated", () => {
+    const ws = FakeWebSocket.instances[0];
+    const rows = Array.from({ length: MAX_ENTRIES }, (_, i) => ({ ...fakeEntry(`queued-${i}`), seq: i + 1 }));
+    act(() => {
+      ws.emit({ type: "entryBatch", entries: rows });
+      rafCallbacks[rafCallbacks.length - 1](0);
+      ws.emit({ type: "entry", entry: { ...fakeEntry("overflow"), seq: MAX_ENTRIES + 1 } });
+      rafCallbacks[rafCallbacks.length - 1](0);
+    });
+    expect(latest?.entries).toHaveLength(MAX_ENTRIES);
     expect(latest?.truncated).toBe(true);
   });
 
