@@ -424,6 +424,7 @@ function ExportMenu({
 }) {
   const [open, setOpen] = useState(false);
   const [note, setNote] = useState("");
+  const [pcapFailed, setPcapFailed] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -438,15 +439,8 @@ function ExportMenu({
   // Live rows carry no bodies; exports that need them fetch the full entries.
   const hydrate = () => hydrateEntries(entries, trafficParams(filter, historicalRange));
 
-  // The hub synthesizes the same pcap server-side (internal/hub/pcap.go) from
-  // its whole ring buffer, so exporting through GET /api/pcap isn't bounded by
-  // the last MAX_ENTRIES this browser happened to receive — and it doesn't
-  // make the tab build a multi-megabyte file byte by byte. The query mirrors
-  // what's on screen: the active filter and, in historical mode, the brushed
-  // window. A hub too old to serve the endpoint answers 404 (or the fetch
-  // fails outright) — fall back to the local synthesis so a mismatched
-  // deployment degrades instead of breaking the button.
-  const exportPcap = async (): Promise<Uint8Array | Blob> => {
+  // The hub export covers the retained buffer, which can exceed the local rows.
+  const exportPcap = async (): Promise<Blob> => {
     const q = new URLSearchParams();
     if (filter) q.set("filter", filter);
     if (historicalRange) {
@@ -454,20 +448,19 @@ function ExportMenu({
       q.set("until", historicalRange.until);
     }
     const qs = q.toString();
-    try {
-      const res = await fetch(`/api/pcap${qs ? `?${qs}` : ""}`);
-      if (!res.ok) throw new Error(`pcap export: HTTP ${res.status}`);
-      return await res.blob();
-    } catch (err) {
-      console.warn("hub pcap export unavailable, falling back to the local buffer", err);
-      // A summary row has no payload bytes to synthesize a packet from.
-      const full = await hydrate().then((r) => r.entries, () => entries);
-      const kept = full.filter((e) => !e.compact);
-      if (kept.length < full.length) {
-        setNote(`Hub PCAP unavailable: ${full.length - kept.length} of ${full.length} entries could not be fetched and are not in the file.`);
-      }
-      return entriesToPcap(kept);
-    }
+    const res = await fetch(`/api/pcap${qs ? `?${qs}` : ""}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.blob();
+  };
+
+  const exportLocalPcap = async () => {
+    setPcapFailed(false);
+    setNote("Fetching visible rows…");
+    const full = await hydrate().then((r) => r.entries, () => entries);
+    const kept = full.filter((e) => !e.compact);
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    downloadFile(entriesToPcap(kept), `k8shark-entries-${stamp}-partial.pcap`, "application/vnd.tcpdump.pcap");
+    setNote(`Partial PCAP exported from ${kept.length} of ${full.length} visible rows. Other retained entries are not included.`);
   };
 
   // Closes the menu up front rather than after the work: the pcap path now
@@ -477,6 +470,7 @@ function ExportMenu({
     setOpen(false);
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     setNote("");
+    setPcapFailed(false);
     if (format === "json") {
       setNote("Fetching full entries…");
       // With the hub unreachable, the rows on screen are still worth saving.
@@ -492,7 +486,13 @@ function ExportMenu({
     } else if (format === "csv") {
       downloadFile(entriesToCSV(entries), `k8shark-entries-${stamp}.csv`, "text/csv");
     } else {
-      downloadFile(await exportPcap(), `k8shark-entries-${stamp}.pcap`, "application/vnd.tcpdump.pcap");
+      try {
+        downloadFile(await exportPcap(), `k8shark-entries-${stamp}.pcap`, "application/vnd.tcpdump.pcap");
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "Network error";
+        setNote(`Hub PCAP export failed (${detail}). No file was downloaded.`);
+        setPcapFailed(true);
+      }
     }
   };
 
@@ -503,6 +503,7 @@ function ExportMenu({
         className="toggle"
         onClick={() => {
           setNote("");
+          setPcapFailed(false);
           setOpen((o) => !o);
         }}
         disabled={entries.length === 0}
@@ -530,7 +531,13 @@ function ExportMenu({
           </button>
         </div>
       )}
-      {!open && note && <div className="col-picker-menu export-note" role="status">{note}</div>}
+      {!open && note && <div className="col-picker-menu export-note" role="status">
+        {note}
+        {pcapFailed && <>
+          <button type="button" className="col-picker-item" onClick={() => void doExport("pcap")}>Retry hub PCAP</button>
+          <button type="button" className="col-picker-item" onClick={() => void exportLocalPcap()}>Export visible rows as partial PCAP</button>
+        </>}
+      </div>}
     </div>
   );
 }

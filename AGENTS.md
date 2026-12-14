@@ -238,7 +238,7 @@ user-visible capability.
 - **Capture controls**: start/stop on-demand sessions with duration, restart during stopping, "capture off"
   state, auto-off notice.
 - **Exports**: JSON (fetches full entries; unavailable details remain marked `compact` in a `-partial` file),
-  CSV (summary columns), PCAP (synthetic packets reconstructed from entries, with only full entries in the local fallback).
+  CSV (summary columns), PCAP (synthetic packets reconstructed from retained entries; an explicit partial export uses only full visible rows when the hub export fails).
 - Light/dark theme, keyboard sorting and row navigation, a focus-trapped comparison dialog with focus
   restoration, and a resizable detail panel.
 
