@@ -62,7 +62,7 @@ type pipeline struct {
 	// Bytes retained by the four maps above and their cap (see budget.go).
 	pendingBytes, pendingBudget int64
 	// While set in the future, new DNS queries only pair with a reply echoing
-	// their question: a refused query may share their transaction ID.
+	// their question: a refused or evicted query may share their transaction ID.
 	dnsStrictUntil time.Time
 
 	// Live dissectors keep a pairing quarantine even if the bounded pending
@@ -1411,6 +1411,10 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 	evicted := evictOverCapLocked(p.dns, p.maxPending, nil)
 	if evicted != nil {
 		p.releasePendingLocked(&evicted.charge)
+		// Count eviction drops the key without the strict window a budget
+		// refusal sets: a late questionless reply for the evicted query could
+		// otherwise pair with a new query reusing its transaction id.
+		p.dnsStrictUntil = pend.ts.Add(unansweredTimeout)
 	}
 	p.mu.Unlock()
 	if previous != nil {
