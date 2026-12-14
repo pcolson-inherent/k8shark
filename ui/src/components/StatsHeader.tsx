@@ -13,6 +13,7 @@ const STATUS_ORDER = ["success", "warning", "error"] as const;
 
 // Durations from the hub use Go's duration syntax (for example 1h30m0s).
 function durationSeconds(value: string): number {
+  if (typeof value !== "string") return NaN;
   const units: Record<string, number> = { h: 3600, m: 60, s: 1, ms: 0.001, us: 0.000001, "µs": 0.000001, ns: 0.000000001 };
   const parts = [...value.matchAll(/(\d+(?:\.\d+)?)(ms|us|µs|ns|h|m|s)/g)];
   if (!parts.length || parts.map((part) => part[0]).join("") !== value) return NaN;
@@ -21,6 +22,7 @@ function durationSeconds(value: string): number {
 
 function durationOptions(defaultDuration: string, maxDuration: string): string[] {
   const max = durationSeconds(maxDuration);
+  if (!Number.isFinite(max) || max <= 0) return [];
   const seen = new Set<number>();
   return [defaultDuration, "30m", maxDuration].filter((value) => {
     const seconds = durationSeconds(value);
