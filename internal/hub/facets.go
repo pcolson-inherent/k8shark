@@ -98,6 +98,7 @@ var fieldCatalog = []FieldSpec{
 	// Cilium policy verdicts streamed from Hubble (protocol == cilium).
 	{Name: "policy.verdict", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
 		EnumValues: []string{"FORWARDED", "DROPPED", "AUDIT", "ERROR"}},
+	{Name: "policy.decision", Type: FieldTypeString, Operators: opsString},
 	{Name: "policy.name", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "policy.direction", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
 		EnumValues: []string{"ingress", "egress"}},

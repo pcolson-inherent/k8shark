@@ -38,16 +38,17 @@ type policyCounter struct {
 
 // PolicyRow is one row of /api/policies.
 type PolicyRow struct {
-	Kind        string `json:"kind"`
-	Namespace   string `json:"namespace,omitempty"`
-	Name        string `json:"name"`
-	Key         string `json:"key"` // value for the policy.name filter field
-	Selector    string `json:"selector,omitempty"`
-	Ingress     int    `json:"ingressRules"`
-	Egress      int    `json:"egressRules"`
-	IngressDeny int    `json:"ingressDenyRules"`
-	EgressDeny  int    `json:"egressDenyRules"`
-	InInventory bool   `json:"inInventory"`
+	Kind             string `json:"kind"`
+	Namespace        string `json:"namespace,omitempty"`
+	Name             string `json:"name"`
+	Key              string `json:"key"` // value for the policy.name filter field
+	Selector         string `json:"selector,omitempty"`
+	Ingress          int    `json:"ingressRules"`
+	Egress           int    `json:"egressRules"`
+	IngressDeny      int    `json:"ingressDenyRules"`
+	EgressDeny       int    `json:"egressDenyRules"`
+	InInventory      bool   `json:"inInventory"`
+	IncludesKindless bool   `json:"includesKindless,omitempty"`
 	policyCounter
 }
 
@@ -118,17 +119,21 @@ func (p *policyStats) observe(pv *api.PolicyVerdict, at time.Time) {
 
 // policySpec is the subset of a CNP/CCNP spec the inventory summarises. A
 // policy carries either spec or specs (a list); both are folded together.
+type policySelector struct {
+	MatchLabels      map[string]string `json:"matchLabels"`
+	MatchExpressions []struct {
+		Key      string   `json:"key"`
+		Operator string   `json:"operator"`
+		Values   []string `json:"values"`
+	} `json:"matchExpressions"`
+}
 type policySpec struct {
-	EndpointSelector *struct {
-		MatchLabels map[string]string `json:"matchLabels"`
-	} `json:"endpointSelector"`
-	NodeSelector *struct {
-		MatchLabels map[string]string `json:"matchLabels"`
-	} `json:"nodeSelector"`
-	Ingress     []any `json:"ingress"`
-	Egress      []any `json:"egress"`
-	IngressDeny []any `json:"ingressDeny"`
-	EgressDeny  []any `json:"egressDeny"`
+	EndpointSelector *policySelector `json:"endpointSelector"`
+	NodeSelector     *policySelector `json:"nodeSelector"`
+	Ingress          []any           `json:"ingress"`
+	Egress           []any           `json:"egress"`
+	IngressDeny      []any           `json:"ingressDeny"`
+	EgressDeny       []any           `json:"egressDeny"`
 }
 
 type ciliumPolicyList struct {
@@ -149,22 +154,32 @@ type k8sNetworkPolicyList struct {
 	Items []struct {
 		Metadata objMeta `json:"metadata"`
 		Spec     struct {
-			PodSelector struct {
-				MatchLabels map[string]string `json:"matchLabels"`
-			} `json:"podSelector"`
-			Ingress []any `json:"ingress"`
-			Egress  []any `json:"egress"`
+			PodSelector policySelector `json:"podSelector"`
+			Ingress     []any          `json:"ingress"`
+			Egress      []any          `json:"egress"`
 		} `json:"spec"`
 	} `json:"items"`
 }
 
-func renderSelector(labels map[string]string) string {
-	if len(labels) == 0 {
+func renderSelector(selector policySelector) string {
+	labels := selector.MatchLabels
+	if len(labels) == 0 && len(selector.MatchExpressions) == 0 {
 		return "all endpoints"
 	}
 	parts := make([]string, 0, len(labels))
 	for k, v := range labels {
 		parts = append(parts, strings.TrimPrefix(k, "k8s:")+"="+v)
+	}
+	for _, expr := range selector.MatchExpressions {
+		key := strings.TrimPrefix(expr.Key, "k8s:")
+		switch expr.Operator {
+		case "Exists":
+			parts = append(parts, key)
+		case "DoesNotExist":
+			parts = append(parts, "!"+key)
+		default:
+			parts = append(parts, key+" "+expr.Operator+" ("+strings.Join(expr.Values, ",")+")")
+		}
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ",")
@@ -242,9 +257,9 @@ func (p *policyStats) refreshInventory(ctx context.Context) {
 					row.EgressDeny += len(s.EgressDeny)
 					switch {
 					case s.EndpointSelector != nil:
-						sels = append(sels, renderSelector(s.EndpointSelector.MatchLabels))
+						sels = append(sels, renderSelector(*s.EndpointSelector))
 					case s.NodeSelector != nil:
-						sels = append(sels, "nodes: "+renderSelector(s.NodeSelector.MatchLabels))
+						sels = append(sels, "nodes: "+renderSelector(*s.NodeSelector))
 					}
 				}
 				row.Selector = strings.Join(sels, " | ")
@@ -269,7 +284,7 @@ func (p *policyStats) refreshInventory(ctx context.Context) {
 		for _, it := range l.Items {
 			rows = append(rows, PolicyRow{
 				Kind: "NetworkPolicy", Namespace: it.Metadata.Namespace, Name: it.Metadata.Name, InInventory: true,
-				Selector: renderSelector(it.Spec.PodSelector.MatchLabels),
+				Selector: renderSelector(it.Spec.PodSelector),
 				Ingress:  len(it.Spec.Ingress), Egress: len(it.Spec.Egress),
 			})
 		}
@@ -298,6 +313,10 @@ func (p *policyStats) rows(ctx, serverCtx context.Context) ([]PolicyRow, string)
 	defer p.mu.Unlock()
 	out := make([]PolicyRow, 0, len(inv)+len(p.counters))
 	used := map[string]bool{}
+	counts := map[string]int{}
+	for _, row := range inv {
+		counts[api.PolicyRef{Namespace: row.Namespace, Name: row.Name}.Key()]++
+	}
 	for _, row := range inv {
 		ref := api.PolicyRef{Kind: row.Kind, Namespace: row.Namespace, Name: row.Name}
 		row.Key = ref.Key()
@@ -305,8 +324,15 @@ func (p *policyStats) rows(ctx, serverCtx context.Context) ([]PolicyRow, string)
 		if c := p.counters[k]; c != nil {
 			row.policyCounter = *c
 			used[k] = true
-		} else if c := p.counters[policyCounterKey(api.PolicyRef{Namespace: row.Namespace, Name: row.Name})]; c != nil {
-			row.policyCounter = *c
+		}
+		if c := p.counters["|"+row.Key]; c != nil && counts[row.Key] == 1 && invErr == "" {
+			row.Allowed += c.Allowed
+			row.Denied += c.Denied
+			row.Audit += c.Audit
+			if c.LastSeen.After(row.LastSeen) {
+				row.LastSeen = c.LastSeen
+			}
+			row.IncludesKindless = true
 			used["|"+row.Key] = true
 		}
 		out = append(out, row)

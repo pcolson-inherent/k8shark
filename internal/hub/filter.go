@@ -360,7 +360,7 @@ func (p *parser) parseComparison() (Predicate, error) {
 	// nearly every entry). != is therefore built from the "==" matcher and
 	// negated as a whole.
 	fieldLower := strings.ToLower(field)
-	if fieldLower == "crossing.signal" {
+	if fieldLower == "crossing.signal" || fieldLower == "policy.decision" {
 		matchOp := op
 		if op == "!=" {
 			matchOp = "=="
@@ -484,6 +484,32 @@ func (p *parser) parseInList() ([]string, error) {
 // contains already use above), any other field its single resolved value.
 func buildFieldPredicate(field string, match func(actual string) bool) (Predicate, error) {
 	fieldLower := strings.ToLower(field)
+	if fieldLower == "policy.decision" {
+		return func(e *api.Entry) bool {
+			if e.Policy == nil {
+				return false
+			}
+			pv := e.Policy
+			var refs []api.PolicyRef
+			switch pv.Verdict {
+			case "FORWARDED":
+				refs = pv.AllowedBy
+			case "DROPPED":
+				refs = pv.DeniedBy
+				if len(refs) == 0 && pv.DropReason == "POLICY_DENIED" && match("implicit|"+defaultDenyKey) {
+					return true
+				}
+			case "AUDIT":
+				refs = append(append([]api.PolicyRef(nil), pv.AllowedBy...), pv.DeniedBy...)
+			}
+			for _, ref := range refs {
+				if match(policyCounterKey(ref)) {
+					return true
+				}
+			}
+			return false
+		}, nil
+	}
 	if fieldLower == "crossing.signal" {
 		return func(e *api.Entry) bool {
 			return len(e.Crossings) > 0 && slices.ContainsFunc(e.Crossings[0].Signals, match)

@@ -256,3 +256,7 @@ ws.opcode in ("text", "binary")
 request.header.user-agent contains "curl"
 "checkout"          # bare token = full-text match across the entry
 ```
+
+### Policy decision membership
+
+`policy.name` retains its scalar first-reference behavior. `policy.decision` matches any reference credited for the verdict, using `kind|namespace/name` (or `kind|name` for cluster-wide policies). A kindless reference uses `|namespace/name`. The value `implicit|(default deny)` matches a POLICY_DENIED drop with no denying reference.
