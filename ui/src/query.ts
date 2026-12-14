@@ -21,17 +21,37 @@ export function trailingRange(minutes: number, now = Date.now()): HistoricalRang
   return { since: new Date(now - minutes * 60_000).toISOString(), until: new Date(now).toISOString() };
 }
 
+// Date stores milliseconds; the hub's RFC3339 timestamps can carry nanoseconds.
+function timestampNanos(value: string): bigint | null {
+  const fraction = value.match(/^(.*T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/i);
+  const millis = Date.parse(fraction ? `${fraction[1]}${fraction[3]}` : value);
+  if (!Number.isFinite(millis)) return null;
+  return BigInt(millis) * 1_000_000n + BigInt((fraction?.[2] ?? "").padEnd(9, "0") || "0");
+}
+
+function nanosISO(value: bigint): string {
+  let seconds = value / 1_000_000_000n;
+  let fraction = value % 1_000_000_000n;
+  if (fraction < 0n) { seconds -= 1n; fraction += 1_000_000_000n; }
+  const prefix = new Date(Number(seconds * 1000n)).toISOString().slice(0, -5);
+  const digits = fraction.toString().padStart(9, "0").replace(/0+$/, "").padEnd(3, "0");
+  return `${prefix}.${digits}Z`;
+}
+
 export function precedingRange({ since, until }: HistoricalRange): HistoricalRange {
-  return { since: new Date(2 * Date.parse(since) - Date.parse(until)).toISOString(), until: since };
+  return { since: nanosISO(2n * timestampNanos(since)! - timestampNanos(until)!), until: since };
 }
 
 export function readRange(params: URLSearchParams): HistoricalRange | null {
   const since = params.get("since");
   const until = params.get("until");
-  if (!since || !until || !(Date.parse(since) < Date.parse(until))) return null;
+  if (!since || !until) return null;
+  const start = timestampNanos(since);
+  const end = timestampNanos(until);
+  if (start === null || end === null || start >= end) return null;
   // The hub returns rolling window bounds with sub-millisecond precision.
-  const utc = (value: string) => /\.\d{4,9}Z$/.test(value) ? value : new Date(value).toISOString();
-  return { since: utc(since), until: utc(until) };
+  const utc = (value: string, nanos: bigint) => /\.\d{4,9}Z$/.test(value) ? value : nanosISO(nanos);
+  return { since: utc(since, start), until: utc(until, end) };
 }
 
 export function setRangeParams(params: URLSearchParams, range: HistoricalRange | null) {

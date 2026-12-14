@@ -11,7 +11,7 @@ import { conversationClause, endpointSideClause, iflString, socketPairClause } f
 import { rawBytes, renderHexDump } from "../rawView";
 import { useEntryDetail } from "../useEntryDetail";
 import type { Entry, KafkaDetail, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
-import { policyKey } from "../policy";
+import { policyKey, policyDecision } from "../policy";
 import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 import "./traffic-detail.css";
 
@@ -952,7 +952,7 @@ function PolicySection({ pv, onApply }: { pv: PolicyVerdict; onApply?: (clause: 
                 <button
                   type="button"
                   className="toggle"
-                  onClick={() => onApply(`policy.name == "${policyKey(r)}"`)}
+                  onClick={() => onApply(policyDecision(policyKey(r), r.kind))}
                   title="show every flow this policy decided"
                 >
                   flows

@@ -6,7 +6,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -520,5 +523,81 @@ func TestHandleFieldsIncludesObservedHeaderNames(t *testing.T) {
 	// response side (and vice versa).
 	if _, ok := byName["response.header.x-request-id"]; ok {
 		t.Error("response.header.x-request-id should not exist (that header was only ever on the request side)")
+	}
+}
+
+// --- docs/ifl.md consistency -------------------------------------------------
+
+// TestIFLDocsProtocolListMatchesCatalog pins the protocol enum list in
+// docs/ifl.md against the field catalog behind /api/fields. The doc mirrors
+// the catalog, and it had drifted (issue #132: memcached, mongodb, kafka and
+// cilium were missing), leaving users unable to discover valid filters from
+// the field reference. Any protocol added to fieldCatalog without a doc
+// update now fails here instead.
+func TestIFLDocsProtocolListMatchesCatalog(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "ifl.md"))
+	if err != nil {
+		t.Fatalf("read docs/ifl.md: %v", err)
+	}
+
+	var want []string
+	for _, spec := range fieldCatalog {
+		if spec.Name == "protocol" {
+			want = spec.EnumValues
+			break
+		}
+	}
+	if len(want) == 0 {
+		t.Fatal("fieldCatalog has no protocol field with enum values")
+	}
+
+	// The documented list lives in the type cell of the "| `protocol` |" row:
+	// | `protocol` | enum (`http` `dns` …) |
+	var got []string
+	for _, line := range strings.Split(string(doc), "\n") {
+		cells := strings.Split(line, "|")
+		if len(cells) < 3 || strings.TrimSpace(cells[1]) != "`protocol`" {
+			continue
+		}
+		got = quotedTokens(cells[2])
+		break
+	}
+	if len(got) == 0 {
+		t.Fatal("docs/ifl.md has no protocol enum row (\"| `protocol` | enum (...) |\")")
+	}
+
+	counts := make(map[string]int, len(got))
+	for _, g := range got {
+		counts[g]++
+	}
+	for _, w := range want {
+		if counts[w] == 0 {
+			t.Errorf("docs/ifl.md protocol list is missing %q (catalog offers %v)", w, want)
+		} else if counts[w] > 1 {
+			t.Errorf("docs/ifl.md protocol list repeats %q", w)
+		}
+		delete(counts, w)
+	}
+	for extra := range counts {
+		t.Errorf("docs/ifl.md protocol list has %q, which the catalog does not offer", extra)
+	}
+}
+
+// quotedTokens returns the backtick-quoted tokens of s, in order — used to
+// parse enum lists like `http` `dns` out of a docs/ifl.md table cell.
+func quotedTokens(s string) []string {
+	var out []string
+	for {
+		i := strings.IndexByte(s, '`')
+		if i < 0 {
+			return out
+		}
+		s = s[i+1:]
+		j := strings.IndexByte(s, '`')
+		if j < 0 {
+			return out
+		}
+		out = append(out, s[:j])
+		s = s[j+1:]
 	}
 }

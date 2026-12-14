@@ -672,6 +672,7 @@ func TestFlushFlowsBatchedReap(t *testing.T) {
 	for i := 0; i < n; i++ {
 		reqNet, reqTr, _, _ := flows(46000+i, 80)
 		f := newFlow(api.ProtocolTCP, reqNet, reqTr, idleTS)
+		f.packets = 1
 		p.flows[connKey(reqNet, reqTr)] = f
 	}
 	activeNet, activeTr, _, _ := flows(47000, 80)

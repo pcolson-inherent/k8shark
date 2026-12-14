@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -52,6 +53,84 @@ func TestGetNamespaceFlows(t *testing.T) {
 			}
 			if tc.wantEnabled && got.Coverage["totalEdges"] != float64(3) {
 				t.Errorf("coverage not relayed: %s", text)
+			}
+		})
+	}
+}
+
+// TestGetNamespaceFlowsTotalEdges covers the hub's pre-cap totalEdges: the hub
+// counts every matching edge before applying its own 500-edge cap, so
+// truncation and the omitted count must come from coverage.totalEdges, not
+// from the shortened array (issue #180). Older hubs without the field must
+// keep the array-based behavior.
+func TestGetNamespaceFlowsTotalEdges(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		totalEdges  int // coverage.totalEdges; negative omits the field (older hub)
+		sent        int // edges the hub actually returned (≤ 500)
+		limit       int
+		wantEdges   int
+		wantTotal   int
+		wantTrunc   bool
+		wantOmitted int // "N more omitted" in the note; 0 = no note
+		wantNarrow  bool
+	}{
+		{name: "below hub cap", totalEdges: 3, sent: 3, limit: 2, wantEdges: 2, wantTotal: 3, wantTrunc: true, wantOmitted: 1},
+		{name: "at hub cap", totalEdges: 500, sent: 500, limit: 2, wantEdges: 2, wantTotal: 500, wantTrunc: true, wantOmitted: 498},
+		{name: "above hub cap", totalEdges: 650, sent: 500, limit: 2, wantEdges: 2, wantTotal: 650, wantTrunc: true, wantOmitted: 648, wantNarrow: true},
+		// The issue's regression: at limit 500 the old projection reported
+		// truncated=false even though the hub had already omitted 150 edges.
+		{name: "max limit above hub cap", totalEdges: 650, sent: 500, limit: 500, wantEdges: 500, wantTotal: 650, wantTrunc: true, wantOmitted: 150, wantNarrow: true},
+		{name: "older hub without totalEdges", totalEdges: -1, sent: 3, limit: 2, wantEdges: 2, wantTotal: 3, wantTrunc: true, wantOmitted: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cov := map[string]any{"enabled": true}
+			if tc.totalEdges >= 0 {
+				cov["totalEdges"] = tc.totalEdges
+			}
+			edges := make([]map[string]any, tc.sent)
+			for i := range edges {
+				edges[i] = map[string]any{"src": "ns-a", "dst": "ns-b", "expected": false, "count": tc.sent - i}
+			}
+			body, err := json.Marshal(map[string]any{
+				"edges": edges, "namespaces": []string{"ns-a"}, "coverage": cov,
+				"inventory": map[string]bool{"ready": true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, ts := fakeHub(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/namespaces/flows" {
+					t.Errorf("hub request %s", r.URL)
+				}
+				_, _ = w.Write(body)
+			}, "")
+			defer ts.Close()
+			m, isErr := callToolResult(t, s, "get_namespace_flows", map[string]any{"limit": tc.limit})
+			var got struct {
+				Edges      []json.RawMessage `json:"edges"`
+				TotalEdges int               `json:"totalEdges"`
+				Truncated  bool              `json:"truncated"`
+				Note       string            `json:"note"`
+			}
+			text := resultText(t, m)
+			if err := json.Unmarshal([]byte(text), &got); err != nil || isErr {
+				t.Fatalf("isErr=%v %v %s", isErr, err, text)
+			}
+			if len(got.Edges) != tc.wantEdges || got.TotalEdges != tc.wantTotal || got.Truncated != tc.wantTrunc {
+				t.Errorf("edges=%d totalEdges=%d truncated=%t, want %d/%d/%t: %s",
+					len(got.Edges), got.TotalEdges, got.Truncated, tc.wantEdges, tc.wantTotal, tc.wantTrunc, text)
+			}
+			if tc.wantOmitted > 0 {
+				want := fmt.Sprintf("%d more omitted", tc.wantOmitted)
+				if !strings.Contains(got.Note, want) {
+					t.Errorf("note %q missing %q", got.Note, want)
+				}
+				if tc.wantNarrow && !strings.Contains(got.Note, "narrow the filter") {
+					t.Errorf("note %q does not recommend narrowing the filter", got.Note)
+				}
+			} else if got.Note != "" {
+				t.Errorf("unexpected note %q", got.Note)
 			}
 		})
 	}
