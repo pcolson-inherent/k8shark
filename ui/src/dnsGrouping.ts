@@ -177,7 +177,10 @@ function findSequences(observations: DnsObservation[]): DnsSequence[] {
   const byName = new Map<string, DnsObservation[]>();
   for (const o of queries) {
     if (!o.qname || !o.qtype) continue; // never correlate without a full question
-    const key = `${o.pod}\n${o.qname}\n${o.qtype}\n${o.qclass}`;
+    // DNS names compare case-insensitively for ASCII letters; retain the
+    // original question on the observation for display.
+    const name = o.qname.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+    const key = `${o.pod}\n${name}\n${o.qtype}\n${o.qclass}`;
     const list = byName.get(key);
     if (list) list.push(o);
     else byName.set(key, [o]);
