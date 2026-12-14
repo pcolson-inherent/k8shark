@@ -347,9 +347,15 @@ func (e *exporter) writeFile(raw []byte) {
 // disables the file backend instead of blocking the drain goroutine.
 func (e *exporter) rotate() {
 	e.closeFile()
-	_ = os.Remove(fmt.Sprintf("%s.%d", e.filePath, exportFileRotations))
+	if err := os.Remove(fmt.Sprintf("%s.%d", e.filePath, exportFileRotations)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		e.disableFile("rotate", err)
+		return
+	}
 	for i := exportFileRotations - 1; i >= 1; i-- {
-		_ = os.Rename(fmt.Sprintf("%s.%d", e.filePath, i), fmt.Sprintf("%s.%d", e.filePath, i+1))
+		if err := os.Rename(fmt.Sprintf("%s.%d", e.filePath, i), fmt.Sprintf("%s.%d", e.filePath, i+1)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			e.disableFile("rotate", err)
+			return
+		}
 	}
 	if err := os.Rename(e.filePath, e.filePath+".1"); err != nil {
 		e.disableFile("rotate", err)
