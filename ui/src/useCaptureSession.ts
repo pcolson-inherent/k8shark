@@ -9,7 +9,7 @@ const SETTLED_POLL_MS = 5_000;
 export interface CaptureSession {
   enabled: boolean;
   target?: { namespaces?: string[]; podName?: string; podSelector?: string; eligiblePods?: number };
-  state: "stopped" | "starting" | "running" | "stopping";
+  state: "stopped" | "starting" | "running" | "stopping" | "unavailable";
   expiresAt?: string;
   desiredWorkers: number;
   readyWorkers: number;
@@ -31,10 +31,12 @@ export function useCaptureSession() {
       if (r.status === 404) return;
       const body = await r.text();
       const data = (() => { try { return JSON.parse(body) as CaptureSession; } catch { return null; } })();
-      if (data?.enabled) setSession(data);
-      if (!r.ok) { setError(data?.error || body); return; }
+      if (!r.ok) {
+        setSession(previous => data?.enabled ? { ...data, state: "unavailable" } : previous ? { ...previous, state: "unavailable" } : null);
+        setError(data?.error || body); return;
+      }
       if (data) { setSession(data); setError(""); }
-    } catch { setError("Unable to reach the hub while checking capture session."); }
+    } catch { setSession(previous => previous ? { ...previous, state: "unavailable" } : null); setError("Unable to reach the hub while checking capture session."); }
   }, []);
   const settled = !error && (session?.state === "running" || session?.state === "stopped");
   const pollMs = settled ? SETTLED_POLL_MS : POLL_MS;

@@ -33,3 +33,27 @@ it("polls a settled session every 5s and a transition every 2s", async () => {
 
   act(() => root.unmount());
 });
+
+it("reports unavailable on a failed read and recovers on the next poll", async () => {
+  vi.useFakeTimers();
+  let status = 200;
+  const request = vi.fn(() => Promise.resolve(Response.json(
+    { enabled: true, state: status === 200 ? "running" : "stopped", error: "forbidden" }, { status },
+  )));
+  vi.stubGlobal("fetch", request);
+  let state = "";
+  function Harness() {
+    state = useCaptureSession().session?.state ?? "";
+    return null;
+  }
+  const root = createRoot(document.createElement("div"));
+  await act(async () => root.render(<Harness />));
+  expect(state).toBe("running");
+  status = 503;
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(state).toBe("unavailable");
+  status = 200;
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(state).toBe("running");
+  act(() => root.unmount());
+});

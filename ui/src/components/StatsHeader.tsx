@@ -215,7 +215,9 @@ export const StatsHeader = memo(function StatsHeader({
               </button>
               {popOpen && (
                 <div className="capture-pop-menu" id="capture-session-popover" role="dialog" aria-label={h.captureSession}>
-                  {session.state === "stopped" || session.state === "stopping" ? (
+                  {session.state === "unavailable" ? (
+                    <span className="capture-detail">{h.captureUnavailable}</span>
+                  ) : session.state === "stopped" || session.state === "stopping" ? (
                     <>
                       <div className="capture-pop-row">
                         <CaptureTarget target={session.target} />

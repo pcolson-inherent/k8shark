@@ -47,19 +47,23 @@ func (s *Server) handleGetCaptureStatus(ctx context.Context, _ map[string]any) (
 			State          string `json:"state"`
 			ExpiresAt      string `json:"expiresAt"`
 			IdleTimeout    string `json:"idleTimeout"`
-			DesiredWorkers int    `json:"desiredWorkers"`
-			ReadyWorkers   int    `json:"readyWorkers"`
+			DesiredWorkers *int   `json:"desiredWorkers"`
+			ReadyWorkers   *int   `json:"readyWorkers"`
 			Error          string `json:"error"`
 		}
 		if err := json.Unmarshal(body, &session); err != nil {
 			return "", fmt.Errorf("hub returned %d: %s", status, strings.TrimSpace(string(body)))
 		}
 		out.Mode, out.State, out.Error = "on-demand", session.State, session.Error
+		if status == http.StatusServiceUnavailable {
+			out.State = "unavailable"
+		} else {
+			out.DesiredWorkers, out.ReadyWorkers = session.DesiredWorkers, session.ReadyWorkers
+		}
 		out.IdleTimeout = session.IdleTimeout
 		if session.ExpiresAt != "" && !strings.HasPrefix(session.ExpiresAt, "0001-") {
 			out.ExpiresAt = session.ExpiresAt
 		}
-		out.DesiredWorkers, out.ReadyWorkers = &session.DesiredWorkers, &session.ReadyWorkers
 	default:
 		return "", fmt.Errorf("hub returned %d: %s", status, strings.TrimSpace(string(body)))
 	}
@@ -86,8 +90,10 @@ func (s *Server) handleGetCaptureStatus(ctx context.Context, _ map[string]any) (
 			out.Workers.Capturing++
 		}
 	}
-	out.Capturing = out.Workers.Capturing > 0 && (out.Mode == "continuous" || out.State == "running")
+	out.Capturing = out.Workers.Capturing > 0 && (out.Mode == "continuous" || out.State == "running" || out.State == "unavailable")
 	switch {
+	case out.State == "unavailable":
+		out.Note = "Capture session state is unavailable; worker observations are reported separately."
 	case out.Capturing:
 		out.Note = "Capture is active; an empty query result means no matching traffic was observed on capturing nodes."
 	case out.Mode == "on-demand" && out.State != "running":

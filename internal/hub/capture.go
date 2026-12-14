@@ -158,11 +158,14 @@ func (m *captureManager) cached() (CaptureSession, bool, error) {
 	now := m.clock()
 	s := m.snap
 	expired := (s.State == "starting" || s.State == "running") && !s.ExpiresAt.IsZero() && !s.ExpiresAt.After(now)
+	if m.readErr != nil {
+		if now.Sub(m.failedAt) < captureReconcileInterval {
+			return CaptureSession{}, true, m.readErr
+		}
+		return CaptureSession{}, false, nil
+	}
 	if !s.ObservedAt.IsZero() && now.Sub(s.ObservedAt) < captureMaxStale && !expired {
 		return s, true, nil
-	}
-	if m.readErr != nil && now.Sub(m.failedAt) < captureReconcileInterval {
-		return CaptureSession{}, true, m.readErr
 	}
 	return CaptureSession{}, false, nil
 }
@@ -195,10 +198,7 @@ func (m *captureManager) start(ctx context.Context, duration time.Duration) (Cap
 	if !m.available() {
 		return CaptureSession{}, fmt.Errorf("kubernetes access is unavailable; on-demand capture requires the hub ServiceAccount")
 	}
-	if duration == 0 {
-		duration = m.defaultDuration
-	}
-	if duration <= 0 || duration > m.maxDuration {
+	if duration < time.Second || duration > m.maxDuration {
 		return CaptureSession{}, fmt.Errorf("duration must be between 1s and %s", m.maxDuration)
 	}
 	m.mu.Lock()
@@ -211,7 +211,7 @@ func (m *captureManager) start(ctx context.Context, duration time.Duration) (Cap
 	if current.State == "starting" || current.State == "running" {
 		return current, nil
 	}
-	expires := time.Now().Add(duration).UTC()
+	expires := m.clock().Add(duration).UTC()
 	m.invalidate()
 	if err := m.patch(ctx, ds, "running", &expires, false); err != nil {
 		return CaptureSession{}, err
@@ -254,7 +254,7 @@ func (m *captureManager) reconcile(ctx context.Context) (CaptureSession, bool) {
 		return CaptureSession{}, false
 	}
 	now := m.clock()
-	stopped := ds.Metadata.Annotations[captureStateAnno] != "running" || (!s.ExpiresAt.IsZero() && !s.ExpiresAt.After(now))
+	stopped := ds.Metadata.Annotations[captureStateAnno] != "running" || s.ExpiresAt.IsZero() || !s.ExpiresAt.After(now)
 	_, disabled := ds.Spec.Template.Spec.NodeSelector[captureDisabled]
 	legacy := false
 	for _, gate := range ds.Spec.Template.Spec.SchedulingGates {
@@ -288,7 +288,9 @@ func (m *captureManager) describe(ds daemonSet, now time.Time) CaptureSession {
 	if raw := a[captureExpiryAnno]; raw != "" {
 		s.ExpiresAt, _ = time.Parse(time.RFC3339, raw)
 	}
-	stopped := a[captureStateAnno] != "running" || (!s.ExpiresAt.IsZero() && !s.ExpiresAt.After(now))
+	// Missing legacy deadlines and malformed deadlines both fail closed; neither
+	// provides a safe bound that survives a hub restart.
+	stopped := a[captureStateAnno] != "running" || s.ExpiresAt.IsZero() || !s.ExpiresAt.After(now)
 	if stopped {
 		if ds.Spec.Template.Spec.NodeSelector[captureDisabled] == "true" && ds.Status.ObservedGeneration >= ds.Metadata.Generation && ds.Status.DesiredNumberScheduled == 0 && ds.Status.NumberReady == 0 && ds.Status.CurrentNumberScheduled == 0 && ds.Status.NumberMisscheduled == 0 {
 			s.State = "stopped"
@@ -328,7 +330,7 @@ func (m *captureManager) get(ctx context.Context) (daemonSet, error) {
 func (m *captureManager) patch(ctx context.Context, ds daemonSet, state string, expiry *time.Time, stopped bool) error {
 	annotations := map[string]any{captureStateAnno: state, captureExpiryAnno: nil}
 	if expiry != nil {
-		annotations[captureExpiryAnno] = expiry.Format(time.RFC3339)
+		annotations[captureExpiryAnno] = expiry.Format(time.RFC3339Nano)
 	}
 	// Merge only our reserved selector key; all other scheduling settings stay
 	// Git-owned. A null value removes only this key on start.
