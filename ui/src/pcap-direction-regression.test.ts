@@ -53,3 +53,19 @@ describe("PCAP standalone events", () => {
     expect(frames([{ ...push, oneWay: false }])).toHaveLength(1);
   });
 });
+
+describe("generic flow samples", () => {
+  it.each(["tcp", "udp"] as const)("exports only directional %s samples", (protocol) => {
+    for (const reason of ["idle", "FIN", "reset"]) {
+      const flow: Entry = { ...base, protocol, request: { summary: "flow", raw: { data: btoa("client") } },
+        response: { summary: `${reason} · 1 pkts`, raw: { data: btoa("server") } } };
+      expect(frames([flow])).toHaveLength(0);
+      const packets = frames([{ ...flow, directionalRaw: true }]);
+      expect(packets).toHaveLength(2);
+      const offset = protocol === "tcp" ? 54 : 42;
+      expect(packets.map((p) => new TextDecoder().decode(p.slice(offset)))).toEqual(["client", "server"]);
+      expect(Array.from(packets[1].slice(26, 30))).toEqual([10, 0, 0, 2]);
+      expect(frames([{ ...flow, directionalRaw: true, response: { summary: reason } }])).toHaveLength(1);
+    }
+  });
+});

@@ -132,6 +132,15 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 
 // pcapDirectionPayload excludes descriptive metadata for standalone events.
 func pcapDirectionPayload(e *api.Entry, forward bool) []byte {
+	if e.Protocol == api.ProtocolTCP || e.Protocol == api.ProtocolUDP {
+		if !e.DirectionalRaw {
+			return nil
+		}
+		if forward {
+			return pcapPayloadBytes(e, &api.Payload{Raw: e.Request.Raw})
+		}
+		return pcapPayloadBytes(e, &api.Payload{Raw: e.Response.Raw})
+	}
 	if forward {
 		if e.Pairing == api.PairingUnpairedResponse {
 			return nil

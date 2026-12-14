@@ -97,7 +97,7 @@ func TestCompactEntryClassifiesEveryField(t *testing.T) {
 	}
 	assertProjection(t, *full, *row,
 		[]string{"ID", "Protocol", "Timestamp", "ElapsedMs", "Node", "Source", "Destination", "Status",
-			"StatusCode", "Pairing", "PairingReason", "OneWay", "ICMPv4", "Seq", "Rev", "TraceID", "AppSec", "Crossings", "IngressAmbiguous",
+			"StatusCode", "Pairing", "PairingReason", "OneWay", "DirectionalRaw", "ICMPv4", "Seq", "Rev", "TraceID", "AppSec", "Crossings", "IngressAmbiguous",
 			"HTTPStreamRevision", "LatencyUnknown"},
 		[]string{"Request", "Response", "Policy", "Compact", "HTTP2"},
 		[]string{"NodeIP", "L4", "HTTPStreamFinal", "CaptureEpoch"})

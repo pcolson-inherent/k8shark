@@ -420,10 +420,12 @@ type Entry struct {
 	// for quick colouring in the UI.
 	StatusCode int `json:"statusCode"`
 	// Pairing marks a one-sided observation for which no latency was measured.
-	Pairing       string      `json:"pairing,omitempty"`
-	PairingReason string      `json:"pairingReason,omitempty"`
-	OneWay        bool        `json:"oneWay,omitempty"`
-	ICMPv4        *ICMPv4Info `json:"icmpv4,omitempty"`
+	Pairing       string `json:"pairing,omitempty"`
+	PairingReason string `json:"pairingReason,omitempty"`
+	OneWay        bool   `json:"oneWay,omitempty"`
+	// DirectionalRaw marks generic flow samples assigned to their observed sender.
+	DirectionalRaw bool        `json:"directionalRaw,omitempty"`
+	ICMPv4         *ICMPv4Info `json:"icmpv4,omitempty"`
 	// L4 is connection-level L2/L3/L4 metadata for TCP/UDP entries (nil for
 	// entries captured mid-connection or without header context).
 	L4 *L4Info `json:"l4,omitempty"`

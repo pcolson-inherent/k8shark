@@ -99,6 +99,9 @@ function isRedisPush(entry: Entry): boolean {
 }
 
 function directionPayload(entry: Entry, forward: boolean): Uint8Array {
+  if (entry.protocol === "tcp" || entry.protocol === "udp") {
+    return entry.directionalRaw ? rawBytes(forward ? entry.request?.raw : entry.response?.raw) : new Uint8Array(0);
+  }
   if (forward) {
     if (entry.pairing === "unpaired-response") return new Uint8Array(0);
     if (entry.protocol === "icmp") return rawBytes(entry.request?.raw);

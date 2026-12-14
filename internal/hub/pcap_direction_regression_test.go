@@ -108,3 +108,37 @@ func TestPcapRedisPushAndNodeName(t *testing.T) {
 		}
 	}
 }
+
+func TestPcapGenericFlowSamples(t *testing.T) {
+	for _, proto := range []api.Protocol{api.ProtocolTCP, api.ProtocolUDP} {
+		for _, reason := range []string{"idle", "FIN", "reset"} {
+			for _, directional := range []bool{false, true} {
+				e := api.Entry{Protocol: proto, Timestamp: time.Now(), Source: api.Endpoint{IP: "10.0.0.1"}, Destination: api.Endpoint{IP: "10.0.0.2"}, DirectionalRaw: directional,
+					Request: api.Payload{Summary: "flow", Raw: &api.RawView{Data: []byte("client")}}, Response: api.Payload{Summary: reason + " · 1 pkts", Raw: &api.RawView{Data: []byte("server")}}}
+				s := New(slog.Default(), Options{})
+				s.store.add(&e)
+				rec := httptest.NewRecorder()
+				s.handlePcap(rec, httptest.NewRequest(http.MethodGet, "/api/pcap", nil))
+				frames := readPcapPackets(t, rec.Body.Bytes())
+				want := 0
+				if directional {
+					want = 2
+				}
+				if len(frames) != want {
+					t.Fatalf("%s %s directional=%v: %d frames", proto, reason, directional, len(frames))
+				}
+				for i, frame := range frames {
+					pkt := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+					ip := pkt.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+					src, payload := "10.0.0.1", "client"
+					if i == 1 {
+						src, payload = "10.0.0.2", "server"
+					}
+					if ip.SrcIP.String() != src || string(pkt.TransportLayer().LayerPayload()) != payload {
+						t.Fatalf("bad frame: %v %q", ip.SrcIP, pkt.TransportLayer().LayerPayload())
+					}
+				}
+			}
+		}
+	}
+}
