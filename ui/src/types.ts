@@ -398,6 +398,7 @@ export interface Envelope {
   removedIds?: string[];
   count?: number; // entries.length, on compact batches
   captures?: number; // non-revision rows, if different from count
+  replaySeqs?: number[] | null; // present on compact replay batches
   stats?: Stats;
   filter?: string;
   error?: string;
