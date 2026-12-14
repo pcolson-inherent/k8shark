@@ -155,7 +155,7 @@ func buildGraph(entries []*api.Entry, o graphOptions) ([]GraphEdge, []FocusCandi
 			if srcHit {
 				candidates[src]++
 			}
-			if dstHit && dst != src {
+			if dstHit && (!srcHit || dst != src) {
 				candidates[dst]++
 			}
 		}
