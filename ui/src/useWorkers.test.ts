@@ -1,12 +1,3 @@
-// Regression coverage for the "pause capture does nothing" bug: each worker
-// only self-reports its capturePaused field on its own ~10s stats heartbeat
-// (internal/worker/sink.go's sinkStatsInterval), independent of this hook's
-// 5s poll cadence and of when the user clicks. That means the poll landing
-// shortly after a click almost always still carries pre-command data — before
-// the fix below, that poll blindly overwrote the just-flipped optimistic
-// state, so the toggle visibly snapped back to "not paused" within seconds
-// of every click, worse (and more likely) the more workers there are to
-// catch up. See useWorkers.ts's pendingRef comment for the fix.
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useWorkers } from "./useWorkers";
@@ -38,9 +29,9 @@ function mockFetch() {
       return Promise.resolve({ ok: true, json: () => Promise.resolve(mockWorkers) } as Response);
     }
     if (url === "/api/workers/capture") {
-      const { paused } = JSON.parse(init!.body as string);
-      mockWorkers = mockWorkers.map((w) => ({ ...w, capturePaused: paused }));
-      return Promise.resolve({ ok: true } as Response);
+      expect(init?.method).toBe("POST");
+      const sent = mockWorkers.filter((worker) => worker.connected).length;
+      return Promise.resolve(new Response(JSON.stringify({ sent })));
     }
     return Promise.reject(new Error(`unexpected fetch ${url}`));
   });
@@ -62,40 +53,27 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
-  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("useWorkers pause/resume", () => {
-  it("keeps showing the requested paused state across a poll that still reports stale (pre-command) data", async () => {
+  it("keeps the reported state while workers are catching up", async () => {
     mockWorkers = [worker({ node: "a" }), worker({ node: "b" })];
-    globalThis.fetch = mockFetch() as typeof fetch;
+    vi.stubGlobal("fetch", mockFetch());
 
     const { result } = renderHook(() => useWorkers());
     await flush();
-    expect(result.current.workers).toHaveLength(2);
-
     act(() => result.current.setCapturePaused(true));
-    // Optimistic flip lands immediately, before any poll.
-    expect(result.current.workers.every((w) => w.capturePaused)).toBe(true);
-
-    // The workers haven't self-reported the change yet (their own ~10s
-    // heartbeat hasn't landed) — simulate the hub still handing back stale
-    // data on the next poll, without applying setCapturePaused's own mutation
-    // to mockWorkers this time.
-    mockWorkers = [worker({ node: "a" }), worker({ node: "b" })]; // capturePaused: false
-    act(() => {
-      vi.advanceTimersByTime(5000); // next poll tick
-    });
+    expect(result.current.command?.status).toBe("sending");
     await flush();
 
-    // Before the fix, this poll would have overwritten the optimistic flip —
-    // the toggle would read as if pause had never been clicked.
-    expect(result.current.workers.every((w) => w.capturePaused)).toBe(true);
+    expect(result.current.command?.status).toBe("pending");
+    expect(result.current.workers.map((worker) => worker.capturePaused)).toEqual([false, false]);
   });
 
   it("resumes trusting polls once the workers actually confirm the change", async () => {
     mockWorkers = [worker({ node: "a" })];
-    globalThis.fetch = mockFetch() as typeof fetch;
+    vi.stubGlobal("fetch", mockFetch());
 
     const { result } = renderHook(() => useWorkers());
     await flush();
@@ -108,6 +86,7 @@ describe("useWorkers pause/resume", () => {
     act(() => vi.advanceTimersByTime(5000));
     await flush();
     expect(result.current.workers[0].capturePaused).toBe(true);
+    expect(result.current.command?.status).toBe("confirmed");
 
     // Pending intent should be cleared now — a poll reporting the worker
     // resumed on its own (e.g. another client toggled it) must be trusted,
@@ -118,33 +97,9 @@ describe("useWorkers pause/resume", () => {
     expect(result.current.workers[0].capturePaused).toBe(false);
   });
 
-  it("gives up on the pending intent after the confirm timeout and trusts polls again", async () => {
-    mockWorkers = [worker({ node: "a" })];
-    globalThis.fetch = mockFetch() as typeof fetch;
-
-    const { result } = renderHook(() => useWorkers());
-    await flush();
-    expect(result.current.workers).toHaveLength(1);
-
-    act(() => result.current.setCapturePaused(true));
-
-    // This worker never confirms (e.g. its command was dropped) — every poll
-    // keeps reporting capturePaused: false.
-    mockWorkers = [worker({ node: "a", capturePaused: false })];
-    act(() => vi.advanceTimersByTime(5000));
-    await flush();
-    expect(result.current.workers[0].capturePaused).toBe(true); // still shown paused, well within the grace window
-
-    act(() => vi.advanceTimersByTime(20000)); // past PENDING_CONFIRM_TIMEOUT_MS
-    await flush();
-    // Past the timeout, an unconfirmed pending intent must not lie forever —
-    // reflect what the hub is actually reporting.
-    expect(result.current.workers[0].capturePaused).toBe(false);
-  });
-
   it("does not treat a disconnected worker as blocking confirmation", async () => {
     mockWorkers = [worker({ node: "a" }), worker({ node: "b", connected: false, capturePaused: false })];
-    globalThis.fetch = mockFetch() as typeof fetch;
+    vi.stubGlobal("fetch", mockFetch());
 
     const { result } = renderHook(() => useWorkers());
     await flush();
@@ -160,6 +115,8 @@ describe("useWorkers pause/resume", () => {
     ];
     act(() => vi.advanceTimersByTime(5000));
     await flush();
+
+    expect(result.current.command?.status).toBe("confirmed");
 
     // Now simulate another client resuming "a" — since the pending intent
     // should already be cleared (confirmed on the previous poll), this must

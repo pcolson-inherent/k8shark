@@ -966,13 +966,17 @@ func (s *Server) handleWorkerCapture(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Node   string `json:"node"`
-		Paused bool   `json:"paused"`
+		Paused *bool  `json:"paused"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
-	sent := s.sendWorkerCommand(req.Node, api.WorkerCommand{Paused: req.Paused})
+	if req.Paused == nil {
+		http.Error(w, "paused must be a boolean", http.StatusBadRequest)
+		return
+	}
+	sent := s.sendWorkerCommand(req.Node, api.WorkerCommand{Paused: *req.Paused})
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]int{"sent": sent})
 }

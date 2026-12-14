@@ -653,32 +653,57 @@ func TestSendWorkerCommand(t *testing.T) {
 }
 
 func TestHandleWorkerCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string
+		status int
+		sent   int
+		paused bool
+	}{
+		{name: "missing", body: `{}`, status: http.StatusBadRequest},
+		{name: "null", body: `{"paused":null}`, status: http.StatusBadRequest},
+		{name: "mistyped", body: `{"paused":"false"}`, status: http.StatusBadRequest},
+		{name: "pause node", body: `{"node":"node-a","paused":true}`, status: http.StatusOK, sent: 1, paused: true},
+		{name: "resume node", body: `{"node":"node-a","paused":false}`, status: http.StatusOK, sent: 1},
+		{name: "pause all", body: `{"paused":true}`, status: http.StatusOK, sent: 2, paused: true},
+		{name: "resume all", body: `{"paused":false}`, status: http.StatusOK, sent: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(slog.Default(), Options{})
+			nodeA, nodeB := make(chan []byte, 2), make(chan []byte, 2)
+			s.workerConns["node-a"], s.workerConns["node-b"] = nodeA, nodeB
+
+			rec := httptest.NewRecorder()
+			s.handleWorkerCapture(rec, httptest.NewRequest(http.MethodPost, "/api/workers/capture", strings.NewReader(tc.body)))
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tc.status, rec.Body.String())
+			}
+			if tc.status == http.StatusOK {
+				var resp struct{ Sent int }
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Sent != tc.sent {
+					t.Fatalf("sent = %d, want %d (decode error: %v)", resp.Sent, tc.sent, err)
+				}
+			}
+			for i, ch := range []chan []byte{nodeA, nodeB} {
+				want := i < tc.sent
+				if got := len(ch); got > 1 || (got == 1) != want {
+					t.Fatalf("worker %d got %d commands, want delivery: %v", i, got, want)
+				}
+				if want {
+					var envelope api.Envelope
+					if err := json.Unmarshal(<-ch, &envelope); err != nil ||
+						envelope.Type != api.MsgWorkerCommand || envelope.WorkerCommand == nil ||
+						envelope.WorkerCommand.Paused != tc.paused {
+						t.Errorf("worker %d got %+v, want paused=%v (decode error: %v)", i, envelope.WorkerCommand, tc.paused, err)
+					}
+				}
+			}
+		})
+	}
+
 	s := New(slog.Default(), Options{})
-	ch := make(chan []byte, 8)
-	s.workerConns["node-a"] = ch
-
-	body := strings.NewReader(`{"node":"node-a","paused":true}`)
-	rec := httptest.NewRecorder()
-	s.handleWorkerCapture(rec, httptest.NewRequest(http.MethodPost, "/api/workers/capture", body))
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
-	}
-	var resp struct{ Sent int }
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decoding response: %v", err)
-	}
-	if resp.Sent != 1 {
-		t.Errorf("sent = %d, want 1", resp.Sent)
-	}
-	select {
-	case <-ch:
-	default:
-		t.Error("node-a's channel received nothing")
-	}
-
 	// GET is rejected — this is a control action, not a read.
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	s.handleWorkerCapture(rec, httptest.NewRequest(http.MethodGet, "/api/workers/capture", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("GET status = %d, want 405", rec.Code)
