@@ -62,6 +62,7 @@ type mongoPending struct {
 	raw                           *api.RawView
 	charge                        int // see pendingReq.charge
 	failed                        bool
+	incomplete                    bool
 }
 
 // consumeMongoID dissects one direction of a MongoDB connection. Direction
@@ -145,7 +146,9 @@ func (p *pipeline) mongoOpMsg(key connTuple, src, dst api.Endpoint, requestID, r
 		}
 		pend := mongoPendingFor(command, collection, database, src, dst, raw)
 		if binary.LittleEndian.Uint32(body[:4])&2 != 0 {
-			p.emit(p.mongoEntry(pend, "", ""))
+			e := p.mongoEntry(pend, "", "")
+			e.LatencyUnknown = true
+			p.emit(e)
 		} else {
 			p.mongoStore(key, requestID, pend)
 		}
@@ -315,6 +318,7 @@ func (p *pipeline) mongoCompleteMsg(key connTuple, responseTo, requestID int32, 
 	}
 	delete(p.mongo, old)
 	pend.failed = pend.failed || failed
+	pend.incomplete = pend.incomplete || !known
 	if more {
 		next := reqKey{key, requestID}
 		if previous := p.mongo[next]; previous != nil {
@@ -334,10 +338,10 @@ func (p *pipeline) mongoCompleteMsg(key connTuple, responseTo, requestID int32, 
 		if errmsg != "" {
 			summary = errmsg
 		}
-	} else if known {
+	} else if !pend.incomplete {
 		e.Status, summary = "success", "ok"
 	}
-	e.Response = api.Payload{Summary: summary, Raw: raw, Mongo: &api.MongoDetail{OK: ok && known, ErrMsg: errmsg}}
+	e.Response = api.Payload{Summary: summary, Raw: raw, Mongo: &api.MongoDetail{OK: ok && !pend.incomplete, ErrMsg: errmsg}}
 	p.emit(e)
 }
 

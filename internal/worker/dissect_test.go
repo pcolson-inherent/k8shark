@@ -2503,7 +2503,7 @@ func TestMongoOutcomeRegressions(t *testing.T) {
 		requests = append(requests, opMsgMsg(3, 0, doc)...)
 		p.consumeStream(rn, rt, strings.NewReader(string(requests)))
 		got := drain(s)
-		if len(got) != 1 || got[0].Status != "" || got[0].ElapsedMs != 0 {
+		if len(got) != 1 || got[0].Status != "" || got[0].HasLatency() {
 			t.Fatalf("unacknowledged: %+v", got)
 		}
 		p.consumeStream(sn, st, strings.NewReader(string(flagged(4, 2, bsonDoc(bsonDblElem("ok", 1))))))
@@ -2517,5 +2517,39 @@ func TestMongoOutcomeRegressions(t *testing.T) {
 		if len(got) != 2 || got[0].Status != "error" || got[1].Status != "success" {
 			t.Fatalf("exhaust: %+v", got)
 		}
+		if n := pendingBytesNow(p); n != 0 || len(p.mongo) != 0 {
+			t.Fatalf("pending charge = %d, requests = %d", n, len(p.mongo))
+		}
 	})
+	for _, tc := range []struct {
+		name         string
+		intermediate []byte
+		status       string
+	}{
+		{"complete", bsonDoc(bsonDblElem("ok", 1)), "success"},
+		{"incomplete", bsonDoc(bsonDblElem("ok", 1), bsonStrElem("large", strings.Repeat("x", mongoScanBytes))), ""},
+	} {
+		t.Run("exhaust "+tc.name, func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+			rn, rt, sn, st := flows(40504, mongoPort)
+			p.consumeStream(rn, rt, strings.NewReader(string(opMsgMsg(1, 0, bsonDoc(bsonStrElem("find", "c"))))))
+			charge := pendingBytesNow(p)
+			if charge == 0 {
+				t.Fatal("request was not charged")
+			}
+			p.consumeStream(sn, st, strings.NewReader(string(flagged(2, 1, tc.intermediate))))
+			if got := drain(s); len(got) != 0 || pendingBytesNow(p) != charge {
+				t.Fatalf("intermediate: entries = %+v, charge = %d", got, pendingBytesNow(p))
+			}
+			p.consumeStream(sn, st, strings.NewReader(string(opMsgMsg(3, 2, bsonDoc(bsonDblElem("ok", 1))))))
+			got := drain(s)
+			if len(got) != 1 || got[0].Status != tc.status || got[0].Response.Mongo.OK != (tc.status == "success") {
+				t.Fatalf("terminal: %+v", got)
+			}
+			if n := pendingBytesNow(p); n != 0 || len(p.mongo) != 0 {
+				t.Fatalf("pending charge = %d, requests = %d", n, len(p.mongo))
+			}
+		})
+	}
 }
