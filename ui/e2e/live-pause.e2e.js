@@ -40,6 +40,18 @@ test('a burst between mouse press and release keeps the targeted row', async ({ 
   await page.mouse.move(1, 1);
   await page.mouse.up();
   await expect(page.getByRole('button', { name: '⏸ Pause' })).toBeVisible();
+  // A selected detail must not retain a pause acquired by a cancelled press.
+  await next.click();
+  await page.getByRole('button', { name: /Resume/ }).click();
+  const other = page.locator('[data-entry-id="301"]');
+  const otherBox = await other.boundingBox();
+  await page.mouse.move(otherBox.x + otherBox.width / 2, otherBox.y + otherBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(1, 1);
+  await page.mouse.up();
+  await expect(page.getByRole('button', { name: '⏸ Pause' })).toBeVisible();
+  await expect(next).toHaveClass(/sel/);
+  await page.getByRole('button', { name: 'close', exact: true }).click();
   // A manually paused view stays paused after opening and closing details.
   await page.getByRole('button', { name: '⏸ Pause' }).click();
   await next.click();

@@ -67,6 +67,7 @@ export function App() {
   // it paused — a pause the user set manually (button, spacebar) before or
   // during selection is left alone.
   const autoPausedRef = useRef(false);
+  const rowPressPausedRef = useRef(false);
   const detailTriggerRef = useRef<HTMLElement | null>(null);
   const focusListOnOpen = useRef(false);
 
@@ -82,19 +83,22 @@ export function App() {
   const beginRowPress = useCallback(() => {
     if (!range && !ranked && !paused) {
       autoPausedRef.current = true;
+      rowPressPausedRef.current = true;
       setPaused(true);
     }
   }, [range, ranked, paused, setPaused]);
 
   const cancelRowPress = useCallback(() => {
-    if (autoPausedRef.current && !selected) {
+    if (rowPressPausedRef.current) {
+      rowPressPausedRef.current = false;
       autoPausedRef.current = false;
       setPaused(false);
     }
-  }, [selected, setPaused]);
+  }, [setPaused]);
 
   const selectEntry = useCallback(
     (e: Entry, keepFocus = false) => {
+      rowPressPausedRef.current = false;
       setKeepListFocus(keepFocus);
       if (document.activeElement instanceof HTMLElement) detailTriggerRef.current = document.activeElement;
       if (!range && !ranked && !paused) {
@@ -130,6 +134,7 @@ export function App() {
   // won't override what the user just chose.
   const togglePauseManual = useCallback(() => {
     autoPausedRef.current = false;
+    rowPressPausedRef.current = false;
     setPaused(!paused);
   }, [paused, setPaused]);
 
@@ -291,6 +296,7 @@ export function App() {
       } else if (e.key === " " && !range && !ranked && document.activeElement === document.body) {
         e.preventDefault();
         autoPausedRef.current = false;
+        rowPressPausedRef.current = false;
         setPaused(!paused);
       } else if (e.key === "Escape" && selected) {
         closeDetail();

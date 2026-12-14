@@ -696,6 +696,8 @@ const Row = memo(function Row({
   onCompare?: (id: string) => void;
 }) {
   const pressed = useRef(false);
+  const cancelGesture = useRef<(() => void) | null>(null);
+  useEffect(() => () => cancelGesture.current?.(), []);
   return (
     <tr
       className={`row ${selected ? "sel" : ""} st-${e.status || "na"}`}
@@ -705,29 +707,36 @@ const Row = memo(function Row({
       aria-keyshortcuts={onCompare ? "C" : undefined}
       onPointerDown={(ev) => {
         if (ev.pointerType !== "mouse" || ev.button !== 0 || (ev.target as HTMLElement).closest(".col-pin")) return;
+        cancelGesture.current?.();
         pressed.current = true;
         onRowPress?.();
         const row = ev.currentTarget;
-        const finish = (up: PointerEvent) => {
-          if (up.pointerId !== ev.pointerId) return;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = () => {
           window.removeEventListener("pointerup", finish);
           window.removeEventListener("pointercancel", finish);
-          if (up.type === "pointercancel" || !row.contains(up.target as Node)) {
+          window.removeEventListener("blur", cancel);
+          if (timer !== undefined) clearTimeout(timer);
+          cancelGesture.current = null;
+        };
+        const cancel = () => {
+          cleanup();
+          if (pressed.current) {
             pressed.current = false;
             onRowPressCancel?.();
-          } else {
-            setTimeout(() => {
-              if (pressed.current) {
-                pressed.current = false;
-                onRowPressCancel?.();
-              }
-            }, 0);
           }
         };
+        const finish = (up: PointerEvent) => {
+          if (up.pointerId !== ev.pointerId) return;
+          if (up.type === "pointercancel" || !row.contains(up.target as Node)) cancel();
+          else timer = setTimeout(cancel, 0);
+        };
+        cancelGesture.current = cancel;
         window.addEventListener("pointerup", finish);
         window.addEventListener("pointercancel", finish);
+        window.addEventListener("blur", cancel);
       }}
-      onClick={() => { pressed.current = false; onSelect(e); }}
+      onClick={() => { pressed.current = false; cancelGesture.current?.(); onSelect(e); }}
       onKeyDown={(ev) => {
         if (ev.target !== ev.currentTarget) return;
         if (onCompare && ev.key.toLowerCase() === "c" && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
