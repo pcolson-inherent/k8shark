@@ -293,11 +293,28 @@ func (p *pipeline) consumeSniffedStream(c connID, r io.Reader, isRequest bool, h
 // client markers (a Postgres StartupMessage/SSLRequest or an AMQP protocol
 // header can only be the client), otherwise from dirHint.
 func sniffTLS(br *bufio.Reader, dirHint bool) (api.Protocol, bool) {
-	// AMQP client opens with the literal 8-byte protocol header.
-	if b, _ := br.Peek(4); len(b) == 4 && string(b) == "AMQP" {
-		return api.ProtocolAMQP, true
+	first, _ := br.Peek(1)
+	if len(first) == 0 {
+		return api.ProtocolHTTP, dirHint
 	}
-	b, _ := br.Peek(8)
+	switch first[0] {
+	case '*', '$', '>', '~', '%', '_', '#', ',', '(', '=':
+		return api.ProtocolRedis, dirHint
+	case '+', '-', ':':
+		return api.ProtocolRedis, false
+	}
+	// AMQP client opens with the literal 8-byte protocol header.
+	if first[0] == 'A' {
+		if b, _ := br.Peek(4); len(b) == 4 && string(b) == "AMQP" {
+			return api.ProtocolAMQP, true
+		}
+	}
+	var b []byte
+	if first[0] == 0 || first[0] == amqpFrameMethod {
+		b, _ = br.Peek(8)
+	} else if isPGTypeByte(first[0]) {
+		b, _ = br.Peek(2)
+	}
 	if len(b) == 8 && b[0] == amqpFrameMethod {
 		if header, _ := br.Peek(11); len(header) == 11 {
 			size := binary.BigEndian.Uint32(header[3:7])
@@ -342,18 +359,6 @@ func sniffTLS(br *bufio.Reader, dirHint bool) (api.Protocol, bool) {
 				return api.ProtocolPostgres, role
 			}
 			return api.ProtocolPostgres, dirHint
-		}
-		// RESP (Redis/Valkey): every value begins with one of these markers.
-		// A leading '*' (array) is a command (request); a simple-status/error/
-		// integer reply marks the response side — again content, not direction,
-		// so server-side capture isn't inverted.
-		switch b[0] {
-		case '*':
-			return api.ProtocolRedis, true
-		case '+', '-', ':':
-			return api.ProtocolRedis, false
-		case '$', '>', '~', '%', '_', '#', ',', '(', '=':
-			return api.ProtocolRedis, dirHint
 		}
 	}
 	return api.ProtocolHTTP, dirHint
