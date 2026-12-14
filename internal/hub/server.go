@@ -2327,7 +2327,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	metric("k8shark_hub_buffer_bytes", "gauge", "Serialized JSON bytes currently retained (not process RSS).", strconv.FormatInt(used, 10))
 	metric("k8shark_hub_buffer_bytes_budget", "gauge", "Serialized JSON byte retention budget (not process RSS).", strconv.FormatInt(budget, 10))
 	metric("k8shark_hub_k8s_enrich_failures_total", "counter",
-		"Failed k8s enrichment refresh cycles (e.g. broken RBAC).", strconv.FormatInt(s.resolver.failures(), 10))
+		"Failed or partial k8s enrichment refresh cycles (e.g. broken RBAC).", strconv.FormatInt(s.resolver.failures(), 10))
 	if s.isolation != nil {
 		s.isolation.writeMetrics(&b)
 	}
