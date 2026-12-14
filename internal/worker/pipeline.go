@@ -1711,10 +1711,23 @@ func (p *pipeline) gcCorrelations(now time.Time, eof bool) {
 	} else {
 		p.sweepDNS(now)
 	}
-	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool { return eof || m.ts.Before(cutoff) },
-		func(m *mongoPending) { p.releasePending(&m.charge) })
-	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool { return eof || m.ts.Before(cutoff) },
-		func(m *kafkaPending) { p.releasePending(&m.charge) })
+	fallbackCutoff := cutoff
+	if p.captureOpts.PcapFile != "" {
+		fallbackCutoff = time.Now().Add(-unansweredTimeout)
+	}
+	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool {
+		return eof || correlationExpired(m.ts, m.fallbackAge, cutoff, fallbackCutoff)
+	}, func(m *mongoPending) { p.releasePending(&m.charge) })
+	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool {
+		return eof || correlationExpired(m.ts, m.fallbackAge, cutoff, fallbackCutoff)
+	}, func(m *kafkaPending) { p.releasePending(&m.charge) })
+}
+
+func correlationExpired(wireTime, fallbackAge, cutoff, fallbackCutoff time.Time) bool {
+	if wireTime.IsZero() {
+		return fallbackAge.Before(fallbackCutoff)
+	}
+	return wireTime.Before(cutoff)
 }
 
 // gc drops stale pending state so a lossy capture can't leak memory.

@@ -65,17 +65,18 @@ const (
 
 // kafkaPending is a request awaiting its response, keyed by conn+correlation_id.
 type kafkaPending struct {
-	apiKey     int
-	apiVersion int
-	topic      string
-	clientID   string
-	groupID    string
-	corrID     int32
-	summary    string
-	src, dst   api.Endpoint
-	ts         time.Time
-	raw        *api.RawView
-	charge     int // see pendingReq.charge
+	apiKey      int
+	apiVersion  int
+	topic       string
+	clientID    string
+	groupID     string
+	corrID      int32
+	summary     string
+	src, dst    api.Endpoint
+	ts          time.Time
+	fallbackAge time.Time // insertion time when the wire timestamp is absent
+	raw         *api.RawView
+	charge      int // see pendingReq.charge
 }
 
 // consumeKafkaID dissects one direction of a Kafka connection. isRequest means
@@ -198,6 +199,9 @@ func (p *pipeline) kafkaStore(key connTuple, corrID int32, pend *kafkaPending) {
 		p.mu.Unlock()
 		p.emit(p.kafkaEntry(pend, api.PairingUnpairedRequest, pairingBudget))
 		return
+	}
+	if pend.ts.IsZero() {
+		pend.fallbackAge = time.Now()
 	}
 	pend.charge = charge
 	p.kafka[rk] = pend

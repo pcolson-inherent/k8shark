@@ -185,3 +185,107 @@ func TestCaptureLatencyAvailability(t *testing.T) {
 		})
 	}
 }
+
+func TestReplayDNSAmbiguityExpiresInCaptureTime(t *testing.T) {
+	log := discardLogger()
+	s := newSink("", "", "n", log)
+	p := configuredPipeline(s, log, Options{Node: "n", PcapFile: "replay.pcap"})
+	client := api.Endpoint{IP: "10.0.0.1", Port: 45000}
+	server := api.Endpoint{IP: "10.0.0.2", Port: dnsPort}
+	start := time.Date(2018, 2, 3, 4, 5, 6, 0, time.UTC)
+	sweep := start.Add(unansweredTimeout + time.Second)
+	query := &layers.DNS{ID: 7, Questions: dnsTestQuestion("original.test", layers.DNSTypeA)}
+	reply := &layers.DNS{ID: 7, QR: true}
+	p.dnsQuery(client, server, "udp", query, nil, start)
+	p.gcCorrelations(sweep, false)
+	if got := drain(s); len(got) != 1 || got[0].PairingReason != "no reply observed" {
+		t.Fatalf("expired query: %+v", got)
+	}
+
+	query.Questions = dnsTestQuestion("during.test", layers.DNSTypeA)
+	p.dnsQuery(client, server, "udp", query, nil, sweep.Add(time.Second))
+	p.dnsResponse(client, server, "udp", reply, nil, sweep.Add(2*time.Second))
+	if got := drain(s); len(got) != 1 || got[0].PairingReason != "ambiguous transaction ID without echoed question" {
+		t.Fatalf("reply during marker lifetime: %+v", got)
+	}
+	echoed := *reply
+	echoed.Questions = query.Questions
+	p.dnsResponse(client, server, "udp", &echoed, nil, sweep.Add(3*time.Second))
+	if got := drain(s); len(got) != 1 || got[0].Pairing != "" {
+		t.Fatalf("reply with echoed question: %+v", got)
+	}
+
+	expiry := sweep.Add(unansweredTimeout)
+	p.gcCorrelations(expiry, false)
+	if len(p.dnsExpired) != 0 {
+		t.Fatalf("DNS markers after capture-time expiry: %v", p.dnsExpired)
+	}
+	query.Questions = dnsTestQuestion("after.test", layers.DNSTypeA)
+	p.dnsQuery(client, server, "udp", query, nil, expiry)
+	p.dnsResponse(client, server, "udp", reply, nil, expiry.Add(time.Second))
+	if got := drain(s); len(got) != 1 || got[0].Pairing != "" || got[0].Request.Question != "after.test" {
+		t.Fatalf("reply after marker expiry: %+v", got)
+	}
+}
+
+func TestUntimedMongoAndKafkaPendingAge(t *testing.T) {
+	log := discardLogger()
+	s := newSink("", "", "n", log)
+	p := newPipeline(s, "n", "", log)
+	key := connTuple{synthetic: "untimed"}
+	mongo := &mongoPending{command: "find"}
+	kafka := &kafkaPending{apiVersion: 7}
+	p.mongoStore(key, 1, mongo)
+	p.kafkaStore(key, 1, kafka)
+	p.mongoStore(key, 2, &mongoPending{command: "find"})
+	p.kafkaStore(key, 2, &kafkaPending{apiVersion: 7})
+	if mongo.fallbackAge.IsZero() || kafka.fallbackAge.IsZero() {
+		t.Fatal("untimed requests did not record an insertion time")
+	}
+	firstSweep := time.Now()
+	p.gcCorrelations(firstSweep, false)
+	if len(p.mongo) != 2 || len(p.kafka) != 2 {
+		t.Fatalf("fresh pending requests after sweep: MongoDB = %d, Kafka = %d", len(p.mongo), len(p.kafka))
+	}
+
+	p.mongoComplete(key, 1, true, "", nil, firstSweep)
+	p.kafkaComplete(key, 1, kafkaProduceRespPayload(1, "orders", 0)[4:], nil, firstSweep)
+	got := drain(s)
+	if len(got) != 2 {
+		t.Fatalf("completed entries = %d, want 2", len(got))
+	}
+	for _, entry := range got {
+		if !entry.LatencyUnknown || entry.HasLatency() || entry.Status != "success" {
+			t.Errorf("%s outcome = %q, latency unknown = %v", entry.Protocol, entry.Status, entry.LatencyUnknown)
+		}
+	}
+	p.gcCorrelations(firstSweep.Add(unansweredTimeout+time.Nanosecond), false)
+	if len(p.mongo) != 0 || len(p.kafka) != 0 || pendingBytesNow(p) != 0 {
+		t.Fatal("expired untimed requests retained pending state")
+	}
+}
+
+func TestMongoExhaustUsesTerminalCaptureTime(t *testing.T) {
+	log := discardLogger()
+	s := newSink("", "", "n", log)
+	p := configuredPipeline(s, log, Options{Node: "n", PcapFile: "replay.pcap"})
+	key := connTuple{synthetic: "exhaust"}
+	start := time.Date(2018, 2, 3, 4, 5, 6, 0, time.UTC)
+	p.mongoStore(key, 1, &mongoPending{command: "find", ts: start})
+	p.mongoCompleteMsg(key, 1, 2, true, false, false, false, "", nil, start.Add(time.Second))
+	if got := drain(s); len(got) != 0 {
+		t.Fatalf("intermediate reply emitted %d entries", len(got))
+	}
+	p.mongoCompleteMsg(key, 2, 3, false, true, true, false, "", nil, start.Add(3*time.Second))
+	got := drain(s)
+	if len(got) != 1 {
+		t.Fatalf("terminal reply emitted %d entries, want 1", len(got))
+	}
+	e := got[0]
+	if !e.Timestamp.Equal(start) || !e.HasLatency() || e.ElapsedMs != 3000 {
+		t.Errorf("timestamp = %v, has latency = %v, elapsed = %d ms", e.Timestamp, e.HasLatency(), e.ElapsedMs)
+	}
+	if e.Status != "" || e.Response.Summary != "unknown" || e.Response.Mongo == nil || e.Response.Mongo.OK {
+		t.Errorf("incomplete exhaust outcome: status = %q, response = %+v", e.Status, e.Response)
+	}
+}

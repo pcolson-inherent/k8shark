@@ -58,6 +58,7 @@ type mongoPending struct {
 	summary                       string
 	src, dst                      api.Endpoint
 	ts                            time.Time
+	fallbackAge                   time.Time // insertion time when the wire timestamp is absent
 	raw                           *api.RawView
 	charge                        int // see pendingReq.charge
 	failed                        bool
@@ -246,6 +247,9 @@ func (p *pipeline) mongoStore(key connTuple, id int32, pend *mongoPending) {
 		p.mu.Unlock()
 		p.emit(p.mongoEntry(pend, api.PairingUnpairedRequest, pairingBudget))
 		return
+	}
+	if pend.ts.IsZero() {
+		pend.fallbackAge = time.Now()
 	}
 	pend.charge = charge
 	p.mongo[rk] = pend
