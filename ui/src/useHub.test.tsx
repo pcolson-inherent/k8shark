@@ -176,6 +176,46 @@ describe("useHub", () => {
     expect(latest?.entries.map((e) => e.id)).toEqual(["new", "stable"]);
   });
 
+  it.each(["visible", "hidden"] as const)("counts only new buffered captures after clear and reconnect in %s mode", (visibility) => {
+    const stats: Stats = { hubStartedAt: "2026-01-01T10:00:00Z", totalEntries: 3, entriesPerSec: 0,
+      workers: 1, byProtocol: {}, byStatus: {}, broadcastDropped: 0 };
+    const row = (seq: number, rev = 0) => ({ ...fakeEntry(`row-${seq}`), seq, rev });
+    const first = FakeWebSocket.instances[0];
+    act(() => { first.onopen?.(); first.emit({ type: "stats", stats }); first.emit({ type: "entryBatch", entries: [row(1), row(2)] }); });
+    act(() => rafCallbacks[0](0));
+    act(() => latest?.clear());
+    act(() => first.emit({ type: "entry", entry: row(3) }));
+    act(() => rafCallbacks[1](0));
+    act(() => first.onclose?.());
+    act(() => vi.advanceTimersByTime(2_000));
+    const reconnect = FakeWebSocket.instances[1];
+    setVisibility(visibility);
+    act(() => {
+      reconnect.onopen?.();
+      reconnect.emit({ type: "stats", stats });
+      reconnect.emit({ type: "entryBatch", entries: [row(1), row(2, 1), row(3), row(3, 1), row(4), row(4)] });
+    });
+    act(() => latest?.setPaused(true));
+    act(() => { vi.advanceTimersByTime(1000); rafCallbacks[rafCallbacks.length - 1]?.(0); });
+    expect(latest?.entries.map((entry) => entry.seq)).toEqual([3]);
+    expect(latest?.pausedCount).toBe(1);
+  });
+
+  it("marks truncation only when a merged row or staging buffer is dropped", () => {
+    const ws = FakeWebSocket.instances[0];
+    const rows = Array.from({ length: MAX_ENTRIES }, (_, i) => ({ ...fakeEntry(`row-${i}`), seq: i + 1 }));
+    const flush = () => act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    act(() => ws.emit({ type: "entryBatch", entries: rows }));
+    flush();
+    expect(latest?.truncated).toBe(false);
+    act(() => ws.emit({ type: "entryBatch", entries: [rows[0], { ...rows[1], rev: 1 }] }));
+    flush();
+    expect(latest?.truncated).toBe(false);
+    act(() => ws.emit({ type: "entry", entry: { ...fakeEntry("new"), seq: MAX_ENTRIES + 1 } }));
+    flush();
+    expect(latest?.truncated).toBe(true);
+  });
+
   it("does not replay a pending batch after clear or a filter change", () => {
     const ws = FakeWebSocket.instances[0];
     act(() => ws.emit({ type: "entry", entry: fakeEntry("cleared") }));

@@ -213,20 +213,12 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   const flushGenerationRef = useRef(0);
   const frameKindRef = useRef<"raf" | "timeout">("raf");
 
-  // Mirrors the last committed entries.length so flush() can decide whether a
-  // batch overflows the cap *outside* the setEntries updater. React treats an
-  // updater as a pure function of `prev` and is free to call it more than once
-  // for the same update (<StrictMode> deliberately double-invokes it in dev),
-  // so the updater must neither mutate its inputs nor call another setState —
-  // see flush() below. Worst case this is one flush stale (React commits
-  // between frames, so in practice it isn't), which would only delay the
-  // "showing latest N" note by a frame.
-  const entriesLenRef = useRef(0);
-  const entriesLength = entries.length;
+  // Read committed rows when checking whether a merged batch exceeds the cap.
+  const entriesRef = useRef(entries);
   useLayoutEffect(() => {
     pausedRef.current = paused;
-    entriesLenRef.current = entriesLength;
-  }, [paused, entriesLength]);
+    entriesRef.current = entries;
+  }, [paused, entries]);
 
   const cancelScheduledFlush = useCallback(() => {
     flushGenerationRef.current++;
@@ -283,7 +275,8 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       bufTruncatedRef.current = false;
       // Likewise hoisted out of the updater — queueing a further state update
       // from inside one is a side effect in what must be a pure function.
-      if (overflow || entriesLenRef.current + buf.length > capRef.current) setTruncated(true);
+      if (overflow || (entriesRef.current.length + buf.length > capRef.current &&
+          mergeEntries(entriesRef.current, buf).length > capRef.current)) setTruncated(true);
       if (buf.length) setEntries(flushUpdater(buf, capRef.current));
     };
     if (document.visibilityState === "hidden") {
@@ -303,13 +296,15 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       setPausedCount((c) => c + captured);
       return;
     }
-    bufferedCapturesRef.current += batch.filter((e) => !e.rev && !e.httpStreamRevision).length;
     for (const e of batch) {
       const seq = e.seq ?? 0;
       if (seq > 0 && seq <= clearedSeqRef.current) continue;
-      maxSeqRef.current = Math.max(maxSeqRef.current, seq);
       const key = entryKey(e);
       const correction = Boolean(e.rev || e.httpStreamRevision);
+      if (!correction && (seq > 0 ? seq > maxSeqRef.current : !bufRef.current.has(key))) {
+        bufferedCapturesRef.current++;
+      }
+      maxSeqRef.current = Math.max(maxSeqRef.current, seq);
       const buf = correction && !bufRef.current.has(key) ? correctionsRef.current : bufRef.current;
       const previous = buf.get(key);
       if (previous && !supersedes(e, previous)) continue;
