@@ -37,6 +37,18 @@ function mockFetch() {
   });
 }
 
+function stallCaptureRequests() {
+  const requests: Array<{ signal: AbortSignal | null | undefined; reply: (response: Response) => void }> = [];
+  const fetchWorkers = mockFetch();
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+    if (url !== "/api/workers/capture") return fetchWorkers(url, init);
+    return new Promise<Response>((reply) => {
+      requests.push({ signal: init?.signal, reply });
+    });
+  });
+  return { requests, fetchWorkers };
+}
+
 // Flushes pending microtasks (fetch().then() chains) without relying on
 // testing-library's waitFor, which polls via real setTimeout internally and
 // so never resolves once fake timers are installed.
@@ -63,7 +75,7 @@ describe("useWorkers pause/resume", () => {
 
     const { result } = renderHook(() => useWorkers());
     await flush();
-    act(() => result.current.setCapturePaused(true));
+    act(() => { result.current.setCapturePaused(true); });
     expect(result.current.command?.status).toBe("sending");
     await flush();
 
@@ -79,7 +91,7 @@ describe("useWorkers pause/resume", () => {
     await flush();
     expect(result.current.workers).toHaveLength(1);
 
-    act(() => result.current.setCapturePaused(true));
+    act(() => { result.current.setCapturePaused(true); });
 
     // This time the worker's heartbeat *has* caught up by the next poll.
     mockWorkers = [worker({ node: "a", capturePaused: true })];
@@ -105,7 +117,7 @@ describe("useWorkers pause/resume", () => {
     await flush();
     expect(result.current.workers).toHaveLength(2);
 
-    act(() => result.current.setCapturePaused(true));
+    act(() => { result.current.setCapturePaused(true); });
 
     // "a" (the only connected worker) confirms; "b" is disconnected and
     // never will, but must not hold the toggle hostage.
@@ -128,5 +140,58 @@ describe("useWorkers pause/resume", () => {
     act(() => vi.advanceTimersByTime(5000));
     await flush();
     expect(result.current.workers.find((w) => w.node === "a")?.capturePaused).toBe(false);
+  });
+
+  it("reconciles a timed-out request with fresh worker observations", async () => {
+    mockWorkers = [worker()];
+    const { requests } = stallCaptureRequests();
+    const { result } = renderHook(() => useWorkers());
+    await flush();
+    act(() => { result.current.setCapturePaused(true); });
+
+    await act(async () => { vi.advanceTimersByTime(19_999); });
+    expect(result.current.command?.status).toBe("sending");
+    await act(async () => { vi.advanceTimersByTime(1); });
+    expect(requests[0].signal?.aborted).toBe(true);
+    expect(result.current.command?.status).toBe("unknown");
+    expect(result.current.workers[0].capturePaused).toBe(false);
+
+    mockWorkers = [worker({ capturePaused: true })];
+    await act(async () => { vi.advanceTimersByTime(5_000); });
+    expect(result.current.command).toEqual({ status: "confirmed", paused: true });
+  });
+
+  it("ignores a late response from a timed-out request after a retry", async () => {
+    mockWorkers = [worker()];
+    const { requests } = stallCaptureRequests();
+    const { result } = renderHook(() => useWorkers());
+    await flush();
+    act(() => { result.current.setCapturePaused(true); });
+    await act(async () => { vi.advanceTimersByTime(20_000); });
+
+    act(() => { result.current.setCapturePaused(true); });
+    expect(requests).toHaveLength(2);
+    await act(async () => { requests[0].reply(new Response(null, { status: 403 })); });
+    expect(result.current.command?.status).toBe("sending");
+    await act(async () => { requests[1].reply(new Response(JSON.stringify({ sent: 1 }))); });
+    expect(result.current.command?.status).toBe("pending");
+  });
+
+  it("cancels the send and clears its deadline on unmount", async () => {
+    mockWorkers = [worker()];
+    const { requests, fetchWorkers } = stallCaptureRequests();
+    const { result, unmount } = renderHook(() => useWorkers());
+    await flush();
+    act(() => { result.current.setCapturePaused(true); });
+
+    const timersBeforeUnmount = vi.getTimerCount();
+    unmount();
+    expect(requests[0].signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(timersBeforeUnmount - 2);
+    await act(async () => {
+      requests[0].reply(new Response(JSON.stringify({ sent: 1 })));
+      vi.advanceTimersByTime(20_000);
+    });
+    expect(fetchWorkers).toHaveBeenCalledTimes(1);
   });
 });

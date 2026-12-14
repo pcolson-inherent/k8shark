@@ -112,6 +112,7 @@ export const StatsHeader = memo(function StatsHeader({
       break;
     case "no-delivery": commandMessage = h.workerCommandNoDelivery; break;
     case "unconfirmed": commandMessage = h.workerCommandUnconfirmed; break;
+    case "unknown": commandMessage = h.workerCommandUnknown; break;
     case "confirmed": commandMessage = command.paused ? h.workerCommandPaused : h.workerCommandResumed; break;
   }
 

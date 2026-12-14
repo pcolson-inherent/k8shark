@@ -278,6 +278,20 @@ describe("StatsHeader worker capture", () => {
     expect(screen.getByRole("button", { name: /resume capture/ })).toBeEnabled();
   });
 
+  it("allows another command when the capture request times out", async () => {
+    const { observe, pause, polls } = setup();
+    await observe(0, [false]);
+    pause();
+
+    await act(async () => { vi.advanceTimersByTime(20_000); });
+    expect(screen.getByText("The capture request timed out. Its outcome is unknown.")).toBeVisible();
+    expect(screen.getByRole("button", { name: /pause capture/ })).toBeEnabled();
+
+    await observe(polls.length - 1, [true]);
+    expect(screen.getByText("Workers confirmed capture is paused.")).toBeVisible();
+    expect(screen.getByRole("button", { name: /resume capture/ })).toBeEnabled();
+  });
+
   it("keeps the newest observation across stale and failed responses and follows another viewer", async () => {
     const { polls, observe, pause, tick, reply } = setup();
     await observe(0, [false]);
