@@ -155,6 +155,41 @@ describe("useHub", () => {
     expect(latest?.entries.map((e) => e.id)).toEqual(["e1"]);
   });
 
+  it.each(["visible", "hidden"] as const)("drops pending %s batches at pause and accepts later arrivals", (visibility) => {
+    const ws = FakeWebSocket.instances[0];
+    act(() => ws.emit({ type: "entry", entry: fakeEntry("stable") }));
+    act(() => rafCallbacks[0](0));
+    setVisibility(visibility);
+    act(() => ws.emit({ type: "entryBatch", entries: [fakeEntry("pending"), { ...fakeEntry("stable"), rev: 1 }] }));
+    const pendingFrame = rafCallbacks[1];
+    act(() => latest?.setPaused(true));
+    act(() => {
+      if (pendingFrame) pendingFrame(0);
+      vi.advanceTimersByTime(1000);
+    });
+    expect(latest?.entries.map((e) => e.id)).toEqual(["stable"]);
+    expect(latest?.pausedCount).toBe(1);
+    act(() => latest?.setPaused(false));
+    setVisibility("visible");
+    act(() => ws.emit({ type: "entry", entry: fakeEntry("new") }));
+    act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    expect(latest?.entries.map((e) => e.id)).toEqual(["new", "stable"]);
+  });
+
+  it("does not replay a pending batch after clear or a filter change", () => {
+    const ws = FakeWebSocket.instances[0];
+    act(() => ws.emit({ type: "entry", entry: fakeEntry("cleared") }));
+    const stale = rafCallbacks[0];
+    act(() => latest?.clear());
+    act(() => stale(0));
+    expect(latest?.entries).toEqual([]);
+    act(() => ws.emit({ type: "entry", entry: fakeEntry("old-filter") }));
+    const oldFilter = rafCallbacks[1];
+    act(() => root.render(<Harness filter="protocol == dns" />));
+    act(() => oldFilter(0));
+    expect(latest?.entries).toEqual([]);
+  });
+
   it("preserves live state on a browser reconnect and replaces it on a confirmed hub restart", () => {
     const firstStart = "2026-01-01T10:00:00Z";
     const stats = (hubStartedAt: string, totalEntries: number): Stats => ({

@@ -102,6 +102,12 @@ jobs:
       - run: npm run build
         working-directory: ui
 
+      - run: npx playwright install --with-deps chromium
+        working-directory: ui
+
+      - run: npx playwright test
+        working-directory: ui
+
   helm-lint:
     name: Helm lint
     runs-on: ubuntu-latest

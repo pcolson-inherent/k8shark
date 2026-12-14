@@ -77,6 +77,22 @@ export function App() {
     }
   }, [view]);
 
+  // Freeze a mouse press before a virtualized row can move away. A cancelled
+  // press releases only the pause it acquired; touch remains scrollable.
+  const beginRowPress = useCallback(() => {
+    if (!range && !ranked && !paused) {
+      autoPausedRef.current = true;
+      setPaused(true);
+    }
+  }, [range, ranked, paused, setPaused]);
+
+  const cancelRowPress = useCallback(() => {
+    if (autoPausedRef.current && !selected) {
+      autoPausedRef.current = false;
+      setPaused(false);
+    }
+  }, [selected, setPaused]);
+
   const selectEntry = useCallback(
     (e: Entry, keepFocus = false) => {
       setKeepListFocus(keepFocus);
@@ -447,6 +463,8 @@ export function App() {
               entries={hub.entries}
               selectedId={selectedLive?.id ?? null}
               onSelect={selectEntry}
+              onRowPress={beginRowPress}
+              onRowPressCancel={cancelRowPress}
               onLoadOlder={hub.loadOlder}
               loadingOlder={hub.loadingOlder}
               noMoreHistory={hub.noMoreHistory}
