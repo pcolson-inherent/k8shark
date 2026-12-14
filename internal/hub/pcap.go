@@ -37,11 +37,8 @@ var (
 // k8shark retains only bounded L7 payload bytes (RawView), never full frames,
 // so each entry becomes a *synthesized* request/response pair: real endpoints
 // and, when known, real L4 metadata (MACs, TTL, TCP seq/ack/window), but
-// reconstructed headers — not a wire capture. HTTP entries synthesize their
-// payload from message-local bytes only — the raw sample is connection-scoped
-// (see pcapPayloadBytes). Ports it from the client-side
-// ui/src/pcap.ts synthesis. IPv6 entries are skipped (an IPv4 header can't
-// carry them) rather than emitted as malformed frames.
+// reconstructed headers. Entry-local samples, bodies and summaries supply
+// the payload (see pcapPayloadBytes). IPv6 entries are skipped.
 func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 	// Reuse the shared ?filter=&since=&until= parsing; an unknown IFL field is
 	// a compile error surfaced as 400, never a silent match-nothing.
@@ -292,26 +289,28 @@ func parseIPv4(s string) net.IP {
 	return ip.To4()
 }
 
-// pcapPayloadBytes recovers one direction's application bytes for the
-// synthesized frame: the real captured bytes from RawView or the decoded body,
-// whichever carries more bytes, else the one-line summary so an entry without
-// either still contributes readable content. Mirrors ui/src/pcap.ts
-// payloadBytes.
-//
-// HTTP entries never use RawView (issue #177): the worker's capReader records
-// the *connection head* of one direction, not per-message bytes, so every
-// entry on a keep-alive connection shares the same sample — for the second
-// and later requests it contains another message's bytes (plus any read-ahead
-// of the next one), and even the first entry's sample can run past its own
-// message. The exporter cannot tell a connection-scoped sample from a
-// message-local one, so HTTP exports use only message-local data (Body) or
-// the synthesized summary. Other protocols keep the raw-vs-body comparison.
+// pcapUsesRawSample reports whether RawView represents the entry's own
+// message or flow. The stream dissectors below share a directional prefix
+// across messages, and parser read-ahead can include later messages.
+func pcapUsesRawSample(protocol api.Protocol) bool {
+	switch protocol {
+	case api.ProtocolHTTP, api.ProtocolRedis, api.ProtocolValkey, api.ProtocolPostgres,
+		api.ProtocolMySQL, api.ProtocolMongo, api.ProtocolKafka, api.ProtocolAMQP:
+		return false
+	default:
+		return true
+	}
+}
+
+// pcapPayloadBytes chooses the longer of an eligible raw sample and the body,
+// with raw winning ties. When neither is available it uses the one-line
+// summary. Mirrors payloadBytes in ui/src/pcap.ts.
 func pcapPayloadBytes(e *api.Entry, p *api.Payload) []byte {
 	if p == nil {
 		return nil
 	}
 	var raw []byte
-	if e == nil || e.Protocol != api.ProtocolHTTP {
+	if e == nil || pcapUsesRawSample(e.Protocol) {
 		switch {
 		case p.Raw == nil:
 		case len(p.Raw.Data) > 0:

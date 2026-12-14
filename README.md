@@ -68,7 +68,7 @@ A single Go binary provides three roles, selected by sub-command:
   "checkout"
   ```
 
-- **Exports.** Dashboard JSON retrieves full details where retained and marks missing details as compact. CSV contains summary columns. PCAP export generates synthetic packets from entries. Continuous export supports private, rotating JSONL files or batched HTTPS webhooks without redirects (HTTP only to a literal loopback address). Workers can separately replay an existing PCAP offline.
+- **Exports.** Dashboard JSON retrieves full details where retained and marks missing details as compact. CSV contains summary columns. PCAP export generates synthetic packets from entries. HTTP, Redis, Valkey, PostgreSQL, MySQL, MongoDB, Kafka and AMQP use the selected message’s body or one-line summary and omit connection-wide raw samples. Message-local samples such as DNS and packet-local samples such as ICMP remain eligible. Continuous export supports private, rotating JSONL files or batched HTTPS webhooks without redirects (HTTP only to a literal loopback address). Workers can separately replay an existing PCAP offline.
 - **Integrations.** The hub exposes health, Prometheus metrics and recent traffic queries. MCP runs over stdio and includes read tools for verdicts, HTTP comparison and capture status, the `investigate_incident` prompt, and IFL and entry resources. Optional CrowdSec AppSec mirroring adds detection verdicts to HTTP entries. See the [MCP guide](docs/mcp.md) and [AppSec guide](docs/crowdsec-appsec.md).
 
 For observed HTTP 5xx responses, the dashboard offers [Explain this error](docs/error-explanation.md).
