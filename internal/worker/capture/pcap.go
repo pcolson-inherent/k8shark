@@ -1,6 +1,9 @@
 package capture
 
 import (
+	"bufio"
+	"compress/gzip"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 )
 
@@ -36,25 +40,55 @@ type fileSource struct {
 // NewFileSource opens a pcap file and streams its packets. The caller drives it
 // exactly like a live source (Packets/Stats/Close); after the packet channel
 // closes, Err reports why the stream ended. The classic pcap and the
-// newer pcapng formats are both accepted (pcapgo autodetects).
+// newer pcapng formats are both accepted, including gzip-compressed files.
 func NewFileSource(path string) (PacketSource, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	r, err := pcapgo.NewReader(f)
+	input := bufio.NewReader(f)
+	magic, err := input.Peek(2)
+	if err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
+		var gz *gzip.Reader
+		gz, err = gzip.NewReader(input)
+		if err == nil {
+			input = bufio.NewReader(gz)
+		}
+	}
+	var reader packetReader
+	var linkType layers.LinkType
+	var mixed bool
+	var ngInput *ngBoundaryReader
+	if err == nil {
+		magic, err = input.Peek(4)
+		if err == nil && string(magic) == "\x0a\x0d\x0d\x0a" {
+			var ng *pcapgo.NgReader
+			ngInput = &ngBoundaryReader{r: input}
+			ng, err = pcapgo.NewNgReader(ngInput, pcapgo.NgReaderOptions{WantMixedLinkType: true})
+			reader, mixed = ng, true
+		} else if err == nil {
+			var classic *pcapgo.Reader
+			classic, err = pcapgo.NewReader(input)
+			if err == nil {
+				reader, linkType = classic, classic.LinkType()
+			}
+		}
+	}
 	if err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("%s: not a valid pcap file: %w", path, err)
+		return nil, fmt.Errorf("%s: not a valid pcap or pcapng file: %w", path, err)
 	}
 	s := &fileSource{f: f, path: path, ch: make(chan gopacket.Packet, 256), stop: make(chan struct{})}
-	go s.run(r)
+	go s.run(reader, linkType, mixed, ngInput)
 	return s, nil
 }
 
-func (s *fileSource) run(r *pcapgo.Reader) {
+type packetReader interface {
+	ReadPacketData() ([]byte, gopacket.CaptureInfo, error)
+}
+
+func (s *fileSource) run(r packetReader, linkType layers.LinkType, mixed bool, ngInput *ngBoundaryReader) {
 	defer close(s.ch)
-	linkType := r.LinkType()
 	for {
 		data, ci, err := r.ReadPacketData()
 		if err != nil {
@@ -62,10 +96,24 @@ func (s *fileSource) run(r *pcapgo.Reader) {
 			// anything else is recorded for Err() before the channel closes.
 			// A caller-initiated Close (shutdown or cancellation) is not a
 			// read error, so a failure racing it is not recorded either.
-			if rerr := classifyReadError(err, ci); rerr != nil && !s.stopped() {
+			rerr := classifyReadError(err, ci)
+			if ngInput != nil && errors.Is(err, io.EOF) && ngInput.incomplete() {
+				rerr = fmt.Errorf("truncated pcapng block: %w", io.ErrUnexpectedEOF)
+			}
+			if rerr != nil && !s.stopped() {
 				s.setErr(fmt.Errorf("%s: %w", s.path, rerr))
 			}
 			return
+		}
+		if mixed {
+			var ok bool
+			if len(ci.AncillaryData) > 0 {
+				linkType, ok = ci.AncillaryData[0].(layers.LinkType)
+			}
+			if !ok {
+				s.setErr(fmt.Errorf("%s: pcapng packet has no interface link type", s.path))
+				return
+			}
 		}
 		pkt := gopacket.NewPacket(data, linkType, gopacket.Lazy)
 		m := pkt.Metadata()
@@ -80,6 +128,71 @@ func (s *fileSource) run(r *pcapgo.Reader) {
 			return
 		}
 	}
+}
+
+// ngBoundaryReader tracks block framing without buffering block contents. pcapgo
+// can report EOF after consuming only part of a block header, or before it has
+// parsed an enhanced packet header, so CaptureInfo cannot identify those cases.
+// Section headers carry their own byte order, which can change between sections.
+type ngBoundaryReader struct {
+	r         io.Reader
+	header    [12]byte
+	headerLen int
+	remaining uint32
+	order     binary.ByteOrder
+	invalid   bool
+}
+
+func (r *ngBoundaryReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	for data := p[:n]; len(data) > 0; {
+		if r.remaining > 0 {
+			count := uint32(len(data))
+			if count > r.remaining {
+				count = r.remaining
+			}
+			r.remaining -= count
+			data = data[count:]
+			continue
+		}
+		if r.invalid {
+			break
+		}
+		count := copy(r.header[r.headerLen:], data)
+		r.headerLen += count
+		data = data[count:]
+		if r.headerLen < len(r.header) {
+			continue
+		}
+		if string(r.header[:4]) == "\x0a\x0d\x0d\x0a" {
+			switch string(r.header[8:12]) {
+			case "\x4d\x3c\x2b\x1a":
+				r.order = binary.LittleEndian
+			case "\x1a\x2b\x3c\x4d":
+				r.order = binary.BigEndian
+			default:
+				r.invalid = true
+			}
+		}
+		if r.order == nil {
+			r.invalid = true
+		}
+		if r.invalid {
+			break
+		}
+		length := r.order.Uint32(r.header[4:8])
+		if length < 12 || length%4 != 0 {
+			r.invalid = true
+			break
+		}
+		r.remaining = length - 12
+		r.headerLen = 0
+	}
+	return n, err
+}
+
+func (r *ngBoundaryReader) incomplete() bool {
+	return r.invalid || r.headerLen != 0 || r.remaining != 0
 }
 
 // classifyReadError turns a ReadPacketData failure into the file source's

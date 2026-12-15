@@ -1,6 +1,8 @@
 package capture
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -284,5 +286,177 @@ func TestFileSourceCloseIsNotAReadError(t *testing.T) {
 		case <-deadline:
 			t.Fatal("packet channel did not close after Close()")
 		}
+	}
+}
+
+func TestFileSourcePcapngMixedInterfaces(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mixed.pcapng")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := pcapgo.NewNgWriter(f, layers.LinkTypeEthernet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := w.AddInterface(pcapgo.NgInterface{LinkType: layers.LinkTypeRaw, SnapLength: 65536})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := &layers.IPv4{Version: 4, IHL: 5, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: []byte{10, 0, 0, 1}, DstIP: []byte{10, 0, 0, 2}}
+	udp := &layers.UDP{SrcPort: 1234, DstPort: 53}
+	if err := udp.SetNetworkLayerForChecksum(ip); err != nil {
+		t.Fatal(err)
+	}
+	buf := gopacket.NewSerializeBuffer()
+	if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, ip, udp); err != nil {
+		t.Fatal(err)
+	}
+	raw := append([]byte(nil), buf.Bytes()...)
+	eth := append([]byte{2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0}, raw...)
+	for i, data := range [][]byte{eth, raw} {
+		ci := gopacket.CaptureInfo{Timestamp: time.Unix(1700000000, 0), CaptureLength: len(data), Length: len(data)}
+		if i == 1 {
+			ci.InterfaceIndex = id
+		}
+		if err := w.WritePacket(ci, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	src, err := NewFileSource(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	count := 0
+	for pkt := range src.Packets() {
+		if pkt.NetworkLayer() == nil || pkt.TransportLayer() == nil {
+			t.Errorf("packet %d failed to decode: %v", count, pkt)
+		}
+		count++
+	}
+	if count != 2 {
+		t.Errorf("got %d packets, want 2", count)
+	}
+	if err := src.(ErrorSource).Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFileSourceGzip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "classic.pcap")
+	writePcap(t, path, 1)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	if _, err := gz.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path += ".gz"
+	if err := os.WriteFile(path, compressed.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	src, err := NewFileSource(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	count := 0
+	for pkt := range src.Packets() {
+		if pkt.NetworkLayer() == nil {
+			t.Error("packet did not decode")
+		}
+		count++
+	}
+	if count != 1 {
+		t.Errorf("got %d packets, want 1", count)
+	}
+	if err := src.(ErrorSource).Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFileSourcePcapngBlockBoundaries(t *testing.T) {
+	var base bytes.Buffer
+	w, err := pcapgo.NewNgWriter(&base, layers.LinkTypeEthernet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := make([]byte, 60)
+	if err := w.WritePacket(gopacket.CaptureInfo{Timestamp: time.Unix(1700000000, 0), CaptureLength: len(packet), Length: len(packet)}, packet); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// An enhanced packet block claims 32 bytes but ends in its fixed header.
+	partialPacket := make([]byte, 16)
+	binary.LittleEndian.PutUint32(partialPacket[:4], 6)
+	binary.LittleEndian.PutUint32(partialPacket[4:8], 32)
+	// A complete, unknown block is a valid trailing non-packet block.
+	trailing := make([]byte, 12)
+	binary.LittleEndian.PutUint32(trailing[:4], 0x12345678)
+	binary.LittleEndian.PutUint32(trailing[4:8], 12)
+	binary.LittleEndian.PutUint32(trailing[8:12], 12)
+	cases := []struct {
+		name       string
+		trailer    []byte
+		compressed bool
+		wantErr    bool
+	}{
+		{name: "clean"},
+		{name: "trailing block", trailer: trailing},
+		{name: "partial block header", trailer: []byte{6, 0, 0}, wantErr: true},
+		{name: "partial enhanced packet header", trailer: partialPacket, wantErr: true},
+		{name: "gzip clean", compressed: true},
+		{name: "gzip truncated", trailer: partialPacket, compressed: true, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := append(append([]byte(nil), base.Bytes()...), tc.trailer...)
+			if tc.compressed {
+				var b bytes.Buffer
+				gz := gzip.NewWriter(&b)
+				if _, err := gz.Write(data); err != nil {
+					t.Fatal(err)
+				}
+				if err := gz.Close(); err != nil {
+					t.Fatal(err)
+				}
+				data = b.Bytes()
+			}
+			path := filepath.Join(t.TempDir(), "capture")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			src, err := NewFileSource(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			count := 0
+			for range src.Packets() {
+				count++
+			}
+			if count != 1 {
+				t.Errorf("got %d packets, want 1", count)
+			}
+			readErr := src.(ErrorSource).Err()
+			if (readErr != nil) != tc.wantErr {
+				t.Errorf("Err() = %v, want error %v", readErr, tc.wantErr)
+			}
+		})
 	}
 }
