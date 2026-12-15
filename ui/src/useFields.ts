@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { boundedRequest } from "./boundedRequest";
 import type { FieldMeta, FieldsResponse, FieldValue } from "./types";
 
 const POLL_MS = 15_000;
@@ -17,23 +18,25 @@ export function useFields(): FieldsState {
   const [fields, setFields] = useState<FieldMeta[]>([]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    let pending = false;
+    let active: ReturnType<typeof boundedRequest<FieldMeta[] | undefined>> | undefined;
+    let cancelled = false;
 
     const load = async () => {
-      if (pending) return;
-      pending = true;
-      try {
-        const res = await fetch("/api/fields", { signal: controller.signal });
-        if (!res.ok) return;
+      if (active) return;
+      const attempt = boundedRequest(async (signal) => {
+        const res = await fetch("/api/fields", { signal });
+        if (!res.ok) return undefined;
         const data: FieldsResponse = await res.json();
-        if (!controller.signal.aborted && Array.isArray(data.fields)) {
-          setFields(data.fields);
-        }
+        return Array.isArray(data.fields) ? data.fields : undefined;
+      }, 31_000);
+      active = attempt;
+      try {
+        const fields = await attempt.promise;
+        if (!cancelled && fields) setFields(fields);
       } catch {
         // fail-soft: keep last-known fields, don't clear on transient errors.
       } finally {
-        pending = false;
+        if (active === attempt) active = undefined;
       }
     };
 
@@ -41,7 +44,8 @@ export function useFields(): FieldsState {
     const id = setInterval(load, POLL_MS);
     return () => {
       clearInterval(id);
-      controller.abort();
+      cancelled = true;
+      active?.cancel();
     };
   }, []);
 

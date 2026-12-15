@@ -50,3 +50,46 @@ it("aborts and ignores a pending catalog refresh on unmount", async () => {
   expect(result.current.fields).toEqual([]);
   expect(request).toHaveBeenCalledTimes(1);
 });
+
+it.each(["headers", "body"])("recovers from stalled catalog %s and ignores late results", async (stage) => {
+  vi.useFakeTimers();
+  let finish!: (value: Response) => void;
+  let finishBody!: (value: unknown) => void;
+  const stalled = stage === "headers"
+    ? new Promise<Response>((resolve) => { finish = resolve; })
+    : Promise.resolve({ ok: true, json: () => new Promise((resolve) => { finishBody = resolve; }) } as Response);
+  const request = vi.fn()
+    .mockResolvedValueOnce(catalog("service-a"))
+    .mockReturnValueOnce(stalled)
+    .mockResolvedValue(catalog("service-b"));
+  vi.stubGlobal("fetch", request);
+  const { result, unmount } = renderHook(useFields);
+  await act(async () => {});
+  await act(() => vi.advanceTimersByTimeAsync(15_000));
+  const signal = request.mock.calls[1][1].signal as AbortSignal;
+  await act(() => vi.advanceTimersByTimeAsync(31_000));
+  expect(signal.aborted).toBe(true);
+  expect(result.current.byName.get("dst.name")?.values?.[0]?.value).toBe("service-a");
+  await act(() => vi.advanceTimersByTimeAsync(15_000));
+  expect(result.current.byName.get("dst.name")?.values?.[0]?.value).toBe("service-b");
+  await act(async () => {
+    if (stage === "headers") finish(catalog("obsolete"));
+    else finishBody({ fields: [{ name: "obsolete" }] });
+  });
+  expect(result.current.byName.has("obsolete")).toBe(false);
+  expect(result.current.byName.get("dst.name")?.values?.[0]?.value).toBe("service-b");
+  unmount();
+});
+
+it("retries an initially stalled catalog and cancels the replacement on unmount", async () => {
+  vi.useFakeTimers();
+  const request = vi.fn<(url: string, options: { signal: AbortSignal }) => Promise<Response>>(() => new Promise<Response>(() => {}));
+  vi.stubGlobal("fetch", request);
+  const { result, unmount } = renderHook(useFields);
+  await act(() => vi.advanceTimersByTimeAsync(46_000));
+  expect(request.mock.calls.length).toBeGreaterThanOrEqual(2);
+  expect(result.current.fields).toEqual([]);
+  const signal = request.mock.calls[request.mock.calls.length - 1][1].signal;
+  unmount();
+  expect(signal.aborted).toBe(true);
+});
