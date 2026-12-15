@@ -95,14 +95,14 @@ it.each(["headers", "body"])("times out stalled coverage %s, recovers and ignore
 
 it("reports an initial timeout and cancels a retry on unmount", async () => {
   vi.useFakeTimers();
-  const request = vi.fn((_url: string, _options: { signal: AbortSignal }) => new Promise<Response>(() => {}));
+  const request = vi.fn<(url: string, options: { signal: AbortSignal }) => Promise<Response>>(() => new Promise<Response>(() => {}));
   vi.stubGlobal("fetch", request);
   const { result, unmount } = renderHook(() => useTimelineCoverage(since, until));
   await act(() => vi.advanceTimersByTimeAsync(31_000));
   expect(result.current).toEqual({ kind: "error" });
   await act(() => vi.advanceTimersByTimeAsync(10_000));
   expect(request.mock.calls.length).toBeGreaterThanOrEqual(2);
-  const signal = (request.mock.calls[request.mock.calls.length - 1] as unknown as [string, { signal: AbortSignal }])[1].signal;
+  const signal = request.mock.calls[request.mock.calls.length - 1][1].signal;
   unmount();
   expect(signal.aborted).toBe(true);
 });
