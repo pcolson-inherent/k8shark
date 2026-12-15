@@ -223,7 +223,7 @@ export const StatsHeader = memo(function StatsHeader({
               <button
                 ref={popTriggerRef}
                 type="button"
-                className={`toggle${session.state !== "stopped" ? " active" : ""}`}
+                className={`toggle${session.state !== "stopped" && session.state !== "unavailable" ? " active" : ""}`}
                 onClick={() => setPopOpen((o) => !o)}
                 aria-expanded={popOpen}
                 aria-haspopup="dialog"
@@ -239,7 +239,9 @@ export const StatsHeader = memo(function StatsHeader({
               </button>
               {popOpen && (
                 <div className="capture-pop-menu" id="capture-session-popover" role="dialog" aria-label={h.captureSession}>
-                  {session.state === "stopped" || session.state === "stopping" ? (
+                  {session.state === "unavailable" ? (
+                    <span className="capture-detail">{h.captureUnavailable}</span>
+                  ) : session.state === "stopped" || session.state === "stopping" ? (
                     <>
                       <div className="capture-pop-row">
                         <CaptureTarget target={session.target} />

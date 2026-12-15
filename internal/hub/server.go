@@ -1060,7 +1060,7 @@ func (s *Server) handleCaptureSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// Keep a structured state even when the ServiceAccount/API is broken so
 		// the UI can explain why its session controls cannot act.
-		writeJSONStatus(w, CaptureSession{Target: s.scope.preview(), Enabled: true, State: "stopped", Error: err.Error(), DefaultDuration: s.capture.defaultDuration.String(), MaxDuration: s.capture.maxDuration.String()}, http.StatusServiceUnavailable)
+		writeJSONStatus(w, CaptureSession{Target: s.scope.preview(), Enabled: true, State: "unavailable", Error: err.Error(), DefaultDuration: s.capture.defaultDuration.String(), MaxDuration: s.capture.maxDuration.String()}, http.StatusServiceUnavailable)
 		return
 	}
 	session.Target = s.scope.preview()
@@ -1077,16 +1077,16 @@ func (s *Server) handleCaptureStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Duration string `json:"duration"`
+		Duration *string `json:"duration"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil && err != io.EOF {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
-	var duration time.Duration
+	duration := s.capture.defaultDuration
 	var err error
-	if req.Duration != "" {
-		duration, err = time.ParseDuration(req.Duration)
+	if req.Duration != nil {
+		duration, err = time.ParseDuration(*req.Duration)
 	}
 	if err != nil {
 		http.Error(w, "invalid duration", http.StatusBadRequest)

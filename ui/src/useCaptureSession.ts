@@ -24,7 +24,7 @@ async function bounded<T>(controller: AbortController, work: () => Promise<T>): 
 export interface CaptureSession {
   enabled: boolean;
   target?: { namespaces?: string[]; podName?: string; podSelector?: string; eligiblePods?: number };
-  state: "stopped" | "starting" | "running" | "stopping";
+  state: "stopped" | "starting" | "running" | "stopping" | "unavailable";
   expiresAt?: string;
   desiredWorkers: number;
   readyWorkers: number;
@@ -63,11 +63,16 @@ export function useCaptureSession() {
       }
       const data = (() => { try { return JSON.parse(body) as CaptureSession; } catch { return null; } })();
       if (!current()) return;
-      if (data?.enabled) setSession(data);
-      if (!r.ok) { setError(data?.error || body); return; }
+      if (!r.ok) {
+        setSession(previous => data?.enabled ? { ...data, state: "unavailable" } : previous ? { ...previous, state: "unavailable" } : null);
+        setError(data?.error || body); return;
+      }
       if (data) { setSession(data); setError(""); }
     } catch {
-      if (current()) setError("Unable to reach the hub while checking capture session.");
+      if (current()) {
+        setSession(previous => previous ? { ...previous, state: "unavailable" } : null);
+        setError("Unable to reach the hub while checking capture session.");
+      }
     } finally {
       if (activeRead.current === request) activeRead.current = null;
       if (controller.current === abort) controller.current = null;

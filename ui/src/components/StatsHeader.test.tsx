@@ -35,6 +35,13 @@ describe("StatsHeader capture session", () => {
     expect(screen.getByRole("button", { name: "start capture" })).toBeTruthy();
   });
 
+  it("does not style an unavailable session as active", async () => {
+    mockHub({ ...base, state: "unavailable" });
+    render(<HeaderWithCapture />);
+    const trigger = await screen.findByRole("button", { name: /unavailable/i });
+    expect(trigger).not.toHaveClass("active");
+  });
+
   it("returns to continuous controls after the session endpoint becomes unavailable", async () => {
     vi.useFakeTimers();
     let reads = 0;

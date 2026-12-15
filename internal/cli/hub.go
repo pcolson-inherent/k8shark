@@ -43,8 +43,8 @@ func hubCmd() *cobra.Command {
 			if bufferSize < 0 || bufferBytes < 0 {
 				return fmt.Errorf("--buffer and --buffer-bytes must be non-negative")
 			}
-			if onDemandCapture && (captureDefaultDuration <= 0 || captureMaxDuration <= 0 || captureDefaultDuration > captureMaxDuration) {
-				return fmt.Errorf("capture durations must be positive and default must not exceed maximum")
+			if onDemandCapture && (captureDefaultDuration < time.Second || captureMaxDuration < time.Second || captureDefaultDuration > captureMaxDuration) {
+				return fmt.Errorf("capture durations must be at least 1s and default must not exceed maximum")
 			}
 			if apiToken == "" {
 				apiToken = os.Getenv("K8SHARK_API_TOKEN")

@@ -41,7 +41,10 @@ func TestGetCaptureStatus(t *testing.T) {
 			wantMode:    "on-demand", wantState: "stopped", wantNote: "not running"},
 		{name: "on-demand broken", sessionStatus: 503, workers: `[]`,
 			sessionBody: `{"enabled":true,"state":"stopped","error":"forbidden"}`,
-			wantMode:    "on-demand", wantState: "stopped"},
+			wantMode:    "on-demand", wantState: "unavailable", wantNote: "unavailable"},
+		{name: "unavailable with active workers", sessionStatus: 503, workers: twoWorkers,
+			sessionBody: `{"enabled":true,"error":"forbidden"}`,
+			wantMode:    "on-demand", wantState: "unavailable", wantCapturing: true, wantNote: "unavailable"},
 		{name: "hub failure", sessionStatus: 500, sessionBody: "boom", workers: `[]`, wantErr: "hub returned 500"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -87,7 +90,7 @@ func TestGetCaptureStatus(t *testing.T) {
 			if tc.name == "on-demand running" && (got.ExpiresAt == "" || *got.ReadyWorkers != 2 || got.Workers.Paused != 1 || got.Workers.Known != 3) {
 				t.Errorf("session details lost: %+v workers=%+v", got, got.Workers)
 			}
-			if tc.name == "on-demand broken" && got.Error != "forbidden" {
+			if tc.name == "on-demand broken" && (got.Error != "forbidden" || got.DesiredWorkers != nil || got.ReadyWorkers != nil) {
 				t.Errorf("error = %q", got.Error)
 			}
 		})

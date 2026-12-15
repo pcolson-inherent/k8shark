@@ -34,6 +34,29 @@ it("polls a settled session every 5s and a transition every 2s", async () => {
   act(() => root.unmount());
 });
 
+it("reports unavailable on a failed read and recovers on the next poll", async () => {
+  vi.useFakeTimers();
+  let status = 200;
+  const request = vi.fn(() => Promise.resolve(Response.json(
+    { enabled: true, state: status === 200 ? "running" : "stopped", error: "forbidden" }, { status },
+  )));
+  vi.stubGlobal("fetch", request);
+  let state = "";
+  function Harness() {
+    state = useCaptureSession().session?.state ?? "";
+    return null;
+  }
+  const root = createRoot(document.createElement("div"));
+  await act(async () => root.render(<Harness />));
+  expect(state).toBe("running");
+  status = 503;
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(state).toBe("unavailable");
+  status = 200;
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(state).toBe("running");
+  act(() => root.unmount());
+});
 it.each(["start", "stop"] as const)("ignores an older poll after %s", async (action) => {
   vi.useFakeTimers();
   const pending: Array<(response: Response) => void> = [];
@@ -54,7 +77,7 @@ it.each(["start", "stop"] as const)("ignores an older poll after %s", async (act
   await act(async () => { void (action === "start" ? capture.start("15m") : capture.stop()); });
   await act(async () => pending[2](response(next)));
   await act(async () => pending[3](response(next)));
-  await act(async () => pending[1](response(initial)));
+  await act(async () => pending[1](Response.json({ enabled: true, state: initial, error: "unavailable" }, { status: 503 })));
   expect(capture.session?.state).toBe(next);
   act(() => root.unmount());
 });
@@ -72,7 +95,7 @@ it("clears a session and previous error on a current 404", async () => {
   await act(async () => root.render(<Harness />));
   await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
   expect(capture.error).toContain("Unable to reach");
-  expect(capture.session?.state).toBe("running");
+  expect(capture.session?.state).toBe("unavailable");
   await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
   expect(capture.session).toBeNull();
   expect(capture.error).toBe("");
