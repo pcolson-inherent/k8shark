@@ -77,7 +77,7 @@ type pipeline struct {
 	h2Slots chan struct{}
 
 	flowMu sync.Mutex
-	flows  map[connTuple]*flowState // generic L4 flow accounting, keyed by canonical conn
+	flows  map[flowKey]*flowState // generic L4 flow accounting, keyed by canonical conn
 
 	// respPorts maps a RESP (Redis wire protocol) port to the protocol label it
 	// should be emitted under (redis|valkey). Defaults to {6379: redis}.
@@ -129,7 +129,7 @@ func newPipeline(s *sink, node, nodeIP string, log *slog.Logger) *pipeline {
 		kafka:          map[reqKey]*kafkaPending{},
 		maxPending:     defaultMaxPending,
 		pendingBudget:  config.DefaultPendingBudgetBytes,
-		flows:          map[connTuple]*flowState{},
+		flows:          map[flowKey]*flowState{},
 		pairingStreams: map[connTuple]*pairingStream{},
 		h2Pairs:        make(map[connTuple]*h2Pair),
 		h2Slots:        make(chan struct{}, h2MaxConnections),
