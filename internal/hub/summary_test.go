@@ -338,3 +338,33 @@ func TestStandaloneLatency(t *testing.T) {
 		})
 	}
 }
+
+func TestOneWayLatencySamples(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		entry api.Entry
+	}{
+		{"redis push", api.Entry{Protocol: api.ProtocolRedis, LatencyUnknown: true}},
+		{"valkey push", api.Entry{Protocol: api.ProtocolValkey, LatencyUnknown: true}},
+		{"memcached noreply", api.Entry{Protocol: api.ProtocolMemcached, LatencyUnknown: true, Request: api.Payload{Memcached: &api.MemcachedDetail{Command: "set", Outcome: "noreply"}}}},
+		{"legacy memcached noreply", api.Entry{Protocol: api.ProtocolMemcached, Request: api.Payload{Memcached: &api.MemcachedDetail{Command: "set", Outcome: "noreply"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, dst := api.Endpoint{Workload: "caller"}, api.Endpoint{Workload: "service"}
+			tc.entry.Source, tc.entry.Destination = src, dst
+			zero := mkEntry(time.Now(), tc.entry.Protocol, "success", 0, src, dst)
+			zero.ID = "node-push-normal-request"
+			pred, err := CompileFilter("elapsedMs == 0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pred(&tc.entry) || !pred(zero) {
+				t.Error("filter must match only the measured zero")
+			}
+			group := aggregateGroups([]*api.Entry{&tc.entry, zero}, "dst.workload")[0]
+			if group.Count != 2 || group.LatencySamples != 1 || group.P50Ms != 0 {
+				t.Errorf("summary: %+v", group)
+			}
+		})
+	}
+}

@@ -179,7 +179,15 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 }
 
 func runCaptureSources(ctx context.Context, log *slog.Logger, opts Options, s *sink, captureFailed chan<- error) error {
-	if opts.Demo {
+	return runCaptureSourcesWithFactories(ctx, log, opts, s, captureFailed, capture.NewFileSource, capture.NewLive, startTLSCapture)
+}
+
+func runCaptureSourcesWithFactories(ctx context.Context, log *slog.Logger, opts Options, s *sink, captureFailed chan<- error,
+	openFile func(string) (capture.PacketSource, error),
+	newLive func(string, int, *slog.Logger, func(gopacket.Packet) bool) (capture.PacketSource, error),
+	startTLS func(context.Context, *slog.Logger, *pipeline, Options) <-chan struct{},
+) error {
+	if opts.Demo && opts.PcapFile == "" {
 		log.Info("worker started (demo mode)", "node", opts.Node, "rps", opts.DemoRPS)
 		runDemo(s, opts.Node, opts.NodeIP, opts.DemoRPS, ctx.Done())
 		return nil
@@ -196,7 +204,7 @@ func runCaptureSources(ctx context.Context, log *slog.Logger, opts Options, s *s
 		admit = s.scope.admitPacket
 	}
 	openLive := func() (capture.PacketSource, error) {
-		return capture.NewLive(opts.Iface, snaplen, log, admit)
+		return newLive(opts.Iface, snaplen, log, admit)
 	}
 
 	// Offline pcap ingest (EXT-2) takes precedence over live capture and needs
@@ -209,7 +217,7 @@ func runCaptureSources(ctx context.Context, log *slog.Logger, opts Options, s *s
 	// toggle, so they leave this nil and keep today's instant pause/resume.
 	var reopenLive func() (capture.PacketSource, error)
 	if opts.PcapFile != "" {
-		fs, err := capture.NewFileSource(opts.PcapFile)
+		fs, err := openFile(opts.PcapFile)
 		if err != nil {
 			return fmt.Errorf("opening --pcap-file: %w", err)
 		}
@@ -241,8 +249,8 @@ func runCaptureSources(ctx context.Context, log *slog.Logger, opts Options, s *s
 	tlsCtx, stopTLS := context.WithCancel(ctx)
 	defer stopTLS()
 	var tlsDone <-chan struct{}
-	if opts.EnableTLS {
-		tlsDone = startTLSCapture(tlsCtx, log, p, opts)
+	if opts.EnableTLS && opts.PcapFile == "" {
+		tlsDone = startTLS(tlsCtx, log, p, opts)
 	}
 
 	if src == nil && tlsDone == nil {
@@ -438,6 +446,8 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 		}()
 	}
 
+	offline := p.captureOpts.PcapFile != ""
+	var replay replayClock
 	flush := time.NewTicker(30 * time.Second)
 	defer flush.Stop()
 	gc := time.NewTicker(15 * time.Second)
@@ -483,7 +493,9 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 			}
 		case <-flush.C:
 			syncScope()
-			assembler.FlushOlderThan(time.Now().Add(-2 * time.Minute))
+			if !offline {
+				assembler.FlushOlderThan(time.Now().Add(-2 * time.Minute))
+			}
 			// tcpassembly's page cache retains its peak allocation for the
 			// lifetime of an Assembler. Retire it only after the normal stale
 			// flush has closed every stream; active connections keep their
@@ -502,7 +514,9 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 		case <-gc.C:
 			syncScope()
 			p.gc()
-			p.flushFlows(20 * time.Second)
+			if !offline {
+				p.flushFlows(20 * time.Second)
+			}
 		case pkt, ok := <-packets:
 			if !ok {
 				p.sink.captureLive.Store(false)
@@ -517,13 +531,71 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 					}
 					return err
 				}
+				// A file source whose stream ended on a read error (a
+				// truncated or garbled record) must fail the worker, not
+				// read as a finished replay. Sources without ErrorSource
+				// keep the clean-EOF behavior below.
+				if es, isErrSource := src.(capture.ErrorSource); isErrSource {
+					if rerr := es.Err(); rerr != nil {
+						if ctx.Err() != nil {
+							return nil // shutdown racing the failure: not an error
+						}
+						// Finish the valid prefix before Run starts its shutdown deadline.
+						assembler.FlushAll()
+						p.scopeReaders.Wait()
+						// Generic L4 flows (every UDP flow, and TCP flows
+						// that never saw FIN/RST) only reach the sink via
+						// flushFlows' idle sweep, which never runs again
+						// once this loop exits — finalize them here so a
+						// valid datagram read just before the corruption is
+						// not lost with the process.
+						p.finalizeFlows()
+						if failed != nil {
+							failed <- rerr
+						}
+						return rerr
+					}
+				}
 				assembler.FlushAll() // pcap EOF: finish incomplete streams without waiting for wall-clock expiry
-				packets = nil        // keep the hub connection and periodic flow flushes alive
+				if offline {
+					p.scopeReaders.Wait()
+					p.gcCorrelations(time.Time{}, true)
+					p.flushFlowsAt(0, replay.now.Add(time.Nanosecond))
+				}
+				packets = nil // keep the hub connection and periodic flow flushes alive
 				continue
 			}
 			syncScope()
+			if offline {
+				replay.advance(p, assembler, pkt.Metadata().Timestamp)
+			}
 			p.route(assembler, pkt)
 		}
+	}
+}
+
+// replayClock advances monotonically even when capture timestamps arrive out of order.
+// Sweeps follow capture time, so replay speed cannot change flow expiry.
+type replayClock struct {
+	now, flowSweep, tcpSweep, correlationSweep time.Time
+}
+
+func (c *replayClock) advance(p *pipeline, assembler *workerAssembler, ts time.Time) {
+	if !ts.After(c.now) {
+		return
+	}
+	c.now = ts
+	if c.tcpSweep.IsZero() || ts.Sub(c.tcpSweep) >= 30*time.Second {
+		assembler.FlushOlderThan(ts.Add(-2 * time.Minute))
+		c.tcpSweep = ts
+	}
+	if c.flowSweep.IsZero() || ts.Sub(c.flowSweep) >= 15*time.Second {
+		p.flushFlowsAt(20*time.Second, ts)
+		c.flowSweep = ts
+	}
+	if c.correlationSweep.IsZero() || ts.Sub(c.correlationSweep) >= 15*time.Second {
+		p.gcCorrelations(ts, false)
+		c.correlationSweep = ts
 	}
 }
 
@@ -622,7 +694,7 @@ func (p *pipeline) route(assembler *workerAssembler, pkt gopacket.Packet) {
 		udp, _ := ul.(*layers.UDP)
 		if dl := pkt.Layer(layers.LayerTypeDNS); dl != nil {
 			dns, _ := dl.(*layers.DNS)
-			p.handleDNS(net.NetworkFlow(), udp, dns, dl.LayerContents())
+			p.handleDNS(net.NetworkFlow(), udp, dns, dl.LayerContents(), ts)
 			return
 		}
 		p.trackUDP(net.NetworkFlow(), udp.TransportFlow(), length, ts, udp.Payload)

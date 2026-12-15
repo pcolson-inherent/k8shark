@@ -239,3 +239,22 @@ func TestCaptureSnapshotExpiry(t *testing.T) {
 		t.Fatalf("after reconcile: state %q, %d patches", got, f.patches.Load())
 	}
 }
+
+func TestCaptureSessionReadFailureAndRecovery(t *testing.T) {
+	f := running(time.Now().Add(time.Hour))
+	s, clock := clockedCaptureServer(f)
+	if got := sessionOf(t, s).State; got != "running" {
+		t.Fatalf("initial state=%s", got)
+	}
+	f.fail.Store(true)
+	clock.advance(captureMaxStale)
+	code, body := getSession(t, s)
+	if code != http.StatusServiceUnavailable || !strings.Contains(body, `"state":"unavailable"`) {
+		t.Fatalf("failure=%d %s", code, body)
+	}
+	f.fail.Store(false)
+	clock.advance(captureReconcileInterval)
+	if got := sessionOf(t, s).State; got != "running" {
+		t.Fatalf("recovered state=%s", got)
+	}
+}

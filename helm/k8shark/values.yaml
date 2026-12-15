@@ -140,6 +140,10 @@ hub:
   # system, tapping the hub's fan-out (distinct from in-memory retention). Both
   # backends are opt-in and non-blocking — a full buffer drops entries and
   # counts them (k8shark_hub_export_dropped_total) rather than slowing capture.
+  # Open HTTP responses are held for final export independently of history.
+  # The pending export cache holds up to 4096 snapshots and 32 MiB of JSON
+  # allocations. It drops the oldest snapshots under pressure and counts them
+  # in k8shark_hub_http_stream_export_dropped_total.
   # (OTLP is not implemented yet.)
   export:
     # file: append each entry as JSONL (rotates by size). Use an absolute

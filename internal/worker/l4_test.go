@@ -458,7 +458,7 @@ func TestConsumeHTTPMarksL7Once(t *testing.T) {
 		"GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\n\r\n"))
 
 	p.flowMu.Lock()
-	f := p.flows[key]
+	f := p.flows[flowKey{key, api.ProtocolTCP}]
 	l7 := f != nil && f.l7
 	p.flowMu.Unlock()
 	if !l7 {
@@ -531,7 +531,7 @@ func TestConsumeHTTPReMarksL7AfterIdleFlowReap(t *testing.T) {
 		between: func() {
 			p.flushFlows(20 * time.Second)
 			p.flowMu.Lock()
-			reaped = p.flows[key] == nil
+			reaped = p.flows[flowKey{key, api.ProtocolTCP}] == nil
 			p.flowMu.Unlock()
 		},
 	})
@@ -540,7 +540,7 @@ func TestConsumeHTTPReMarksL7AfterIdleFlowReap(t *testing.T) {
 		t.Fatal("precondition: flushFlows must reap the idle flow of an L7 connection (the l7 flag only suppresses the emit)")
 	}
 	p.flowMu.Lock()
-	f := p.flows[key]
+	f := p.flows[flowKey{key, api.ProtocolTCP}]
 	l7 := f != nil && f.l7
 	p.flowMu.Unlock()
 	if !l7 {
@@ -672,11 +672,12 @@ func TestFlushFlowsBatchedReap(t *testing.T) {
 	for i := 0; i < n; i++ {
 		reqNet, reqTr, _, _ := flows(46000+i, 80)
 		f := newFlow(api.ProtocolTCP, reqNet, reqTr, idleTS)
-		p.flows[connKey(reqNet, reqTr)] = f
+		f.packets = 1
+		p.flows[flowKey{connKey(reqNet, reqTr), api.ProtocolTCP}] = f
 	}
 	activeNet, activeTr, _, _ := flows(47000, 80)
 	activeKey := connKey(activeNet, activeTr)
-	p.flows[activeKey] = newFlow(api.ProtocolTCP, activeNet, activeTr, time.Now())
+	p.flows[flowKey{activeKey, api.ProtocolTCP}] = newFlow(api.ProtocolTCP, activeNet, activeTr, time.Now())
 	p.flowMu.Unlock()
 
 	p.flushFlows(20 * time.Second)
@@ -687,7 +688,7 @@ func TestFlushFlowsBatchedReap(t *testing.T) {
 	}
 	p.flowMu.Lock()
 	defer p.flowMu.Unlock()
-	if len(p.flows) != 1 || p.flows[activeKey] == nil {
+	if len(p.flows) != 1 || p.flows[flowKey{activeKey, api.ProtocolTCP}] == nil {
 		t.Errorf("p.flows = %d entries, want only the still-active flow", len(p.flows))
 	}
 }

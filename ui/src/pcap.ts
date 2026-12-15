@@ -14,6 +14,12 @@ import { rawBytes } from "./rawView";
 // packet — see ipv4Bytes.
 
 const LINKTYPE_ETHERNET = 1;
+const SNAPLEN = 65535;
+const IPV4_MAX_LENGTH = 65535;
+const ETHERNET_HEADER_LENGTH = 14;
+const IPV4_HEADER_LENGTH = 20;
+const TCP_HEADER_LENGTH = 20;
+const DATAGRAM_HEADER_LENGTH = 8; // UDP and ICMP echo
 const ETHERTYPE_IPV4 = 0x0800;
 const PROTO_ICMP = 1;
 const PROTO_TCP = 6;
@@ -42,7 +48,7 @@ function checksum16(bytes: Uint8Array): number {
     const lo = i + 1 < bytes.length ? bytes[i + 1] : 0;
     sum += (hi << 8) | lo;
   }
-  while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+  while (sum >>> 16) sum = (sum & 0xffff) + (sum >>> 16);
   return ~sum & 0xffff;
 }
 
@@ -84,9 +90,41 @@ function payloadBytes(entry: Entry, p: Payload | undefined): Uint8Array {
   // Encode first: the comparison must be byte-vs-byte, since a UTF-8 body is
   // longer in bytes than in JS string units.
   const body = p.body ? new TextEncoder().encode(p.body) : new Uint8Array(0);
-  if (raw.length > 0 && raw.length >= body.length) return raw;
+  if (raw.length > 0 && raw.length >= body.length) {
+    // Workers strip the TCP length word. Partial samples stay unframed.
+    if (entry.protocol === "dns" && protocolNumber(entry) === PROTO_TCP &&
+        !p.raw?.truncated && (!p.raw?.bytes || p.raw.bytes === raw.length) && raw.length <= 65535) {
+      return concatBytes([u16be(raw.length), raw]);
+    }
+    return raw;
+  }
   if (body.length > 0) return body;
   return p.summary ? new TextEncoder().encode(p.summary) : new Uint8Array(0);
+}
+
+function isRedisPush(entry: Entry): boolean {
+  if (entry.protocol !== "redis" && entry.protocol !== "valkey") return false;
+  if (entry.oneWay) return true;
+  const prefix = `${entry.node}-push-`;
+  const command = entry.request?.command?.toLowerCase().split(/\s+/)[0];
+  return !!entry.node && entry.id.startsWith(prefix) && /^[0-9a-z]+$/.test(entry.id.slice(prefix.length)) &&
+    ["message", "pmessage", "smessage", "push"].includes(command ?? "");
+}
+
+function directionPayload(entry: Entry, forward: boolean): Uint8Array {
+  if (entry.protocol === "tcp" || entry.protocol === "udp") {
+    return entry.directionalRaw ? rawBytes(forward ? entry.request?.raw : entry.response?.raw) : new Uint8Array(0);
+  }
+  if (forward) {
+    if (entry.pairing === "unpaired-response") return new Uint8Array(0);
+    if (entry.protocol === "icmp") return rawBytes(entry.request?.raw);
+    if (isRedisPush(entry)) return new TextEncoder().encode([entry.request?.summary, entry.response?.summary].filter(Boolean).join(" "));
+    return payloadBytes(entry, entry.request);
+  }
+  if (entry.oneWay || entry.protocol === "icmp" || entry.protocol === "amqp" || entry.pairing === "unpaired-request" ||
+      (entry.protocol === "memcached" && entry.request?.memcached?.outcome === "noreply") ||
+      isRedisPush(entry)) return new Uint8Array(0);
+  return payloadBytes(entry, entry.response);
 }
 
 // --- header builders ---------------------------------------------------
@@ -99,7 +137,7 @@ function ipv4Header(
   ttl: number,
   id: number
 ): Uint8Array {
-  const totalLen = 20 + payloadLen;
+  const totalLen = IPV4_HEADER_LENGTH + payloadLen;
   const header = concatBytes([
     new Uint8Array([0x45, 0x00]), // version/IHL, TOS
     u16be(totalLen),
@@ -166,11 +204,11 @@ function udpSegment(srcIP: Uint8Array, dstIP: Uint8Array, srcPort: number, dstPo
   return segment;
 }
 
-function icmpSegment(isEcho: boolean, payload: Uint8Array): Uint8Array {
+function icmpSegment(info: NonNullable<Entry["icmpv4"]>, payload: Uint8Array): Uint8Array {
   const header = concatBytes([
-    new Uint8Array([isEcho ? 8 : 0, 0]), // type: 8=echo request, 0=echo reply
+    new Uint8Array([info.type, info.code]),
     new Uint8Array([0, 0]), // checksum placeholder
-    new Uint8Array([0, 0, 0, 0]), // id, sequence
+    concatBytes([u16be(info.id), u16be(info.seq)]),
   ]);
   const segment = concatBytes([header, payload]);
   const csum = checksum16(segment);
@@ -181,7 +219,12 @@ function icmpSegment(isEcho: boolean, payload: Uint8Array): Uint8Array {
 
 function protocolNumber(entry: Entry): number {
   switch (entry.protocol) {
-    case "dns":
+    case "dns": {
+      const requestTransport = entry.request?.dns?.transport;
+      if (requestTransport === "tcp") return PROTO_TCP;
+      if (requestTransport === "udp") return PROTO_UDP;
+      return entry.response?.dns?.transport === "tcp" ? PROTO_TCP : PROTO_UDP;
+    }
     case "udp":
       return PROTO_UDP;
     case "icmp":
@@ -218,6 +261,11 @@ function buildFrame(
   const ethernet = concatBytes([dstMac, srcMac, u16be(ETHERTYPE_IPV4)]);
 
   const protocol = protocolNumber(entry);
+  const l4HeaderLength = protocol === PROTO_TCP ? TCP_HEADER_LENGTH : DATAGRAM_HEADER_LENGTH;
+  // Trim before building headers so lengths and checksums match the emitted bytes.
+  const maxPayload = Math.min(SNAPLEN - ETHERNET_HEADER_LENGTH, IPV4_MAX_LENGTH) -
+    IPV4_HEADER_LENGTH - l4HeaderLength;
+  payload = payload.subarray(0, maxPayload);
   const fromPort = forward ? entry.src.port : entry.dst.port;
   const toPort = forward ? entry.dst.port : entry.src.port;
 
@@ -229,12 +277,13 @@ function buildFrame(
     // request's payload length. Real per-direction seq/ack tracking isn't
     // available per-entry, so this is an approximation, not a real capture.
     const seq = forward ? seqBase : ackBase;
-    const ack = forward ? ackBase : seqBase + reqLen;
+    const ack = forward ? ackBase : seqBase + Math.min(reqLen, maxPayload);
     l4Segment = tcpSegment(fromIP, toIP, fromPort, toPort, seq, ack, entry.l4?.window ?? 64240, payload);
   } else if (protocol === PROTO_UDP) {
     l4Segment = udpSegment(fromIP, toIP, fromPort, toPort, payload);
   } else {
-    l4Segment = icmpSegment(forward, payload);
+    if (!entry.icmpv4) return null;
+    l4Segment = icmpSegment(entry.icmpv4, payload);
   }
 
   const ip = ipv4Header(fromIP, toIP, protocol, l4Segment.length, entry.l4?.ttl ?? 64, packetId);
@@ -248,7 +297,7 @@ function globalHeader(): Uint8Array {
     new Uint8Array([0xd4, 0xc3, 0xb2, 0xa1]), // magic, little-endian byte order
     new Uint8Array([2, 0, 4, 0]), // version 2.4
     new Uint8Array(8), // thiszone, sigfigs
-    new Uint8Array([0xff, 0xff, 0, 0]), // snaplen 65535 (LE)
+    new Uint8Array([SNAPLEN & 0xff, SNAPLEN >>> 8, 0, 0]), // snaplen (LE)
     new Uint8Array([LINKTYPE_ETHERNET, 0, 0, 0]),
   ]);
 }
@@ -265,31 +314,24 @@ export function entriesToPcap(entries: Entry[]): Uint8Array {
   const chunks: Uint8Array[] = [globalHeader()];
   let packetId = 0;
 
-  // Oldest-first so the pcap reads chronologically like a real capture,
-  // regardless of the newest-first order the table displays entries in.
-  const ordered = [...entries].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-
-  for (const entry of ordered) {
+  const records: { entry: Entry; direction: "req" | "resp"; timestamp: number; order: number }[] = [];
+  for (const entry of entries) {
+    if (entry.protocol === "cilium" || (entry.protocol === "icmp" && !entry.icmpv4)) continue;
     const baseMs = Date.parse(entry.timestamp);
     if (Number.isNaN(baseMs)) continue;
-
-    const reqBytes = payloadBytes(entry, entry.request);
-    if (reqBytes.length > 0 || entry.protocol === "icmp") {
-      const frame = buildFrame(entry, "req", reqBytes, ++packetId, reqBytes.length);
+    records.push({ entry, direction: "req", timestamp: baseMs, order: records.length });
+    records.push({ entry, direction: "resp", timestamp: baseMs + Math.max(entry.elapsedMs, 0), order: records.length });
+  }
+  records.sort((a, b) => a.timestamp - b.timestamp || a.order - b.order);
+  for (const record of records) {
+    const { entry, direction, timestamp } = record;
+    const reqBytes = directionPayload(entry, true);
+    const payload = direction === "req" ? reqBytes : directionPayload(entry, false);
+    if (payload.length > 0 || (direction === "req" && entry.protocol === "icmp")) {
+      const frame = buildFrame(entry, direction, payload, ++packetId, reqBytes.length);
       if (frame) {
-        const tsSec = Math.floor(baseMs / 1000);
-        const tsUsec = (baseMs % 1000) * 1000;
-        chunks.push(recordHeader(tsSec, tsUsec, frame.length), frame);
-      }
-    }
-
-    const respBytes = payloadBytes(entry, entry.response);
-    if (respBytes.length > 0) {
-      const frame = buildFrame(entry, "resp", respBytes, ++packetId, reqBytes.length);
-      if (frame) {
-        const respMs = baseMs + Math.max(entry.elapsedMs, 0);
-        const tsSec = Math.floor(respMs / 1000);
-        const tsUsec = (respMs % 1000) * 1000;
+        const tsSec = Math.floor(timestamp / 1000);
+        const tsUsec = (timestamp % 1000) * 1000;
         chunks.push(recordHeader(tsSec, tsUsec, frame.length), frame);
       }
     }

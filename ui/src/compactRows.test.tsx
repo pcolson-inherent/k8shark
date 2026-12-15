@@ -454,14 +454,37 @@ describe("exports of live rows", () => {
     expect(request.mock.calls.some(([url]) => url.startsWith("/api/entries"))).toBe(false);
   });
 
-  it("hydrates before the local pcap fallback", async () => {
-    vi.spyOn(console, "warn").mockImplementation(() => {});
+  it("hydrates only after explicit partial PCAP selection", async () => {
     const request = stubExport([full("a", "payload")]);
     render(bar([row("a")]));
     await exportAs(/PCAP/);
+    const partial = await screen.findByRole("button", { name: "Export visible rows as partial PCAP" });
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(request.mock.calls.some(([url]) => url.startsWith("/api/entries?"))).toBe(false);
+    await userEvent.click(partial);
     await waitFor(() => expect(downloadFile).toHaveBeenCalled());
     expect(request.mock.calls.some(([url]) => url.startsWith("/api/entries?"))).toBe(true);
     const pcap = vi.mocked(downloadFile).mock.calls[0][0] as Uint8Array;
     expect(new TextDecoder().decode(pcap)).toContain("payload");
+  });
+});
+
+describe("one-way latency", () => {
+  it("shows unavailable duration for pushes and legacy noreply while preserving measured zero", () => {
+    stubDetails({});
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(500);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(500);
+    const entries: Entry[] = [
+      { ...row("redis"), protocol: "redis", elapsedMs: 0, latencyUnknown: true },
+      { ...row("valkey", 2), protocol: "valkey", elapsedMs: 0, latencyUnknown: true },
+      { ...row("noreply", 3), protocol: "memcached", elapsedMs: 0, request: { summary: "SET noreply", memcached: { command: "set", outcome: "noreply" } } },
+      { ...row("zero", 4), protocol: "memcached", elapsedMs: 0 },
+    ];
+    render(<TrafficTable entries={entries} selectedId={null} onSelect={() => {}} onLoadOlder={() => {}}
+      loadingOlder={false} noMoreHistory={false} pinnedIds={new Set()} onTogglePin={() => {}} onCompare={() => {}} />);
+    for (const name of [/GET \/redis/, /GET \/valkey/, /SET noreply/]) {
+      expect(within(screen.getByRole("button", { name })).getByRole("cell", { name: "—" })).toBeInTheDocument();
+    }
+    expect(within(screen.getByRole("button", { name: /GET \/zero/ })).getByRole("cell", { name: "0ms" })).toBeInTheDocument();
   });
 });

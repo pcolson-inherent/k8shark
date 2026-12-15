@@ -45,6 +45,16 @@ function readU16BE(b: Uint8Array, off: number): number {
 }
 
 describe("entriesToPcap", () => {
+  it("orders overlapping exchange records by packet time", () => {
+    const a = entry({ id: "a", elapsedMs: 100 });
+    const b = entry({ id: "b", timestamp: "2026-01-01T00:00:00.010Z", elapsedMs: 5 });
+    const out = entriesToPcap([b, a]);
+    const usecs: number[] = [];
+    for (let off = 24; off < out.length; off += 16 + readU32LE(out, off + 8)) {
+      usecs.push(readU32LE(out, off + 4));
+    }
+    expect(usecs).toEqual([0, 10000, 15000, 100000]);
+  });
   it("writes just a valid global header for an empty entry list", () => {
     const out = entriesToPcap([]);
     expect(out.length).toBe(24);
@@ -56,7 +66,7 @@ describe("entriesToPcap", () => {
     // protocol "tcp": HTTP entries never use the raw sample (it is
     // connection-scoped — see payloadBytes), so this raw-recovery check rides a
     // non-HTTP protocol.
-    const out = entriesToPcap([entry({ id: "a", protocol: "tcp" })]);
+    const out = entriesToPcap([entry({ id: "a", protocol: "tcp", directionalRaw: true })]);
     let off = 24;
     const frames: Uint8Array[] = [];
     while (off < out.length) {
@@ -124,14 +134,14 @@ describe("entriesToPcap", () => {
     const out = entriesToPcap([
       // Raw truncated to 8 bytes while the entry still carries the whole body:
       // a lowered raw-capture cap must not silently shrink the export.
-      entry({ id: "a", protocol: "tcp", request: { body, summary: "GET /health", raw: { hex: hexDumpOf(body.slice(0, 8)), bytes: 8 } }, response: {} }),
+      entry({ id: "a", protocol: "ws", request: { body, summary: "GET /health", raw: { hex: hexDumpOf(body.slice(0, 8)), bytes: 8 } }, response: {} }),
     ]);
     expect(firstFramePayload(out)).toBe(body);
   });
 
   it("exports raw bytes when a generic TCP flow has no body", () => {
     const out = entriesToPcap([
-      entry({ id: "a", protocol: "tcp", request: { summary: "tcp flow", raw: { hex: hexDumpOf("PING\r\n"), bytes: 6 } }, response: {} }),
+      entry({ id: "a", protocol: "tcp", directionalRaw: true, request: { summary: "tcp flow", raw: { hex: hexDumpOf("PING\r\n"), bytes: 6 } }, response: {} }),
     ]);
     expect(firstFramePayload(out)).toBe("PING\r\n");
   });
@@ -152,7 +162,7 @@ describe("entriesToPcap", () => {
 
   it("keeps raw's precedence on a tie — it is the byte-exact capture", () => {
     const out = entriesToPcap([
-      entry({ id: "a", protocol: "tcp", request: { body: "xxxxxx", raw: { hex: hexDumpOf("PING\r\n"), bytes: 6 } }, response: {} }),
+      entry({ id: "a", protocol: "ws", request: { body: "xxxxxx", raw: { hex: hexDumpOf("PING\r\n"), bytes: 6 } }, response: {} }),
     ]);
     expect(firstFramePayload(out)).toBe("PING\r\n");
   });
@@ -236,7 +246,7 @@ describe("entriesToPcap", () => {
         const selected = exchanges.filter(({ id }) => id === exchange.id);
         expect(allFramePayloads(entriesToPcap(selected))).toEqual([
           exchange.id + " operation",
-          exchange.id + " result",
+          ...(protocol === "amqp" ? [] : [exchange.id + " result"]),
         ]);
       }
     },

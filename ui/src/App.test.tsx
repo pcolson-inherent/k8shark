@@ -95,6 +95,19 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("opens a sub-millisecond incident link as a fixed range", async () => {
+  const narrow = { since: "2026-01-01T10:00:00.000100Z", until: "2026-01-01T10:00:00.000900Z" };
+  history.replaceState(null, "", `?${new URLSearchParams(narrow)}`);
+  render(<App />);
+  await waitFor(() => {
+    const calls = vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url), location.origin));
+    expect(calls.some((url) => url.pathname === "/api/entries" &&
+      url.searchParams.get("since") === narrow.since && url.searchParams.get("until") === narrow.until)).toBe(true);
+  });
+  expect(new URLSearchParams(location.search).get("since")).toBe(narrow.since);
+  expect(new URLSearchParams(location.search).get("until")).toBe(narrow.until);
+});
+
 it("narrows a permalink query with a removable destination chip while keeping its range", async () => {
   const base = "protocol == http or protocol == dns";
   history.replaceState(null, "", `?${new URLSearchParams({ ...range, filter: base, entry: entry.id })}`);

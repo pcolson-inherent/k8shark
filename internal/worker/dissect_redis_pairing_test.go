@@ -112,3 +112,21 @@ func TestRedisSelectAndRedirects(t *testing.T) {
 		}
 	}
 }
+
+func TestRedisPushHasUnknownLatency(t *testing.T) {
+	for _, proto := range []api.Protocol{api.ProtocolRedis, api.ProtocolValkey} {
+		t.Run(string(proto), func(t *testing.T) {
+			p, s := fuzzPipeline()
+			reqNet, reqTr, respNet, respTr := flows(40011, redisPort)
+			p.consumeRedis(reqNet, reqTr, strings.NewReader("GET key\r\n"), true, proto)
+			p.consumeRedis(respNet, respTr, strings.NewReader(">3\r\n+message\r\n+channel\r\n+value\r\n+OK\r\n"), false, proto)
+			got := drain(s)
+			if len(got) != 2 {
+				t.Fatalf("got %d entries, want push and GET", len(got))
+			}
+			if !got[0].OneWay || !got[0].LatencyUnknown || got[0].HasLatency() || got[1].LatencyUnknown || !got[1].HasLatency() || got[1].Response.Summary != "OK" {
+				t.Errorf("unexpected push/GET timing or pairing: %+v / %+v", got[0], got[1])
+			}
+		})
+	}
+}

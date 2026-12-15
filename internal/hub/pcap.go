@@ -1,10 +1,12 @@
 package hub
 
 import (
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,10 +17,14 @@ import (
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
-// pcapSnaplen is the snap length recorded in the pcap global header. Frames are
-// synthesized from bounded L7 payloads so they never approach this, but a full
-// 65535 keeps Wireshark from flagging captures as truncated.
-const pcapSnaplen = 65535
+const (
+	pcapSnaplen       = 65535
+	ethernetHeaderLen = 14
+	ipv4HeaderLen     = 20
+	ipv4MaxLen        = 65535
+	tcpHeaderLen      = 20
+	datagramHeaderLen = 8 // UDP and ICMP echo
+)
 
 // Fallback MACs when an entry carries no L4 metadata (e.g. eBPF-decrypted TLS
 // streams, which have no L2 header). Locally-administered addresses so they
@@ -83,44 +89,108 @@ func (s *Server) handlePcap(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("pcap header write failed", "err", err)
 		return
 	}
-	// Emit oldest-first so the capture reads chronologically like a real one,
-	// regardless of the newest-first order recent() returns.
-	var ipID uint16
+	// Sort lightweight record descriptors, not serialized frames: responses to
+	// overlapping entries may occur after later requests.
+	type record struct {
+		entry     *api.Entry
+		forward   bool
+		timestamp time.Time
+	}
+	var records []record
 	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		records = append(records, record{e, true, e.Timestamp})
+		ts := e.Timestamp
+		if e.ElapsedMs > 0 {
+			ts = ts.Add(time.Duration(e.ElapsedMs) * time.Millisecond)
+		}
+		records = append(records, record{e, false, ts})
+	}
+	sort.SliceStable(records, func(i, j int) bool { return records[i].timestamp.Before(records[j].timestamp) })
+	var ipID uint16
+	for _, record := range records {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := writeEntryPackets(pw, entries[i], &ipID); err != nil {
+		e := record.entry
+		if e.Protocol == api.ProtocolCilium || (e.Protocol == api.ProtocolICMP && e.ICMPv4 == nil) {
+			continue
+		}
+		req := pcapDirectionPayload(e, true)
+		payload := req
+		if !record.forward {
+			payload = pcapDirectionPayload(e, false)
+		}
+		if len(payload) == 0 && !(record.forward && e.Protocol == api.ProtocolICMP) {
+			continue
+		}
+		frame, ok := buildFrame(e, record.forward, payload, len(req), &ipID)
+		if !ok {
+			continue
+		}
+		if err := writePcapPacket(pw, record.timestamp, frame); err != nil {
 			s.log.Debug("pcap packet write failed", "err", err)
 			return
 		}
 	}
 }
 
-// writeEntryPackets emits up to two frames for one entry: the client->server
-// request bytes and the server->client response bytes, timestamped at the
-// entry time and entry+elapsed respectively. A direction with no recoverable
-// bytes is skipped (ICMP is the exception — an empty echo is still a packet).
-func writeEntryPackets(pw *pcapgo.Writer, e *api.Entry, ipID *uint16) error {
-	reqBytes := pcapPayloadBytes(e, &e.Request)
-	if len(reqBytes) > 0 || e.Protocol == api.ProtocolICMP {
-		if frame, ok := buildFrame(e, true, reqBytes, 0, ipID); ok {
-			if err := writePcapPacket(pw, e.Timestamp, frame); err != nil {
-				return err
+// pcapDirectionPayload excludes descriptive metadata for standalone events.
+func pcapDirectionPayload(e *api.Entry, forward bool) []byte {
+	if e.Protocol == api.ProtocolTCP || e.Protocol == api.ProtocolUDP {
+		if !e.DirectionalRaw {
+			return nil
+		}
+		if forward {
+			return pcapPayloadBytes(e, &api.Payload{Raw: e.Request.Raw})
+		}
+		return pcapPayloadBytes(e, &api.Payload{Raw: e.Response.Raw})
+	}
+	if forward {
+		if e.Pairing == api.PairingUnpairedResponse {
+			return nil
+		}
+		if e.Protocol == api.ProtocolICMP {
+			if e.Request.Raw != nil {
+				return pcapPayloadBytes(e, &api.Payload{Raw: e.Request.Raw})
 			}
+			return nil
+		}
+		if isRedisPush(e) {
+			parts := []string{e.Request.Summary, e.Response.Summary}
+			return []byte(strings.TrimSpace(strings.Join(parts, " ")))
+		}
+		return pcapPayloadBytes(e, &e.Request)
+	}
+	if e.OneWay || e.Protocol == api.ProtocolICMP || e.Protocol == api.ProtocolAMQP || e.Pairing == api.PairingUnpairedRequest || (e.Protocol == api.ProtocolMemcached && e.Request.Memcached != nil && e.Request.Memcached.Outcome == "noreply") || isRedisPush(e) {
+		return nil
+	}
+	return pcapPayloadBytes(e, &e.Response)
+}
+
+// Older workers identify push events by a node-scoped ID and push command.
+func isRedisPush(e *api.Entry) bool {
+	if e.Protocol != api.ProtocolRedis && e.Protocol != api.ProtocolValkey {
+		return false
+	}
+	if e.OneWay {
+		return true
+	}
+	prefix := e.Node + "-push-"
+	if e.Node == "" || !strings.HasPrefix(e.ID, prefix) {
+		return false
+	}
+	suffix := strings.TrimPrefix(e.ID, prefix)
+	if suffix == "" {
+		return false
+	}
+	for _, c := range suffix {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')) {
+			return false
 		}
 	}
-	respBytes := pcapPayloadBytes(e, &e.Response)
-	if len(respBytes) > 0 {
-		ts := e.Timestamp
-		if e.ElapsedMs > 0 {
-			ts = ts.Add(time.Duration(e.ElapsedMs) * time.Millisecond)
-		}
-		if frame, ok := buildFrame(e, false, respBytes, len(reqBytes), ipID); ok {
-			return writePcapPacket(pw, ts, frame)
-		}
-	}
-	return nil
+	command := strings.Fields(strings.ToLower(e.Request.Command))
+	return len(command) > 0 && (command[0] == "message" || command[0] == "pmessage" || command[0] == "smessage" || command[0] == "push")
 }
 
 func writePcapPacket(pw *pcapgo.Writer, ts time.Time, frame []byte) error {
@@ -137,9 +207,21 @@ const (
 	transportICMP
 )
 
-func pcapTransport(p api.Protocol) transportKind {
-	switch p {
-	case api.ProtocolDNS, api.ProtocolUDP:
+func pcapTransport(e *api.Entry) transportKind {
+	switch e.Protocol {
+	case api.ProtocolDNS:
+		for _, dns := range []*api.DNSDetail{e.Request.DNS, e.Response.DNS} {
+			if dns != nil {
+				switch dns.Transport {
+				case "tcp":
+					return transportTCP
+				case "udp":
+					return transportUDP
+				}
+			}
+		}
+		return transportUDP // legacy entries have no transport metadata
+	case api.ProtocolUDP:
 		return transportUDP
 	case api.ProtocolICMP:
 		return transportICMP
@@ -194,7 +276,17 @@ func buildFrame(e *api.Entry, forward bool, payload []byte, reqLen int, ipID *ui
 	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
 	buf := gopacket.NewSerializeBuffer()
 
-	switch pcapTransport(e.Protocol) {
+	transport := pcapTransport(e)
+	l4HeaderLen := datagramHeaderLen
+	if transport == transportTCP {
+		l4HeaderLen = tcpHeaderLen
+	}
+	// Trim the synthetic payload before serialization so the record, IPv4
+	// length, and transport checksums all describe the bytes actually emitted.
+	maxPayload := min(pcapSnaplen-ethernetHeaderLen, ipv4MaxLen) - ipv4HeaderLen - l4HeaderLen
+	payload = payload[:min(len(payload), maxPayload)]
+
+	switch transport {
 	case transportUDP:
 		ip.Protocol = layers.IPProtocolUDP
 		udp := &layers.UDP{SrcPort: layers.UDPPort(fromPort), DstPort: layers.UDPPort(toPort)}
@@ -204,11 +296,10 @@ func buildFrame(e *api.Entry, forward bool, payload []byte, reqLen int, ipID *ui
 		}
 	case transportICMP:
 		ip.Protocol = layers.IPProtocolICMPv4
-		typ := uint8(layers.ICMPv4TypeEchoReply)
-		if forward {
-			typ = layers.ICMPv4TypeEchoRequest
+		if e.ICMPv4 == nil {
+			return nil, false
 		}
-		icmp := &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(typ, 0)}
+		icmp := &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(e.ICMPv4.Type, e.ICMPv4.Code), Id: e.ICMPv4.ID, Seq: e.ICMPv4.Seq}
 		if err := gopacket.SerializeLayers(buf, opts, eth, ip, icmp, gopacket.Payload(payload)); err != nil {
 			return nil, false
 		}
@@ -221,7 +312,7 @@ func buildFrame(e *api.Entry, forward bool, payload []byte, reqLen int, ipID *ui
 		seq, ack := seqBase, ackBase
 		if !forward {
 			seq = ackBase
-			ack = seqBase + uint32(reqLen)
+			ack = seqBase + uint32(min(reqLen, maxPayload))
 		}
 		tcp := &layers.TCP{
 			SrcPort: layers.TCPPort(fromPort),
@@ -333,6 +424,15 @@ func pcapPayloadBytes(e *api.Entry, p *api.Payload) []byte {
 	// faithful source. Only the lengths are compared — the two views are never
 	// merged, since they don't necessarily cover the same bytes.
 	if len(raw) > 0 && len(raw) >= len(p.Body) {
+		// Workers retain DNS message bytes without the TCP length word. Only
+		// complete raw samples can be reframed as complete DNS messages.
+		if e != nil && e.Protocol == api.ProtocolDNS && pcapTransport(e) == transportTCP &&
+			!p.Raw.Truncated && (p.Raw.Bytes == 0 || p.Raw.Bytes == len(raw)) && len(raw) <= 65535 {
+			framed := make([]byte, 2+len(raw))
+			binary.BigEndian.PutUint16(framed, uint16(len(raw)))
+			copy(framed[2:], raw)
+			return framed
+		}
 		return raw
 	}
 	text := p.Body

@@ -103,7 +103,7 @@ func TestCaptureDescribeWaitsForObservedWorkerLifecycle(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var ds daemonSet
 			ds.Metadata.Generation = 2
-			ds.Metadata.Annotations = map[string]string{captureStateAnno: tc.intent}
+			ds.Metadata.Annotations = map[string]string{captureStateAnno: tc.intent, captureExpiryAnno: now.Add(time.Hour).Format(time.RFC3339)}
 			if tc.disabled {
 				ds.Spec.Template.Spec.NodeSelector = map[string]string{captureDisabled: "true"}
 			}
@@ -130,6 +130,8 @@ func TestCaptureReconcileMigratesLegacyAndEnforcesExpiry(t *testing.T) {
 	}{
 		{"legacy stopped", "stopped", "", true, false, "stopped", true},
 		{"legacy active", "running", future, true, false, "running", true},
+		{"malformed expiry", "running", "invalid", false, false, "stopped", true},
+		{"missing legacy expiry", "running", "", false, false, "stopped", true},
 		{"expired with zero workers", "running", past, false, false, "stopped", true},
 		{"interrupted stop", "stopped", "", false, false, "stopped", true},
 		{"stopped idempotent", "stopped", "", false, true, "", false},
@@ -189,6 +191,52 @@ func TestCaptureReconcileMigratesLegacyAndEnforcesExpiry(t *testing.T) {
 				if len(gates) != 1 || gates[0].(map[string]any)["name"] != "user-gate" {
 					t.Fatalf("gates=%v", gates)
 				}
+			}
+		})
+	}
+}
+
+func TestCaptureStartDurationValidationAndPrecision(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 200000000, time.UTC)
+	for _, tc := range []struct {
+		name, body   string
+		wantStatus   int
+		wantDuration time.Duration
+	}{
+		{"omitted", `{}`, 200, 15 * time.Minute},
+		{"zero", `{"duration":"0s"}`, 400, 0},
+		{"subsecond", `{"duration":"100ms"}`, 400, 0},
+		{"minimum", `{"duration":"1s"}`, 200, time.Second},
+		{"maximum", `{"duration":"1h"}`, 200, time.Hour},
+		{"over maximum", `{"duration":"1h1s"}`, 400, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, patches := captureTestManager(t)
+			m.now = func() time.Time { return now }
+			s := New(discardLogger(), Options{})
+			s.capture = m
+			w := httptest.NewRecorder()
+			s.handleCaptureStart(w, httptest.NewRequest(http.MethodPost, "/api/capture/session/start", strings.NewReader(tc.body)))
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body)
+			}
+			if tc.wantStatus != 200 {
+				if len(*patches) != 0 {
+					t.Fatalf("invalid duration mutated: %v", *patches)
+				}
+				return
+			}
+			var patch struct {
+				Metadata struct {
+					Annotations map[string]string `json:"annotations"`
+				} `json:"metadata"`
+			}
+			if err := json.Unmarshal([]byte((*patches)[0]), &patch); err != nil {
+				t.Fatal(err)
+			}
+			expiry, err := time.Parse(time.RFC3339Nano, patch.Metadata.Annotations[captureExpiryAnno])
+			if err != nil || !expiry.Equal(now.Add(tc.wantDuration)) {
+				t.Fatalf("expiry=%v err=%v", expiry, err)
 			}
 		})
 	}

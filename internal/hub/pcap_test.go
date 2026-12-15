@@ -22,6 +22,32 @@ import (
 // libpcap magic 0xa1b2c3d4 that pcapgo.NewWriter emits.
 var classicPcapMagic = []byte{0xd4, 0xc3, 0xb2, 0xa1}
 
+func TestHandlePcapOrdersOverlappingRecords(t *testing.T) {
+	s := New(slog.Default(), Options{})
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	a := pcapHTTPEntry("a", "shop", base)
+	a.ElapsedMs = 100
+	b := pcapHTTPEntry("b", "shop", base.Add(10*time.Millisecond))
+	b.ElapsedMs = 5
+	s.store.add(b)
+	s.store.add(a)
+	rec := httptest.NewRecorder()
+	s.handlePcap(rec, httptest.NewRequest(http.MethodGet, "/api/pcap", nil))
+	r, err := pcapgo.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ms := range []int{0, 10, 15, 100} {
+		_, ci, err := r.ReadPacketData()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := base.Add(time.Duration(ms) * time.Millisecond); !ci.Timestamp.Equal(want) {
+			t.Fatalf("timestamp = %v, want %v", ci.Timestamp, want)
+		}
+	}
+}
+
 // readPcapPackets re-reads a synthesized pcap body back into raw frames, so a
 // test can assert gopacket can actually parse what handlePcap produced.
 func readPcapPackets(t *testing.T, body []byte) [][]byte {
@@ -318,7 +344,7 @@ func TestHandlePcapPrefersLongerBodyOverShortRaw(t *testing.T) {
 	body := "GET /health HTTP/1.1\r\nHost: svc\r\n\r\n"
 	s.store.add(&api.Entry{
 		ID:          "short-raw",
-		Protocol:    api.ProtocolTCP,
+		Protocol:    api.ProtocolWS,
 		Timestamp:   time.Now(),
 		Source:      api.Endpoint{IP: "10.2.0.1", Port: 5000},
 		Destination: api.Endpoint{IP: "10.2.0.2", Port: 80},
@@ -528,7 +554,10 @@ func TestHandlePcapOmitsNonHTTPConnectionPrefixes(t *testing.T) {
 			for _, operation := range []string{"first", "second"} {
 				t.Run(operation, func(t *testing.T) {
 					want := []string{operation + " operation", operation + " result"}
-					target := "/api/pcap?filter=" + url.QueryEscape(fmt.Sprintf("response.body == %q", want[1]))
+					if protocol == api.ProtocolAMQP {
+						want = want[:1]
+					}
+					target := "/api/pcap?filter=" + url.QueryEscape(fmt.Sprintf("response.body == %q", operation+" result"))
 					rec := httptest.NewRecorder()
 					s.handlePcap(rec, httptest.NewRequest(http.MethodGet, target, nil))
 					if rec.Code != http.StatusOK {

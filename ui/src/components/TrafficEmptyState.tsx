@@ -36,6 +36,7 @@ export function TrafficEmptyState({
   }
   if (loading) return <span role="status">Loading entries…</span>;
   if (!fixedRange && session?.enabled) {
+    if (session.state === "unavailable") return <span role="status">Capture session status unavailable</span>;
     if (session.state === "stopped") {
       return (
         <div className="traffic-empty">

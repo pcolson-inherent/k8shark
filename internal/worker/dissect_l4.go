@@ -11,6 +11,11 @@ import (
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
+type flowKey struct {
+	conn  connTuple
+	proto api.Protocol
+}
+
 // flowState accumulates L4 metadata for one connection/flow that is not L7
 // dissected. TCP flows are emitted on close (FIN/RST) or idle timeout; UDP flows
 // on idle timeout.
@@ -55,12 +60,9 @@ type flowState struct {
 	clientBytes, serverBytes     int64
 	clientPackets, serverPackets int64
 
-	// rawBuf samples this flow's payload bytes (either direction, up to
-	// rawCap total — there's no clean request/response split to preserve
-	// separately for an undissected flow) for the Raw tab. rawTotal tracks
-	// how much payload was actually seen, for the truncated flag.
-	rawBuf   []byte
-	rawTotal int
+	// Directional samples share one per-flow byte cap.
+	rawBuf   [2][]byte
+	rawTotal [2]int
 	noRaw    bool
 
 	// Last payload-bearing segment seen per direction, for CAP-8 same-packet
@@ -101,48 +103,70 @@ type segFingerprint struct {
 // third delivery of the same packet still compares against the original
 // arrival instead of the second one.
 func (fp *segFingerprint) seenRecently(seq uint32, length int, ts time.Time) bool {
-	if !fp.at.IsZero() && fp.seq == seq && fp.len == length && ts.Sub(fp.at) < dedupWindow {
+	delta := ts.Sub(fp.at)
+	if !fp.at.IsZero() && !ts.IsZero() && fp.seq == seq && fp.len == length && delta > -dedupWindow && delta < dedupWindow {
 		return true
 	}
 	*fp = segFingerprint{seq: seq, len: length, at: ts}
 	return false
 }
 
-// rawView snapshots the flow's sampled payload as a RawView, or nil if none
-// was captured (raw capture disabled, or a flow with no payload bytes, e.g.
-// a bare SYN/FIN handshake).
-//
-// The bytes are copied because f.rawBuf keeps being appended to for the life of
-// the flow, while the emitted entry is marshaled later on the sink goroutine.
-func (f *flowState) rawView(scrub rawScrubber) *api.RawView {
-	if len(f.rawBuf) == 0 {
-		return nil
+// observeTime keeps capture bounds independent of packet arrival order.
+func (f *flowState) observeTime(ts time.Time) {
+	if ts.IsZero() {
+		return
 	}
-	data := append([]byte(nil), f.rawBuf...)
-	if scrub != nil {
-		scrub(data) // SEC-10: an undissected flow may still carry plaintext credentials
+	if f.firstSeen.IsZero() || ts.Before(f.firstSeen) {
+		f.firstSeen = ts
 	}
-	return &api.RawView{
-		Data:      data,
-		Bytes:     f.rawTotal,
-		Truncated: f.rawTotal > len(f.rawBuf),
+	if f.lastSeen.IsZero() || ts.After(f.lastSeen) {
+		f.lastSeen = ts
 	}
 }
 
-// captureRaw appends up to rawCap total bytes of payload into f.rawBuf,
-// tracking the true total in rawTotal regardless of the cap. No-op once
-// disabled (rawCap < 0) or the cap is already reached.
-func (f *flowState) captureRaw(payload []byte, rawCap int) {
+// accountSequence uses TCP serial number arithmetic (within half the sequence
+// space) and advances the high-water mark even for a partial overlap.
+func (f *flowState) accountSequence(seq uint32, length int, next *uint32, have *bool) {
+	end := seq + uint32(length)
+	if !*have {
+		*next, *have = end, true
+		return
+	}
+	if int32(seq-*next) < 0 {
+		f.retransmits++
+	}
+	if int32(end-*next) > 0 {
+		*next = end
+	}
+}
+
+// rawView copies and scrubs one direction's bounded sample.
+func (f *flowState) rawView(side int, scrub rawScrubber) *api.RawView {
+	if len(f.rawBuf[side]) == 0 {
+		return nil
+	}
+	data := append([]byte(nil), f.rawBuf[side]...)
+	if scrub != nil {
+		scrub(data)
+	}
+	return &api.RawView{Data: data, Bytes: f.rawTotal[side], Truncated: f.rawTotal[side] > len(data)}
+}
+
+func (f *flowState) captureRaw(payload []byte, rawCap int, client bool) {
 	if len(payload) == 0 || rawCap < 0 {
 		return
 	}
-	f.rawTotal += len(payload)
-	if room := rawCap - len(f.rawBuf); room > 0 {
+	side := 1
+	if client {
+		side = 0
+	}
+	f.rawTotal[side] += len(payload)
+	if room := rawCap - len(f.rawBuf[0]) - len(f.rawBuf[1]); room > 0 {
 		take := len(payload)
 		if take > room {
 			take = room
 		}
-		f.rawBuf = append(f.rawBuf, payload[:take]...)
+		f.rawBuf[side] = append(f.rawBuf[side], payload[:take]...)
 	}
 }
 
@@ -160,14 +184,24 @@ func (f *flowState) flagStr() string {
 	return strings.Join(fl, ",")
 }
 
-// newFlow initialises a flow, orienting src->dst as client->server using the
-// heuristic that the ephemeral (higher) port is the client.
+// newFlow uses the higher port as client when no handshake is available.
 func newFlow(proto api.Protocol, netFlow, transport gopacket.Flow, ts time.Time) *flowState {
+	return newOrientedFlow(proto, netFlow, transport, ts, portOf(transport.Src().String()) >= portOf(transport.Dst().String()))
+}
+
+func newTCPFlow(netFlow, transport gopacket.Flow, tcp *layers.TCP, ts time.Time) *flowState {
+	if tcp.SYN {
+		return newOrientedFlow(api.ProtocolTCP, netFlow, transport, ts, !tcp.ACK)
+	}
+	return newFlow(api.ProtocolTCP, netFlow, transport, ts)
+}
+
+func newOrientedFlow(proto api.Protocol, netFlow, transport gopacket.Flow, ts time.Time, sourceIsClient bool) *flowState {
 	sp := portOf(transport.Src().String())
 	dp := portOf(transport.Dst().String())
 	var src, dst api.Endpoint
 	var cliNet, cliTr gopacket.Endpoint
-	if sp >= dp {
+	if sourceIsClient {
 		src = api.Endpoint{IP: netFlow.Src().String(), Port: sp}
 		dst = api.Endpoint{IP: netFlow.Dst().String(), Port: dp}
 		cliNet, cliTr = netFlow.Src(), transport.Src()
@@ -223,10 +257,10 @@ func (p *pipeline) evictOverCapLocked() {
 // generic flow for it.
 func (p *pipeline) markL7(key connTuple) {
 	p.flowMu.Lock()
-	if f := p.flows[key]; f != nil {
+	if f := p.flows[flowKey{key, api.ProtocolTCP}]; f != nil {
 		f.l7 = true
 	} else {
-		p.flows[key] = &flowState{l7: true}
+		p.flows[flowKey{key, api.ProtocolTCP}] = &flowState{l7: true}
 		p.evictOverCapLocked()
 	}
 	p.flowMu.Unlock()
@@ -235,25 +269,30 @@ func (p *pipeline) markL7(key connTuple) {
 // trackTCP accounts one TCP packet, enriches the flow's L4 metadata and emits
 // the flow when it closes.
 func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, length int, ts time.Time, meta l4meta) {
-	key := connKey(netFlow, transport)
+	key := flowKey{connKey(netFlow, transport), api.ProtocolTCP}
 	var closed *flowState
 
 	p.flowMu.Lock()
 	f := p.flows[key]
+	if f != nil && (f.finSeen || f.rstSeen) && tcp.SYN && !tcp.ACK && (!f.synSeen || tcp.Seq != f.seqStart || netFlow.Src() != f.clientNetEP || transport.Src() != f.clientTrEP) {
+		f = nil
+	}
 	if f == nil {
-		f = newFlow(api.ProtocolTCP, netFlow, transport, ts)
+		f = newTCPFlow(netFlow, transport, tcp, ts)
 		p.flows[key] = f
 		p.evictOverCapLocked()
-	} else if f.firstSeen.IsZero() {
+	} else if f.proto == "" {
 		// Was created by markL7 before any packet; fill in orientation.
-		nf := newFlow(api.ProtocolTCP, netFlow, transport, ts)
-		f.src, f.dst, f.firstSeen = nf.src, nf.dst, ts
+		nf := newTCPFlow(netFlow, transport, tcp, ts)
+		f.proto, f.src, f.dst = nf.proto, nf.src, nf.dst
 		f.clientNetEP, f.clientTrEP = nf.clientNetEP, nf.clientTrEP
 	}
 	if meta.noPayload && !f.noRaw {
 		f.noRaw = true
-		f.rawBuf, f.rawTotal = nil, 0
+		f.rawBuf, f.rawTotal = [2][]byte{}, [2]int{}
 	}
+
+	f.observeTime(ts)
 
 	// Per-direction accounting. The flow is oriented client->server by newFlow,
 	// so a packet whose (netFlow.Src, transport.Src) equals the recorded client
@@ -281,17 +320,15 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 			fp = &f.lastServerSeg
 		}
 		if fp.seenRecently(tcp.Seq, payloadLen, ts) {
-			f.lastSeen = ts
 			p.flowMu.Unlock()
 			return
 		}
 	}
 
-	f.lastSeen = ts
 	f.packets++
 	f.bytes += int64(length)
 	if !f.noRaw {
-		f.captureRaw(tcp.Payload, p.rawCap)
+		f.captureRaw(tcp.Payload, p.rawCap, clientToServer)
 	}
 
 	// Copy the L3 header fields once (from whichever direction is seen first).
@@ -318,12 +355,7 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 		f.clientFlags |= tcpFlagSet(tcp)
 		f.window = int(tcp.Window)
 		if payloadLen > 0 {
-			if f.haveSeqClient && tcp.Seq < f.nextSeqClient {
-				f.retransmits++
-			} else {
-				f.nextSeqClient = tcp.Seq + uint32(payloadLen)
-				f.haveSeqClient = true
-			}
+			f.accountSequence(tcp.Seq, payloadLen, &f.nextSeqClient, &f.haveSeqClient)
 		}
 		if tcp.SYN && !tcp.ACK {
 			f.seqStart = tcp.Seq
@@ -336,12 +368,7 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 		f.serverPackets++
 		f.serverFlags |= tcpFlagSet(tcp)
 		if payloadLen > 0 {
-			if f.haveSeqServer && tcp.Seq < f.nextSeqServer {
-				f.retransmits++
-			} else {
-				f.nextSeqServer = tcp.Seq + uint32(payloadLen)
-				f.haveSeqServer = true
-			}
+			f.accountSequence(tcp.Seq, payloadLen, &f.nextSeqServer, &f.haveSeqServer)
 		}
 		if tcp.SYN && tcp.ACK {
 			f.ackStart = tcp.Seq
@@ -387,7 +414,7 @@ func parseMSS(opts []layers.TCPOption) int {
 // buildL4Info renders a flowState copy into the wire L4Info. Returns nil if the
 // flow never saw a packet (only a markL7 placeholder).
 func buildL4Info(f *flowState) *api.L4Info {
-	if f.firstSeen.IsZero() {
+	if f.packets == 0 {
 		return nil
 	}
 	info := &api.L4Info{
@@ -400,7 +427,7 @@ func buildL4Info(f *flowState) *api.L4Info {
 		ClientPackets: f.clientPackets, ServerPackets: f.serverPackets,
 		HeaderHex: f.headerHex,
 	}
-	if !f.synTS.IsZero() && !f.synAckTS.IsZero() {
+	if !f.synTS.IsZero() && !f.synAckTS.IsZero() && !f.synAckTS.Before(f.synTS) {
 		info.RTTMs = float64(f.synAckTS.Sub(f.synTS).Microseconds()) / 1000.0
 	}
 	return info
@@ -410,8 +437,8 @@ func buildL4Info(f *flowState) *api.L4Info {
 // It takes only flowMu (never nested inside p.mu) to avoid lock-order deadlock.
 func (p *pipeline) snapshotL4(key connTuple) *api.L4Info {
 	p.flowMu.Lock()
-	f := p.flows[key]
-	if f == nil || f.firstSeen.IsZero() {
+	f := p.flows[flowKey{key, api.ProtocolTCP}]
+	if f == nil || f.packets == 0 {
 		p.flowMu.Unlock()
 		return nil
 	}
@@ -423,25 +450,29 @@ func (p *pipeline) snapshotL4(key connTuple) *api.L4Info {
 // trackUDP accounts one non-DNS UDP packet. UDP has no close signal, so these
 // flows are emitted only by flushFlows on idle.
 func (p *pipeline) trackUDP(netFlow, transport gopacket.Flow, length int, ts time.Time, payload []byte) {
-	key := connKey(netFlow, transport)
+	key := flowKey{connKey(netFlow, transport), api.ProtocolUDP}
 	p.flowMu.Lock()
 	f := p.flows[key]
 	if f == nil {
 		f = newFlow(api.ProtocolUDP, netFlow, transport, ts)
 		p.flows[key] = f
 		p.evictOverCapLocked()
+	} else if f.proto == "" {
+		nf := newFlow(api.ProtocolUDP, netFlow, transport, ts)
+		f.proto, f.src, f.dst = nf.proto, nf.src, nf.dst
+		f.clientNetEP, f.clientTrEP = nf.clientNetEP, nf.clientTrEP
 	}
-	f.lastSeen = ts
+	f.observeTime(ts)
 	f.packets++
 	f.bytes += int64(length)
-	f.captureRaw(payload, p.rawCap)
+	f.captureRaw(payload, p.rawCap, netFlow.Src() == f.clientNetEP && transport.Src() == f.clientTrEP)
 	p.flowMu.Unlock()
 }
 
 // handleICMP emits one entry per ICMPv4 packet (echo, unreachable, etc.).
 func (p *pipeline) handleICMP(netFlow gopacket.Flow, icmp *layers.ICMPv4, length int, ts time.Time) {
 	desc, status := icmpDesc(icmp.TypeCode)
-	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status)
+	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status, &api.ICMPv4Info{Type: icmp.TypeCode.Type(), Code: icmp.TypeCode.Code(), ID: icmp.Id, Seq: icmp.Seq})
 }
 
 // handleICMPv6 mirrors handleICMP for ICMPv6 (echo, destination unreachable,
@@ -450,15 +481,17 @@ func (p *pipeline) handleICMP(netFlow gopacket.Flow, icmp *layers.ICMPv4, length
 // v4 cluster would show a ping/unreachable entry.
 func (p *pipeline) handleICMPv6(netFlow gopacket.Flow, icmp *layers.ICMPv6, length int, ts time.Time) {
 	desc, status := icmp6Desc(icmp.TypeCode)
-	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status)
+	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status, nil)
 }
 
 // emitICMPEntry builds and emits the api.Entry shared by the ICMPv4/ICMPv6
 // handlers — everything but the type-code decoding is identical.
-func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length int, ts time.Time, desc, status string) {
+func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length int, ts time.Time, desc, status string, info *api.ICMPv4Info) {
 	p.emit(&api.Entry{
-		ID:             p.node + "-icmp-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:             p.sink.nextEntryID(),
 		Protocol:       api.ProtocolICMP,
+		OneWay:         true,
+		ICMPv4:         info,
 		LatencyUnknown: true,
 		Timestamp:      ts,
 		Node:           p.node,
@@ -481,18 +514,25 @@ func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length i
 // writes it is a fatal error), but the deletions are batched, releasing flowMu
 // between batches. See gcDeleteBatch.
 func (p *pipeline) flushFlows(idle time.Duration) {
-	now := time.Now()
+	p.flushFlowsAt(idle, time.Now())
+}
+
+func (p *pipeline) flushFlowsAt(idle time.Duration, now time.Time) {
 	var toEmit []*flowState
-	var stale []connTuple
+	type staleFlow struct {
+		key  flowKey
+		flow *flowState
+	}
+	var stale []staleFlow
 
 	p.flowMu.Lock()
 	for k, f := range p.flows {
 		if f.emitted {
-			stale = append(stale, k)
+			stale = append(stale, staleFlow{k, f})
 			continue
 		}
 		if now.Sub(f.lastSeen) > idle {
-			if !f.l7 && !f.firstSeen.IsZero() {
+			if !f.l7 && f.packets > 0 {
 				cp := *f
 				toEmit = append(toEmit, &cp)
 				// Mark it emitted *now*, while we still hold the lock and while
@@ -502,7 +542,7 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 				// alone, and it would later be emitted a second time on close.
 				f.emitted = true
 			}
-			stale = append(stale, k)
+			stale = append(stale, staleFlow{k, f})
 		}
 	}
 	p.flowMu.Unlock()
@@ -513,12 +553,13 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 			end = len(stale)
 		}
 		p.flowMu.Lock()
-		for _, k := range stale[i:end] {
+		for _, stale := range stale[i:end] {
+			k := stale.key
 			// Re-check under the lock: flowMu was released between batches, so
 			// a flow may have been refreshed by a new packet (or the key reused
 			// by a brand-new connection) and must not be reaped. Anything
 			// already flagged emitted is unconditionally reapable.
-			if f := p.flows[k]; f != nil && (f.emitted || now.Sub(f.lastSeen) > idle) {
+			if f := p.flows[k]; f == stale.flow && (f.emitted || now.Sub(f.lastSeen) > idle) {
 				delete(p.flows, k)
 			}
 		}
@@ -530,24 +571,40 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 	}
 }
 
+// finalizeFlows runs after capture and its stream readers have stopped.
+// Detach the map so shutdown need not copy each flow or hold flowMu while emitting.
+func (p *pipeline) finalizeFlows() {
+	p.flowMu.Lock()
+	flows := p.flows
+	p.flows = make(map[flowKey]*flowState)
+	p.flowMu.Unlock()
+
+	for _, f := range flows {
+		if !f.emitted && !f.l7 && f.packets > 0 {
+			p.emitFlow(f, "capture failed")
+		}
+	}
+}
+
 func (p *pipeline) emitFlow(f *flowState, reason string) {
 	status := "success"
 	if f.rstSeen {
 		status = "error"
 	}
 	p.emit(&api.Entry{
-		ID:          p.node + "-l4-" + strconv.FormatUint(p.seq.Add(1), 36),
-		Protocol:    f.proto,
-		Timestamp:   f.firstSeen,
-		ElapsedMs:   f.lastSeen.Sub(f.firstSeen).Milliseconds(),
-		Node:        p.node,
-		NodeIP:      p.nodeIP,
-		Source:      f.src,
-		Destination: f.dst,
-		Request:     api.Payload{Summary: flowLabel(f), Packets: f.packets, Bytes: f.bytes, Flags: f.flagStr(), Raw: f.rawView(p.rawScrubberFor(f.proto, true))},
-		Response:    api.Payload{Summary: reason + " · " + humanBytes(f.bytes) + " · " + strconv.FormatInt(f.packets, 10) + " pkts"},
-		Status:      status,
-		L4:          buildL4Info(f),
+		ID:             p.sink.nextEntryID(),
+		Protocol:       f.proto,
+		Timestamp:      f.firstSeen,
+		ElapsedMs:      f.lastSeen.Sub(f.firstSeen).Milliseconds(),
+		Node:           p.node,
+		NodeIP:         p.nodeIP,
+		Source:         f.src,
+		Destination:    f.dst,
+		Request:        api.Payload{Summary: flowLabel(f), Packets: f.packets, Bytes: f.bytes, Flags: f.flagStr(), Raw: f.rawView(0, p.rawScrubberFor(f.proto, true))},
+		Response:       api.Payload{Summary: reason + " · " + humanBytes(f.bytes) + " · " + strconv.FormatInt(f.packets, 10) + " pkts", Raw: f.rawView(1, p.rawScrubberFor(f.proto, false))},
+		DirectionalRaw: true,
+		Status:         status,
+		L4:             buildL4Info(f),
 	})
 }
 

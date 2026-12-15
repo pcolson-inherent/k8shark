@@ -35,6 +35,32 @@ describe("StatsHeader capture session", () => {
     expect(screen.getByRole("button", { name: "start capture" })).toBeTruthy();
   });
 
+  it("does not style an unavailable session as active", async () => {
+    mockHub({ ...base, state: "unavailable" });
+    render(<HeaderWithCapture />);
+    const trigger = await screen.findByRole("button", { name: /unavailable/i });
+    expect(trigger).not.toHaveClass("active");
+  });
+
+  it("returns to continuous controls after the session endpoint becomes unavailable", async () => {
+    vi.useFakeTimers();
+    let reads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "/api/capture/session") {
+        reads++;
+        return reads === 1 ? Response.json({ ...base, state: "running" }) : new Response(null, { status: 404 });
+      }
+      return Response.json([]);
+    }));
+    render(<HeaderWithCapture />);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "running" })).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(screen.queryByRole("button", { name: "running" })).toBeNull();
+    expect(screen.getByRole("button", { name: /pause capture/ })).toBeVisible();
+    vi.useRealTimers();
+  });
+
   it("switches the header to French and persists the choice", async () => {
     mockHub({ ...base, state: "stopped", target: { namespaces: ["app"], eligiblePods: 1 } });
     render(<HeaderWithCapture />);
@@ -114,6 +140,32 @@ describe("StatsHeader capture session", () => {
       method: "POST",
       body: JSON.stringify({ duration: "30m" }),
     }));
+  });
+
+  it("disables start when the hub omits the duration limit", async () => {
+    mockHub({ ...base, state: "stopped", maxDuration: undefined });
+    render(<HeaderWithCapture />);
+    fireEvent.click(await screen.findByRole("button", { name: "capture off" }));
+    expect(screen.getByRole("button", { name: "start capture" })).toBeDisabled();
+  });
+
+  it("limits and deduplicates durations when the maximum changes", () => {
+    mockHub({});
+    const start = vi.fn();
+    const header = (maxDuration: string) => <StatsHeader stats={null} statsHistory={[]} connected
+      capture={{ session: { ...base, defaultDuration: "5m", maxDuration, state: "stopped" }, error: "", start, stop: vi.fn() }} />;
+    const { rerender } = render(header("1h"));
+    fireEvent.click(screen.getByRole("button", { name: "capture off" }));
+    const select = screen.getByRole("combobox", { name: "capture duration" });
+    expect(Array.from(select.querySelectorAll("option"), (option) => option.value)).toEqual(["5m", "30m", "1h"]);
+    fireEvent.change(select, { target: { value: "30m" } });
+    rerender(header("30m0s"));
+    expect(Array.from(select.querySelectorAll("option"), (option) => option.value)).toEqual(["5m", "30m"]);
+    rerender(header("10m"));
+    expect(Array.from(select.querySelectorAll("option"), (option) => option.value)).toEqual(["5m", "10m"]);
+    expect(select).toHaveValue("5m");
+    fireEvent.click(screen.getByRole("button", { name: "start capture" }));
+    expect(start).toHaveBeenCalledWith("5m");
   });
 
   it("closes the popover on an outside click", async () => {

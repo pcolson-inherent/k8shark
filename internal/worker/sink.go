@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -55,16 +57,18 @@ const (
 // are buffered on a channel; if the hub is unreachable the buffer drops the
 // newest (incoming) entry rather than blocking capture.
 type sink struct {
-	seq      atomic.Uint64 // shared by all scope epochs for the lifetime of the worker
-	scope    *workerScope
-	hubURL   string
-	hubToken string // bearer token sent on dial ("" = no auth)
-	node     string
-	log      *slog.Logger
-	dialer   *websocket.Dialer // DefaultDialer unless setHubCA installed a custom root pool
+	seq           atomic.Uint64 // shared by all scope epochs for the lifetime of the worker
+	entryIDPrefix string
+	scope         *workerScope
+	hubURL        string
+	hubToken      string // bearer token sent on dial ("" = no auth)
+	node          string
+	log           *slog.Logger
+	dialer        *websocket.Dialer // DefaultDialer unless setHubCA installed a custom root pool
 
 	ch      chan *api.Entry
 	carry   atomic.Pointer[api.Entry] // one queued entry that did not fit; scope rotation can purge it
+	retry   atomic.Pointer[sinkRetry] // one failed frame, ahead of carry and channel
 	dropped atomic.Uint64             // entries dropped on a full buffer
 	sent    atomic.Uint64             // entries successfully written to the hub
 
@@ -114,7 +118,9 @@ type sink struct {
 
 	trim entryTrim // applied to every entry queued (capture profile); set before use
 
-	// queuedBytes is the entryBytes sum of what s.ch holds; queueBudget bounds
+	// queuedBytes includes the channel, carry, and retained retry frame. The
+	// latter can temporarily exceed the budget by at most one bounded batch;
+	// new entries are rejected until the retained bytes are released. queueBudget bounds
 	// it (see budget.go). pendingHighWater/pendingBudgetDrops are the same
 	// report for the pipeline's pairing maps, set from there.
 	queueBudget        int64
@@ -134,17 +140,30 @@ type sink struct {
 	tcpAdmissionDrops atomic.Uint64 // rejected opening SYNs; still tracked at L4
 }
 
+type sinkRetry struct {
+	frame   []byte
+	entries []*api.Entry
+}
+
 func newSink(hubURL, hubToken, node string, log *slog.Logger) *sink {
 	return &sink{
-		hubURL:       hubURL,
-		hubToken:     hubToken,
-		node:         node,
-		log:          log,
-		dialer:       websocket.DefaultDialer,
-		ch:           make(chan *api.Entry, 1024),
-		pauseChanged: make(chan struct{}, 1),
-		queueBudget:  config.DefaultQueueBudgetBytes,
+		entryIDPrefix: node + "-" + rand.Text() + "~",
+		hubURL:        hubURL,
+		hubToken:      hubToken,
+		node:          node,
+		log:           log,
+		dialer:        websocket.DefaultDialer,
+		ch:            make(chan *api.Entry, 1024),
+		pauseChanged:  make(chan struct{}, 1),
+		queueBudget:   config.DefaultQueueBudgetBytes,
 	}
+}
+
+// nextEntryID uses a per-worker random prefix and a sequence shared by all
+// emitters. The suffix contains a tilde to distinguish it from legacy IDs,
+// whose final dash-separated component was always base 36.
+func (s *sink) nextEntryID() string {
+	return s.entryIDPrefix + strconv.FormatUint(s.seq.Add(1), 36)
 }
 
 // setHubCA installs a custom CA (PEM file) for verifying a wss:// hub
@@ -545,7 +564,7 @@ func (s *sink) pump(ctx context.Context, conn *websocket.Conn) {
 		}
 		entries := (<-chan *api.Entry)(s.ch)
 		var carryReady <-chan struct{}
-		if s.carry.Load() != nil {
+		if s.retry.Load() != nil || s.carry.Load() != nil {
 			entries = nil // preserve queue order before accepting another channel entry
 			carryReady = ready
 		}
@@ -570,9 +589,7 @@ func (s *sink) pump(ctx context.Context, conn *websocket.Conn) {
 				return
 			}
 		case <-carryReady:
-			e := s.takeCarry()
-			s.dequeued(e)
-			if err := s.writeEntries(conn, e, time.Now().Add(sinkWriteTimeout)); err != nil {
+			if err := s.writePending(conn, time.Now().Add(sinkWriteTimeout)); err != nil {
 				return
 			}
 		}
@@ -595,10 +612,20 @@ func (s *sink) writeEntries(conn *websocket.Conn, first *api.Entry, deadline tim
 	if len(batched) == 0 {
 		return nil
 	}
+	return s.writeFrame(conn, &sinkRetry{frame: frame, entries: batched}, deadline, false)
+}
+
+// writeFrame retains a failed batch ahead of newer entries. Only the pump
+// writes frames; scope rotation may concurrently discard a retained frame.
+func (s *sink) writeFrame(conn *websocket.Conn, batch *sinkRetry, deadline time.Time, retained bool) error {
+	first := batch.entries[0]
 	if c := s.scope; c != nil {
 		c.mu.Lock()
 		lease := c.lease.Load()
 		if c.closed.Load() || !lease.allows(first.CaptureEpoch, time.Now()) {
+			if retained && s.retry.CompareAndSwap(batch, nil) {
+				s.releaseRetry(batch)
+			}
 			c.mu.Unlock()
 			return nil
 		}
@@ -614,20 +641,44 @@ func (s *sink) writeEntries(conn *websocket.Conn, first *api.Entry, deadline tim
 		if lease.expires.Before(deadline) {
 			deadline = lease.expires
 		}
-		// The hub checks the generation embedded in the frame too: closing a
-		// socket cannot retract a complete frame buffered on the receiver.
 	}
 	_ = conn.SetWriteDeadline(deadline)
-	if err := conn.WriteMessage(websocket.TextMessage, frame); err != nil {
-		// Requeue exactly the in-flight entries so a reconnect can retry.
-		// The capture profile was already applied when they were first emitted.
-		for _, e := range batched {
-			s.enqueue(e)
+	if err := conn.WriteMessage(websocket.TextMessage, batch.frame); err != nil {
+		if !retained {
+			if c := s.scope; c != nil {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+			}
+			if s.entryInScope(first) {
+				for _, e := range batch.entries {
+					queued := s.queuedBytes.Add(entryBytes(e))
+					raiseHighWater(&s.queueHighWater, uint64(queued))
+				}
+				s.retry.Store(batch)
+			}
 		}
 		return err
 	}
-	s.sent.Add(uint64(len(batched)))
+	if retained && s.retry.CompareAndSwap(batch, nil) {
+		s.releaseRetry(batch)
+	}
+	s.sent.Add(uint64(len(batch.entries)))
 	return nil
+}
+
+func (s *sink) releaseRetry(batch *sinkRetry) {
+	for _, e := range batch.entries {
+		s.dequeued(e)
+	}
+}
+
+func (s *sink) writePending(conn *websocket.Conn, deadline time.Time) error {
+	if batch := s.retry.Load(); batch != nil {
+		return s.writeFrame(conn, batch, deadline, true)
+	}
+	e := s.takeCarry()
+	s.dequeued(e)
+	return s.writeEntries(conn, e, deadline)
 }
 
 func (s *sink) drain(conn *websocket.Conn, deadline time.Time) {
@@ -636,9 +687,8 @@ func (s *sink) drain(conn *websocket.Conn, deadline time.Time) {
 			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline)
 	}()
 	for time.Now().Before(deadline) {
-		if e := s.takeCarry(); e != nil {
-			s.dequeued(e)
-			if err := s.writeEntries(conn, e, deadline); err != nil {
+		if s.retry.Load() != nil || s.carry.Load() != nil {
+			if err := s.writePending(conn, deadline); err != nil {
 				return
 			}
 			continue
