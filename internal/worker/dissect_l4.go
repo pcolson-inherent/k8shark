@@ -60,12 +60,9 @@ type flowState struct {
 	clientBytes, serverBytes     int64
 	clientPackets, serverPackets int64
 
-	// rawBuf samples this flow's payload bytes (either direction, up to
-	// rawCap total — there's no clean request/response split to preserve
-	// separately for an undissected flow) for the Raw tab. rawTotal tracks
-	// how much payload was actually seen, for the truncated flag.
-	rawBuf   []byte
-	rawTotal int
+	// Directional samples share one per-flow byte cap.
+	rawBuf   [2][]byte
+	rawTotal [2]int
 	noRaw    bool
 
 	// Last payload-bearing segment seen per direction, for CAP-8 same-packet
@@ -143,41 +140,33 @@ func (f *flowState) accountSequence(seq uint32, length int, next *uint32, have *
 	}
 }
 
-// rawView snapshots the flow's sampled payload as a RawView, or nil if none
-// was captured (raw capture disabled, or a flow with no payload bytes, e.g.
-// a bare SYN/FIN handshake).
-//
-// The bytes are copied because f.rawBuf keeps being appended to for the life of
-// the flow, while the emitted entry is marshaled later on the sink goroutine.
-func (f *flowState) rawView(scrub rawScrubber) *api.RawView {
-	if len(f.rawBuf) == 0 {
+// rawView copies and scrubs one direction's bounded sample.
+func (f *flowState) rawView(side int, scrub rawScrubber) *api.RawView {
+	if len(f.rawBuf[side]) == 0 {
 		return nil
 	}
-	data := append([]byte(nil), f.rawBuf...)
+	data := append([]byte(nil), f.rawBuf[side]...)
 	if scrub != nil {
-		scrub(data) // SEC-10: an undissected flow may still carry plaintext credentials
+		scrub(data)
 	}
-	return &api.RawView{
-		Data:      data,
-		Bytes:     f.rawTotal,
-		Truncated: f.rawTotal > len(f.rawBuf),
-	}
+	return &api.RawView{Data: data, Bytes: f.rawTotal[side], Truncated: f.rawTotal[side] > len(data)}
 }
 
-// captureRaw appends up to rawCap total bytes of payload into f.rawBuf,
-// tracking the true total in rawTotal regardless of the cap. No-op once
-// disabled (rawCap < 0) or the cap is already reached.
-func (f *flowState) captureRaw(payload []byte, rawCap int) {
+func (f *flowState) captureRaw(payload []byte, rawCap int, client bool) {
 	if len(payload) == 0 || rawCap < 0 {
 		return
 	}
-	f.rawTotal += len(payload)
-	if room := rawCap - len(f.rawBuf); room > 0 {
+	side := 1
+	if client {
+		side = 0
+	}
+	f.rawTotal[side] += len(payload)
+	if room := rawCap - len(f.rawBuf[0]) - len(f.rawBuf[1]); room > 0 {
 		take := len(payload)
 		if take > room {
 			take = room
 		}
-		f.rawBuf = append(f.rawBuf, payload[:take]...)
+		f.rawBuf[side] = append(f.rawBuf[side], payload[:take]...)
 	}
 }
 
@@ -300,7 +289,7 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 	}
 	if meta.noPayload && !f.noRaw {
 		f.noRaw = true
-		f.rawBuf, f.rawTotal = nil, 0
+		f.rawBuf, f.rawTotal = [2][]byte{}, [2]int{}
 	}
 
 	f.observeTime(ts)
@@ -339,7 +328,7 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 	f.packets++
 	f.bytes += int64(length)
 	if !f.noRaw {
-		f.captureRaw(tcp.Payload, p.rawCap)
+		f.captureRaw(tcp.Payload, p.rawCap, clientToServer)
 	}
 
 	// Copy the L3 header fields once (from whichever direction is seen first).
@@ -476,7 +465,7 @@ func (p *pipeline) trackUDP(netFlow, transport gopacket.Flow, length int, ts tim
 	f.observeTime(ts)
 	f.packets++
 	f.bytes += int64(length)
-	f.captureRaw(payload, p.rawCap)
+	f.captureRaw(payload, p.rawCap, netFlow.Src() == f.clientNetEP && transport.Src() == f.clientTrEP)
 	p.flowMu.Unlock()
 }
 
@@ -603,18 +592,19 @@ func (p *pipeline) emitFlow(f *flowState, reason string) {
 		status = "error"
 	}
 	p.emit(&api.Entry{
-		ID:          p.sink.nextEntryID(),
-		Protocol:    f.proto,
-		Timestamp:   f.firstSeen,
-		ElapsedMs:   f.lastSeen.Sub(f.firstSeen).Milliseconds(),
-		Node:        p.node,
-		NodeIP:      p.nodeIP,
-		Source:      f.src,
-		Destination: f.dst,
-		Request:     api.Payload{Summary: flowLabel(f), Packets: f.packets, Bytes: f.bytes, Flags: f.flagStr(), Raw: f.rawView(p.rawScrubberFor(f.proto, true))},
-		Response:    api.Payload{Summary: reason + " · " + humanBytes(f.bytes) + " · " + strconv.FormatInt(f.packets, 10) + " pkts"},
-		Status:      status,
-		L4:          buildL4Info(f),
+		ID:             p.sink.nextEntryID(),
+		Protocol:       f.proto,
+		Timestamp:      f.firstSeen,
+		ElapsedMs:      f.lastSeen.Sub(f.firstSeen).Milliseconds(),
+		Node:           p.node,
+		NodeIP:         p.nodeIP,
+		Source:         f.src,
+		Destination:    f.dst,
+		Request:        api.Payload{Summary: flowLabel(f), Packets: f.packets, Bytes: f.bytes, Flags: f.flagStr(), Raw: f.rawView(0, p.rawScrubberFor(f.proto, true))},
+		Response:       api.Payload{Summary: reason + " · " + humanBytes(f.bytes) + " · " + strconv.FormatInt(f.packets, 10) + " pkts", Raw: f.rawView(1, p.rawScrubberFor(f.proto, false))},
+		DirectionalRaw: true,
+		Status:         status,
+		L4:             buildL4Info(f),
 	})
 }
 

@@ -284,6 +284,7 @@ export interface Entry {
   pairing?: "unpaired-request" | "unpaired-response";
   pairingReason?: string;
   oneWay?: boolean;
+  directionalRaw?: boolean;
   icmpv4?: { type: number; code: number; id: number; seq: number };
   l4?: L4Info;
   seq?: number;

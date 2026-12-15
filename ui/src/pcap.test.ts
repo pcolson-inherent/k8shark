@@ -66,7 +66,7 @@ describe("entriesToPcap", () => {
     // protocol "tcp": HTTP entries never use the raw sample (it is
     // connection-scoped — see payloadBytes), so this raw-recovery check rides a
     // non-HTTP protocol.
-    const out = entriesToPcap([entry({ id: "a", protocol: "tcp" })]);
+    const out = entriesToPcap([entry({ id: "a", protocol: "tcp", directionalRaw: true })]);
     let off = 24;
     const frames: Uint8Array[] = [];
     while (off < out.length) {
@@ -134,14 +134,14 @@ describe("entriesToPcap", () => {
     const out = entriesToPcap([
       // Raw truncated to 8 bytes while the entry still carries the whole body:
       // a lowered raw-capture cap must not silently shrink the export.
-      entry({ id: "a", protocol: "tcp", request: { body, summary: "GET /health", raw: { hex: hexDumpOf(body.slice(0, 8)), bytes: 8 } }, response: {} }),
+      entry({ id: "a", protocol: "ws", request: { body, summary: "GET /health", raw: { hex: hexDumpOf(body.slice(0, 8)), bytes: 8 } }, response: {} }),
     ]);
     expect(firstFramePayload(out)).toBe(body);
   });
 
   it("exports raw bytes when a generic TCP flow has no body", () => {
     const out = entriesToPcap([
-      entry({ id: "a", protocol: "tcp", request: { summary: "tcp flow", raw: { hex: hexDumpOf("PING\r\n"), bytes: 6 } }, response: {} }),
+      entry({ id: "a", protocol: "tcp", directionalRaw: true, request: { summary: "tcp flow", raw: { hex: hexDumpOf("PING\r\n"), bytes: 6 } }, response: {} }),
     ]);
     expect(firstFramePayload(out)).toBe("PING\r\n");
   });
@@ -162,7 +162,7 @@ describe("entriesToPcap", () => {
 
   it("keeps raw's precedence on a tie — it is the byte-exact capture", () => {
     const out = entriesToPcap([
-      entry({ id: "a", protocol: "tcp", request: { body: "xxxxxx", raw: { hex: hexDumpOf("PING\r\n"), bytes: 6 } }, response: {} }),
+      entry({ id: "a", protocol: "ws", request: { body: "xxxxxx", raw: { hex: hexDumpOf("PING\r\n"), bytes: 6 } }, response: {} }),
     ]);
     expect(firstFramePayload(out)).toBe("PING\r\n");
   });

@@ -344,7 +344,7 @@ func TestHandlePcapPrefersLongerBodyOverShortRaw(t *testing.T) {
 	body := "GET /health HTTP/1.1\r\nHost: svc\r\n\r\n"
 	s.store.add(&api.Entry{
 		ID:          "short-raw",
-		Protocol:    api.ProtocolTCP,
+		Protocol:    api.ProtocolWS,
 		Timestamp:   time.Now(),
 		Source:      api.Endpoint{IP: "10.2.0.1", Port: 5000},
 		Destination: api.Endpoint{IP: "10.2.0.2", Port: 80},

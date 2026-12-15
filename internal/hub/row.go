@@ -48,6 +48,7 @@ func compactEntry(e *api.Entry) *api.Entry {
 		Pairing:            e.Pairing,
 		PairingReason:      e.PairingReason,
 		OneWay:             e.OneWay,
+		DirectionalRaw:     e.DirectionalRaw,
 		ICMPv4:             e.ICMPv4,
 		TraceID:            e.TraceID,
 		AppSec:             e.AppSec,
