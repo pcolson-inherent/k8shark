@@ -1,3 +1,4 @@
+import { hasMeasuredLatency } from "../entryLatency";
 import { ExplainError } from "./ExplainError";
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -10,7 +11,7 @@ import { conversationClause, endpointSideClause, iflString, socketPairClause } f
 import { rawBytes, renderHexDump } from "../rawView";
 import { useEntryDetail } from "../useEntryDetail";
 import type { Entry, KafkaDetail, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
-import { policyKey } from "../policy";
+import { policyKey, policyDecision } from "../policy";
 import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 import "./traffic-detail.css";
 
@@ -163,7 +164,7 @@ export function EntryDetail({
         </span>
         {entry.protocol !== "amqp" && (
           <span className="detail-lat">
-            {entry.latencyUnknown || entry.pairing || entry.response.http?.bodyState === "open" ? "—" : `${entry.elapsedMs} ms`}
+            {hasMeasuredLatency(entry) ? `${entry.elapsedMs} ms` : "—"}
           </span>
         )}
         <span className="detail-title mono">
@@ -893,7 +894,7 @@ function RecordTable({ title, recs }: { title: string; recs: Array<{ name: strin
               <td className="kv-v mono">
                 {r.name}
                 {r.data ? ` → ${r.data}` : ""}
-                {r.ttl ? ` (ttl ${r.ttl})` : ""}
+                {r.type !== "OPT" && r.ttl != null ? ` (ttl ${r.ttl})` : ""}
               </td>
             </tr>
           ))}
@@ -951,7 +952,7 @@ function PolicySection({ pv, onApply }: { pv: PolicyVerdict; onApply?: (clause: 
                 <button
                   type="button"
                   className="toggle"
-                  onClick={() => onApply(`policy.name == "${policyKey(r)}"`)}
+                  onClick={() => onApply(policyDecision(policyKey(r), r.kind))}
                   title="show every flow this policy decided"
                 >
                   flows

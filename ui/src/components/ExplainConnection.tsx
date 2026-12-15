@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { DEFAULT_LIVE_MINUTES, type HistoricalRange } from "../query";
 
 interface Explanation {
@@ -15,6 +15,17 @@ export function ExplainConnection({ range }: { range: HistoricalRange | null }) 
   const [result, setResult] = useState<Explanation>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  // Bumped on every submit and on every input edit. A response only applies
+  // while its generation is still current, so a result or error from a lookup
+  // whose inputs have since been edited never lingers under the new inputs.
+  const generation = useRef(0);
+
+  function invalidate() {
+    generation.current += 1;
+    setResult(undefined);
+    setError("");
+    setLoading(false);
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -25,6 +36,7 @@ export function ExplainConnection({ range }: { range: HistoricalRange | null }) 
       destination: String(form.get("destination")).trim(),
       since, until,
     });
+    const request = ++generation.current;
     setLoading(true);
     setResult(undefined);
     setError("");
@@ -33,11 +45,12 @@ export function ExplainConnection({ range }: { range: HistoricalRange | null }) 
       if (!response.ok) {
         throw new Error(response.status === 400 ? await response.text() : `Request failed (${response.status})`);
       }
-      setResult(await response.json() as Explanation);
+      const explanation = await response.json() as Explanation;
+      if (request === generation.current) setResult(explanation);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Request failed");
+      if (request === generation.current) setError(reason instanceof Error ? reason.message : "Request failed");
     } finally {
-      setLoading(false);
+      if (request === generation.current) setLoading(false);
     }
   }
 
@@ -45,8 +58,8 @@ export function ExplainConnection({ range }: { range: HistoricalRange | null }) 
     <details>
       <summary>Explain a connection</summary>
       <form className="top-controls" onSubmit={(event) => void submit(event)}>
-        <label>Source pod <input name="source" placeholder="namespace/pod" required /></label>
-        <label>Destination <input name="destination" placeholder="ip:10.0.0.1:443" required /></label>
+        <label>Source pod <input name="source" placeholder="namespace/pod" required onChange={invalidate} /></label>
+        <label>Destination <input name="destination" placeholder="ip:10.0.0.1:443" required onChange={invalidate} /></label>
         <button type="submit" disabled={loading}>{loading ? "Checking…" : "Explain"}</button>
       </form>
       <p>Use <code>ip:address[:port]</code> (bracket IPv6 with a port), <code>service:namespace/name</code>,

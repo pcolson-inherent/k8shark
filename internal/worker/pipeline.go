@@ -62,8 +62,11 @@ type pipeline struct {
 	// Bytes retained by the four maps above and their cap (see budget.go).
 	pendingBytes, pendingBudget int64
 	// While set in the future, new DNS queries only pair with a reply echoing
-	// their question: a refused query may share their transaction ID.
-	dnsStrictUntil time.Time
+	// their question: a refused or evicted query may share their transaction ID.
+	dnsStrictUntil        time.Time
+	dnsUntimedStrictUntil time.Time // wall-clock deadline for eviction by untimestamped queries
+	// Recently expired DNS keys remain ambiguous for one unanswered timeout.
+	dnsExpired map[dnsPairKey]time.Time
 
 	// Live dissectors keep a pairing quarantine even if the bounded pending
 	// map evicts the connection. AF_PACKET directions also suppress TLS retries.
@@ -74,7 +77,7 @@ type pipeline struct {
 	h2Slots chan struct{}
 
 	flowMu sync.Mutex
-	flows  map[connTuple]*flowState // generic L4 flow accounting, keyed by canonical conn
+	flows  map[flowKey]*flowState // generic L4 flow accounting, keyed by canonical conn
 
 	// respPorts maps a RESP (Redis wire protocol) port to the protocol label it
 	// should be emitted under (redis|valkey). Defaults to {6379: redis}.
@@ -121,11 +124,12 @@ func newPipeline(s *sink, node, nodeIP string, log *slog.Logger) *pipeline {
 		seq:            &s.seq,
 		conns:          map[connTuple]*connState{},
 		dns:            map[dnsPairKey]*dnsPending{},
+		dnsExpired:     map[dnsPairKey]time.Time{},
 		mongo:          map[reqKey]*mongoPending{},
 		kafka:          map[reqKey]*kafkaPending{},
 		maxPending:     defaultMaxPending,
 		pendingBudget:  config.DefaultPendingBudgetBytes,
-		flows:          map[connTuple]*flowState{},
+		flows:          map[flowKey]*flowState{},
 		pairingStreams: map[connTuple]*pairingStream{},
 		h2Pairs:        make(map[connTuple]*h2Pair),
 		h2Slots:        make(chan struct{}, h2MaxConnections),
@@ -565,7 +569,7 @@ func (p *pipeline) emitUnpairedRequests(key connTuple, reqs []*pendingReq, reaso
 
 func (p *pipeline) emitUnpairedRequest(pr *pendingReq, reason string, l4 *api.L4Info) {
 	p.emit(&api.Entry{
-		ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: pr.protocol,
+		ID: p.sink.nextEntryID(), Protocol: pr.protocol,
 		Timestamp: requestTimestamp(pr), Node: p.node, NodeIP: p.nodeIP,
 		Source: pr.src, Destination: pr.dst, Request: pr.req, Status: "warning",
 		Pairing: api.PairingUnpairedRequest, PairingReason: reason,
@@ -588,7 +592,7 @@ func (p *pipeline) unpairedResponse(flow responseFlow, resp pendingResp, reason 
 		ts = time.Now()
 	}
 	return &api.Entry{
-		ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: flow.protocol,
+		ID: p.sink.nextEntryID(), Protocol: flow.protocol,
 		Timestamp: ts, Node: p.node, NodeIP: p.nodeIP,
 		Source: flow.client, Destination: flow.server, Response: resp.payload, StatusCode: resp.statusCode, Status: resp.status,
 		Pairing: api.PairingUnpairedResponse, PairingReason: reason, L4: p.snapshotL4(flow.key),
@@ -619,7 +623,7 @@ func (p *pipeline) emitPair(key connTuple, pr *pendingReq, resp pendingResp) {
 
 func (p *pipeline) pairedEntry(key connTuple, pr *pendingReq, resp pendingResp) *api.Entry {
 	entry := &api.Entry{
-		ID:          p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:          p.sink.nextEntryID(),
 		Protocol:    pr.protocol,
 		Timestamp:   requestTimestamp(pr),
 		ElapsedMs:   time.Since(pr.ts).Milliseconds(),
@@ -1235,13 +1239,14 @@ func (p *pipeline) emitWSFrame(src, dst api.Endpoint, opcode byte, payload []byt
 		}
 	}
 	p.emit(&api.Entry{
-		ID:          p.node + "-ws-" + strconv.FormatUint(p.seq.Add(1), 36),
-		Protocol:    api.ProtocolWS,
-		Timestamp:   time.Now(),
-		Node:        p.node,
-		NodeIP:      p.nodeIP,
-		Source:      src,
-		Destination: dst,
+		ID:             p.sink.nextEntryID(),
+		Protocol:       api.ProtocolWS,
+		LatencyUnknown: true,
+		Timestamp:      time.Now(),
+		Node:           p.node,
+		NodeIP:         p.nodeIP,
+		Source:         src,
+		Destination:    dst,
 		Request: api.Payload{
 			WSOpcode:  name,
 			Summary:   summary,
@@ -1306,6 +1311,7 @@ type dnsPending struct {
 	questions       []dnsQuestion
 	src, dst        api.Endpoint
 	ts              time.Time
+	fallbackAge     time.Time // insertion time when the wire timestamp is absent
 	requireQuestion bool
 	charge          int // see pendingReq.charge
 }
@@ -1359,24 +1365,24 @@ func dnsWireQuestions(qs []layers.DNSQuestion) []dnsQuestion {
 // the undecoded DNS message bytes (gopacket Layer.LayerContents()) for the
 // Raw tab — DNS has no bufio.Reader-based capture path like the TCP
 // dissectors, so it's captured directly from the packet layer instead.
-func (p *pipeline) handleDNS(netFlow gopacket.Flow, udp *layers.UDP, dns *layers.DNS, raw []byte) {
+func (p *pipeline) handleDNS(netFlow gopacket.Flow, udp *layers.UDP, dns *layers.DNS, raw []byte, ts time.Time) {
 	srcIP, dstIP := netFlow.Src().String(), netFlow.Dst().String()
 	if !dns.QR {
 		// Query: the sender is the client.
 		p.dnsQuery(
 			api.Endpoint{IP: srcIP, Port: int(udp.SrcPort)},
 			api.Endpoint{IP: dstIP, Port: int(udp.DstPort), Name: "dns"},
-			"udp", dns, raw)
+			"udp", dns, raw, ts)
 		return
 	}
 	// Response: the client is now the destination.
 	p.dnsResponse(
 		api.Endpoint{IP: dstIP, Port: int(udp.DstPort)},
 		api.Endpoint{IP: srcIP, Port: int(udp.SrcPort), Name: "dns"},
-		"udp", dns, raw)
+		"udp", dns, raw, ts)
 }
 
-func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte) {
+func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte, ts time.Time) {
 	key := dnsKey(client, server, transport, dns.ID)
 	detail := &api.DNSDetail{ID: int(dns.ID), Questions: dnsQuestions(dns.Questions), Transport: transport, Truncated: dns.TC}
 	req := api.Payload{DNS: detail, Raw: rawViewFromBytes(raw, p.rawCap), Summary: "DNS query"}
@@ -1384,24 +1390,43 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 		q := detail.Questions[0]
 		req.Question, req.Summary = q.Name, q.Type+"? "+q.Name
 	}
-	pend := &dnsPending{req: req, questions: dnsWireQuestions(dns.Questions), src: client, dst: server, ts: time.Now()}
+	pend := &dnsPending{req: req, questions: dnsWireQuestions(dns.Questions), src: client, dst: server, ts: ts}
 	charge := pendingOverhead + payloadBytes(&req)
+	now := time.Now()
+	age := ts
+	if ts.IsZero() {
+		pend.fallbackAge = now
+		if p.captureOpts.PcapFile == "" {
+			age = now
+		}
+	}
 	p.mu.Lock()
 	previous := p.dns[key]
-	if previous != nil && dnsQuestionsMatch(previous.questions, dns.Questions) {
+	expired := false
+	if previous != nil {
+		// Capture timestamps age timestamped queries; missing timestamps use
+		// the insertion clock, independently of replay capture time.
+		if previous.ts.IsZero() {
+			expired = previous.fallbackAge.Before(now.Add(-unansweredTimeout))
+		} else if !age.IsZero() {
+			expired = previous.ts.Before(age.Add(-unansweredTimeout))
+		}
+	}
+	if previous != nil && !expired && dnsQuestionsMatch(previous.questions, dns.Questions) {
 		p.mu.Unlock()
 		return // retransmission of the same transaction
 	}
-	pend.requireQuestion = previous != nil || pend.ts.Before(p.dnsStrictUntil)
+	pend.requireQuestion = previous != nil || age.Before(p.dnsStrictUntil) ||
+		age.Before(p.dnsExpired[key]) || now.Before(p.dnsUntimedStrictUntil)
 	if previous != nil {
 		delete(p.dns, key)
 		p.releasePendingLocked(&previous.charge)
 	}
 	if !p.reservePendingLocked(charge) {
-		p.dnsStrictUntil = pend.ts.Add(unansweredTimeout)
+		p.extendDNSStrictLocked(age, now)
 		p.mu.Unlock()
 		if previous != nil {
-			p.emitDNSNoReply(previous, "transaction ID reused; no reply observed")
+			p.emitDNSNoReply(previous, dnsReplacedReason(expired))
 		}
 		p.emitDNSQueryOnly(pend, pairingBudget) // not "no-reply": we stop looking
 		return
@@ -1411,20 +1436,56 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 	evicted := evictOverCapLocked(p.dns, p.maxPending, nil)
 	if evicted != nil {
 		p.releasePendingLocked(&evicted.charge)
+		// Count eviction drops the key without the strict window a budget
+		// refusal sets: a late questionless reply for the evicted query could
+		// otherwise pair with a new query reusing its transaction id.
+		p.extendDNSStrictLocked(age, now)
 	}
 	p.mu.Unlock()
 	if previous != nil {
-		p.emitDNSNoReply(previous, "transaction ID reused; no reply observed")
+		p.emitDNSNoReply(previous, dnsReplacedReason(expired))
 	}
 	if evicted != nil {
 		p.emitDNSNoReply(evicted, "pending query evicted; no reply observed")
 	}
 }
 
-func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte) {
+func dnsReplacedReason(expired bool) string {
+	if expired {
+		return "no reply observed"
+	}
+	return "transaction ID reused; no reply observed"
+}
+
+// Keep untimestamped replay evictions on a separate clock so they cannot
+// shorten or extend capture-time ambiguity windows.
+func (p *pipeline) extendDNSStrictLocked(age, now time.Time) {
+	if age.IsZero() {
+		until := now.Add(unansweredTimeout)
+		if until.After(p.dnsUntimedStrictUntil) {
+			p.dnsUntimedStrictUntil = until
+		}
+	} else if until := age.Add(unansweredTimeout); until.After(p.dnsStrictUntil) {
+		p.dnsStrictUntil = until
+	}
+}
+
+func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte, ts time.Time) {
 	key := dnsKey(client, server, transport, dns.ID)
+	now := time.Now()
+	age := ts
+	if age.IsZero() && p.captureOpts.PcapFile == "" {
+		age = now
+	}
 	p.mu.Lock()
 	pend := p.dns[key]
+	var expired *dnsPending
+	if pend != nil && (pend.ts.IsZero() || !age.IsZero()) &&
+		correlationExpired(pend.ts, pend.fallbackAge, age.Add(-unansweredTimeout), now.Add(-unansweredTimeout)) {
+		expired = pend
+		p.expireDNSLocked(key, pend, age, now)
+		pend = nil
+	}
 	reason := pairingNoRequest
 	if pend != nil {
 		switch {
@@ -1440,6 +1501,9 @@ func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dn
 		}
 	}
 	p.mu.Unlock()
+	if expired != nil {
+		p.emitDNSNoReply(expired, "no reply observed")
+	}
 
 	var questions []dnsQuestion
 	if pend != nil {
@@ -1475,9 +1539,9 @@ func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dn
 		summary += " (truncated)"
 	}
 	entry := &api.Entry{
-		ID:          p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:          p.sink.nextEntryID(),
 		Protocol:    api.ProtocolDNS,
-		Timestamp:   time.Now(),
+		Timestamp:   captureTimestamp(ts),
 		Node:        p.node,
 		NodeIP:      p.nodeIP,
 		Source:      client,
@@ -1488,8 +1552,11 @@ func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dn
 	if pend == nil {
 		entry.Pairing, entry.PairingReason = api.PairingUnpairedResponse, reason
 	} else {
-		entry.ElapsedMs = entry.Timestamp.Sub(pend.ts).Milliseconds()
-		entry.Timestamp, entry.Request = pend.ts, pend.req
+		setCaptureLatency(entry, pend.ts, ts)
+		if !pend.ts.IsZero() {
+			entry.Timestamp = pend.ts
+		}
+		entry.Request = pend.req
 	}
 	p.emit(entry)
 }
@@ -1503,8 +1570,8 @@ func (p *pipeline) emitDNSNoReply(pend *dnsPending, reason string) {
 
 func (p *pipeline) emitDNSQueryOnly(pend *dnsPending, reason string) {
 	p.emit(&api.Entry{
-		ID: p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: api.ProtocolDNS,
-		Timestamp: pend.ts, Node: p.node, NodeIP: p.nodeIP,
+		ID: p.sink.nextEntryID(), Protocol: api.ProtocolDNS,
+		Timestamp: captureTimestamp(pend.ts), Node: p.node, NodeIP: p.nodeIP,
 		Source: pend.src, Destination: pend.dst, Request: pend.req, Status: "warning",
 		Pairing: api.PairingUnpairedRequest, PairingReason: reason,
 	})
@@ -1528,10 +1595,16 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 	}
 	srv.Name = "dns"
 
+	wire := tcpHTTPWireReader(r)
+	if wire != nil {
+		r = wire
+	}
+	br := bufio.NewReaderSize(r, httpReadBuffer)
 	marked := false
 	var lenBuf [2]byte
 	for {
-		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		start := wire.frameStart(br)
+		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
 			_, _ = io.Copy(io.Discard, r)
 			return
 		}
@@ -1542,7 +1615,7 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 			return
 		}
 		msg := make([]byte, n)
-		if _, err := io.ReadFull(r, msg); err != nil {
+		if _, err := io.ReadFull(br, msg); err != nil {
 			return // stream ended mid-message
 		}
 		var dns layers.DNS
@@ -1556,10 +1629,10 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 			marked = true
 		}
 		if !dns.QR {
-			p.dnsQuery(cli, srv, "tcp", &dns, msg)
+			p.dnsQuery(cli, srv, "tcp", &dns, msg, start)
 			continue
 		}
-		p.dnsResponse(cli, srv, "tcp", &dns, msg)
+		p.dnsResponse(cli, srv, "tcp", &dns, msg, wire.boundary(br, nil, true))
 	}
 }
 
@@ -1633,18 +1706,101 @@ func sweepStale[K comparable, V any](mu *sync.Mutex, m map[K]V, expired func(V) 
 	}
 }
 
+// expireDNSLocked removes one pending query and protects its key from reuse.
+func (p *pipeline) expireDNSLocked(key dnsPairKey, d *dnsPending, age, now time.Time) {
+	delete(p.dns, key)
+	markerTime := age
+	if p.captureOpts.PcapFile == "" {
+		markerTime = now
+	}
+	if markerTime.IsZero() {
+		p.extendDNSStrictLocked(markerTime, now)
+	} else {
+		until := markerTime.Add(unansweredTimeout)
+		if _, ok := p.dnsExpired[key]; ok || len(p.dnsExpired) < p.maxPending {
+			p.dnsExpired[key] = until
+		} else if until.After(p.dnsStrictUntil) {
+			p.dnsStrictUntil = until
+		}
+	}
+	p.releasePendingLocked(&d.charge)
+}
+
+// sweepDNS records ambiguity while holding the same lock as deletion, so a
+// reused key cannot slip between expiry and the marker. Markers are capped;
+// overflow falls back to the existing global strict interval.
+func (p *pipeline) sweepDNS(now, cutoff, fallbackCutoff time.Time) {
+	p.mu.Lock()
+	for key, until := range p.dnsExpired {
+		if !now.Before(until) {
+			delete(p.dnsExpired, key)
+		}
+	}
+	var stale []dnsPairKey
+	for key, d := range p.dns {
+		if correlationExpired(d.ts, d.fallbackAge, cutoff, fallbackCutoff) {
+			stale = append(stale, key)
+		}
+	}
+	p.mu.Unlock()
+	for i := 0; i < len(stale); i += gcDeleteBatch {
+		end := i + gcDeleteBatch
+		if end > len(stale) {
+			end = len(stale)
+		}
+		var removed []*dnsPending
+		p.mu.Lock()
+		for _, key := range stale[i:end] {
+			if d := p.dns[key]; d != nil && correlationExpired(d.ts, d.fallbackAge, cutoff, fallbackCutoff) {
+				p.expireDNSLocked(key, d, now, time.Now())
+				removed = append(removed, d)
+			}
+		}
+		p.mu.Unlock()
+		for _, d := range removed {
+			p.emitDNSNoReply(d, "no reply observed")
+		}
+	}
+}
+
+// gcCorrelations ages the protocols whose pending timestamps come from packets.
+func (p *pipeline) gcCorrelations(now time.Time, eof bool) {
+	cutoff := now.Add(-unansweredTimeout)
+	fallbackCutoff := cutoff
+	if p.captureOpts.PcapFile != "" {
+		fallbackCutoff = time.Now().Add(-unansweredTimeout)
+	}
+	if eof {
+		sweepStale(&p.mu, p.dns, func(*dnsPending) bool { return true },
+			func(d *dnsPending) {
+				p.releasePending(&d.charge)
+				p.emitDNSNoReply(d, "no reply observed")
+			})
+	} else {
+		p.sweepDNS(now, cutoff, fallbackCutoff)
+	}
+	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool {
+		return eof || correlationExpired(m.ts, m.fallbackAge, cutoff, fallbackCutoff)
+	}, func(m *mongoPending) { p.releasePending(&m.charge) })
+	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool {
+		return eof || correlationExpired(m.ts, m.fallbackAge, cutoff, fallbackCutoff)
+	}, func(m *kafkaPending) { p.releasePending(&m.charge) })
+}
+
+func correlationExpired(wireTime, fallbackAge, cutoff, fallbackCutoff time.Time) bool {
+	if wireTime.IsZero() {
+		return fallbackAge.Before(fallbackCutoff)
+	}
+	return wireTime.Before(cutoff)
+}
+
 // gc drops stale pending state so a lossy capture can't leak memory.
 func (p *pipeline) gc() {
-	cutoff := time.Now().Add(-unansweredTimeout)
-	sweepStale(&p.mu, p.dns, func(d *dnsPending) bool { return d.ts.Before(cutoff) },
-		func(d *dnsPending) {
-			p.releasePending(&d.charge)
-			p.emitDNSNoReply(d, "no reply observed")
-		})
-	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool { return m.ts.Before(cutoff) },
-		func(m *mongoPending) { p.releasePending(&m.charge) })
-	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool { return m.ts.Before(cutoff) },
-		func(m *kafkaPending) { p.releasePending(&m.charge) })
+	now := time.Now()
+	if p.captureOpts.PcapFile == "" {
+		p.gcCorrelations(now, false)
+	}
+	cutoff := now.Add(-unansweredTimeout)
 
 	// Requests are append-ordered: once the oldest expires there is a hole,
 	// so even the newer requests on that connection are no longer pairable.
@@ -1656,7 +1812,7 @@ func (p *pipeline) gc() {
 	// bounded by reqBacklogCap. Live streams therefore only expire past
 	// livePendingTimeout, a backstop against a dissector that stopped reading
 	// responses; the 30s cutoff stays for connections no stream feeds.
-	liveCutoff := time.Now().Add(-livePendingTimeout)
+	liveCutoff := now.Add(-livePendingTimeout)
 	p.mu.Lock()
 	var stale []connTuple
 	for k, cs := range p.conns {
@@ -2221,17 +2377,29 @@ func dnsRecords(rrs []layers.DNSResourceRecord) []api.DNSRecord {
 	out := make([]api.DNSRecord, 0, len(rrs))
 	for _, rr := range rrs {
 		out = append(out, api.DNSRecord{
-			Name: string(rr.Name),
-			Type: rr.Type.String(),
-			TTL:  rr.TTL,
-			Data: dnsRecordData(rr),
+			Name:       string(rr.Name),
+			Type:       rr.Type.String(),
+			TTL:        rr.TTL,
+			TTLPresent: rr.Type != layers.DNSTypeOPT,
+			Data:       dnsRecordData(rr),
 		})
+		if rr.Type == layers.DNSTypeOPT {
+			out[len(out)-1].TTL = 0
+		}
 	}
 	return out
 }
 
 // dnsRecordData renders the rdata of a resource record to a printable string.
 func dnsRecordData(rr layers.DNSResourceRecord) string {
+	switch rr.Type {
+	case layers.DNSTypeMX:
+		return fmt.Sprintf("%d %s", rr.MX.Preference, dnsTarget(rr.MX.Name))
+	case layers.DNSTypeSRV:
+		return fmt.Sprintf("%d %d %d %s", rr.SRV.Priority, rr.SRV.Weight, rr.SRV.Port, dnsTarget(rr.SRV.Name))
+	case layers.DNSTypeSOA:
+		return fmt.Sprintf("%s %s %d %d %d %d %d", dnsTarget(rr.SOA.MName), dnsTarget(rr.SOA.RName), rr.SOA.Serial, rr.SOA.Refresh, rr.SOA.Retry, rr.SOA.Expire, rr.SOA.Minimum)
+	}
 	switch {
 	case rr.IP != nil:
 		return rr.IP.String()
@@ -2242,18 +2410,53 @@ func dnsRecordData(rr layers.DNSResourceRecord) string {
 	case len(rr.PTR) > 0:
 		return string(rr.PTR)
 	case len(rr.TXTs) > 0:
-		parts := make([]string, len(rr.TXTs))
-		for i, t := range rr.TXTs {
-			parts[i] = string(t)
-		}
-		return strings.Join(parts, " ")
-	case rr.SOA.MName != nil:
-		return string(rr.SOA.MName) + " " + string(rr.SOA.RName)
-	case rr.SRV.Name != nil:
-		return string(rr.SRV.Name)
+		return dnsTXTData(rr.TXTs)
 	default:
 		return ""
 	}
+}
+
+// dnsTXTData leaves simple single strings readable. Other values use quoted
+// chunks with byte escapes, preserving boundaries and arbitrary wire bytes.
+func dnsTXTData(chunks [][]byte) string {
+	if len(chunks) == 1 && len(chunks[0]) > 0 {
+		safe := true
+		for _, b := range chunks[0] {
+			if b < 0x20 || b > 0x7e || b == '"' || b == '\\' {
+				safe = false
+				break
+			}
+		}
+		if safe {
+			return string(chunks[0])
+		}
+	}
+	parts := make([]string, len(chunks))
+	for i, chunk := range chunks {
+		var b strings.Builder
+		b.WriteByte('"')
+		for _, c := range chunk {
+			switch {
+			case c == '"' || c == '\\':
+				b.WriteByte('\\')
+				b.WriteByte(c)
+			case c < 0x20 || c > 0x7e:
+				fmt.Fprintf(&b, "\\x%02x", c)
+			default:
+				b.WriteByte(c)
+			}
+		}
+		b.WriteByte('"')
+		parts[i] = b.String()
+	}
+	return strings.Join(parts, " ")
+}
+
+func dnsTarget(name []byte) string {
+	if len(name) == 0 {
+		return "."
+	}
+	return string(name)
 }
 
 func dnsOutcome(dns *layers.DNS, questions []dnsQuestion) (outcome, status string) {

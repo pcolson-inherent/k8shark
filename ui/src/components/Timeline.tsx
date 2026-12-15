@@ -43,7 +43,8 @@ const ns = (value: string): bigint | number => timestampNs(value) ?? NaN;
 // so without the memo the whole histogram was reconciled ~60 times a second
 // for nothing.
 export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }: Props) {
-  const { buckets, bucketSeconds, status, retry } = useTimeline(filter, range);
+  const timeline = useTimeline(filter, range);
+  const { status, retry } = timeline;
   const svgRef = useRef<SVGSVGElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const optionsTrigger = useRef<HTMLButtonElement>(null);
@@ -52,13 +53,19 @@ export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }:
   const optionsId = useId();
   const [showOptions, setShowOptions] = useState(false);
   const [rangePicker, setRangePicker] = useState<{ buckets: TimelineBucket[]; bucketSeconds: number } | null>(null);
-  const [drag, setDrag] = useState<{ start: number; end: number } | null>(null);
+  const [drag, setDrag] = useState<{
+    buckets: TimelineBucket[];
+    bucketSeconds: number;
+    start: number;
+    end: number;
+  } | null>(null);
+  const { buckets, bucketSeconds } = drag ?? timeline;
   const [hover, setHover] = useState<Tooltip | null>(null);
 
   const [showCoverage, setShowCoverage] = useState(false);
   const firstBucket = buckets[0]?.start;
   const tooLong = coverageWindowTooLong(range);
-  const coverageSince = range?.since ?? firstBucket ?? (status === "loading" ? undefined : `${DEFAULT_LIVE_MINUTES}m`);
+  const coverageSince = range?.since ?? timeline.buckets[0]?.start ?? (status === "loading" ? undefined : `${DEFAULT_LIVE_MINUTES}m`);
   const coverage = useTimelineCoverage(showCoverage && !tooLong ? coverageSince : undefined, range?.until);
   const plot = firstBucket ? {
     since: firstBucket,
@@ -78,7 +85,7 @@ export const Timeline = memo(function Timeline({ filter, range, onRangeSelect }:
   const onMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
     if (buckets.length === 0) return;
     const i = indexAt(e.clientX);
-    setDrag({ start: i, end: i });
+    setDrag({ buckets, bucketSeconds, start: i, end: i });
   };
   const onMouseMoveSvg = (e: React.MouseEvent<SVGSVGElement>) => {
     if (!drag) return;

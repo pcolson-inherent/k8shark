@@ -47,6 +47,9 @@ func compactEntry(e *api.Entry) *api.Entry {
 		HTTPStreamRevision: e.HTTPStreamRevision,
 		Pairing:            e.Pairing,
 		PairingReason:      e.PairingReason,
+		OneWay:             e.OneWay,
+		DirectionalRaw:     e.DirectionalRaw,
+		ICMPv4:             e.ICMPv4,
 		TraceID:            e.TraceID,
 		AppSec:             e.AppSec,
 		Crossings:          e.Crossings,
@@ -190,10 +193,6 @@ func (s *store) recentRows(limit int, match func(*api.Entry) bool) []cachedRow {
 }
 
 // The leading counts let a paused dashboard tally new captures without parsing rows.
-func assembleRowBatch(rows [][]byte, captures int) []byte {
-	return spliceBatch(rowBatchPrefix(len(rows), captures), rows)
-}
-
 func rowBatchPrefix(count, captures int) string {
 	prefix := `{"type":"entryBatch","count":` + strconv.Itoa(count)
 	if captures != count {

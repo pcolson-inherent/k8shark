@@ -1,9 +1,22 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { effectiveFilter, incidentParams, readIncidentQuery, readRange, setRangeParams } from "./query";
+import { effectiveFilter, incidentParams, precedingRange, readIncidentQuery, readRange, setRangeParams } from "./query";
 import { useHub } from "./useHub";
 
 const range = { since: "2026-01-01T10:00:00.000Z", until: "2026-01-01T10:05:00.000Z" };
+
+it("keeps nanosecond incident bounds and computes the exact preceding window", () => {
+  const narrow = { since: "2026-01-01T10:00:00.000100Z", until: "2026-01-01T10:00:00.000900Z" };
+  const scope = { base: "", chips: [], range: narrow };
+  expect(readIncidentQuery(new URLSearchParams(incidentParams(scope).toString()))).toEqual(scope);
+  expect(precedingRange(narrow)).toEqual({ since: "2026-01-01T09:59:59.9993Z", until: narrow.since });
+  expect(precedingRange({ since: "1970-01-01T00:00:00.000000001Z", until: "1970-01-01T00:00:00.000000003Z" }))
+    .toEqual({ since: "1969-12-31T23:59:59.999999999Z", until: "1970-01-01T00:00:00.000000001Z" });
+  expect(readRange(new URLSearchParams({ since: narrow.since, until: narrow.since }))).toBeNull();
+  expect(readRange(new URLSearchParams({ since: narrow.until, until: narrow.since }))).toBeNull();
+  expect(readRange(new URLSearchParams({ since: "2026-01-01T11:00:00.000100+01:00", until: narrow.until })))
+    .toEqual({ since: "2026-01-01T10:00:00.0001Z", until: narrow.until });
+});
 
 afterEach(() => vi.unstubAllGlobals());
 

@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,9 +37,9 @@ const (
 	correctionBurst = 256
 )
 
-// pendingResolve is the catch-up record of one buffered entry with a bare
-// endpoint IP. It names the entry instead of pointing at it, so the registry
-// never keeps an entry alive after the ring dropped it.
+// pendingResolve is the catch-up record of one buffered entry with incomplete
+// endpoint identity. It identifies the entry without holding a pointer, so the
+// registry never keeps an entry alive after the ring drops it.
 type pendingResolve struct {
 	id    string
 	seq   int64
@@ -80,13 +79,14 @@ type resolver struct {
 	// cross-core cacheline ping-pong between concurrent worker connections.
 	byIP atomic.Pointer[map[string]ref]
 
+	// services is the last complete Service list, owned by the refresh loop.
+	services map[string]ref
+
 	// pmu guards pending, and nothing else: catch-up bookkeeping must never
 	// contend with the hot enrich() path (which now reads byIP lock-free).
 	pmu sync.Mutex
-	// pending is the catch-up registry, oldest first: entries whose endpoint IP
-	// wasn't known at ingest, so a later refresh can name them once the resolver
-	// learns the mapping (e.g. a pod listed after the entry was captured). See
-	// trackPending / retryPending.
+	// pending is the catch-up registry, oldest first: entries whose endpoints
+	// lacked identity fields at ingest and can be enriched by a later refresh.
 	pending []pendingResolve
 
 	// onResolved, when non-nil, is told that an endpoint IP of the buffered
@@ -98,13 +98,10 @@ type resolver struct {
 	// now is the clock behind pendingResolve.since; nil means time.Now.
 	now func() time.Time
 
-	// refreshFailures counts refresh() cycles that gave up without updating
-	// byIP (a failed/partial API call — see refresh), exposed via /metrics so
-	// a broken RBAC binding shows up as a rising counter instead of silently
-	// stale enrichment.
+	// refreshFailures counts cycles with at least one failed inventory list.
 	refreshFailures atomic.Int64
 
-	// resolvedLate counts endpoints the catch-up re-resolved after their
+	// resolvedLate counts entries the catch-up re-resolved after their
 	// pod/service became known post-ingest (see retryPending).
 	resolvedLate atomic.Int64
 
@@ -151,8 +148,7 @@ func newResolver(log *slog.Logger) *resolver {
 
 func (r *resolver) enabled() bool { return r.client != nil }
 
-// failures returns the count of refresh cycles that gave up without updating
-// byIP, since process start.
+// failures returns the count of failed or partial refresh cycles since start.
 func (r *resolver) failures() int64 { return r.refreshFailures.Load() }
 
 // lateResolved returns how many buffered entries the catch-up registry has
@@ -189,25 +185,25 @@ func (r *resolver) run(ctx context.Context) {
 	}
 }
 
-// refresh rebuilds byIP from a pods list plus a services list. On a failed or
-// empty refresh it keeps the previous map rather than blanking enrichment.
-//
-// This is a full periodic re-list, not an incremental watch. The ROADMAP (HUB-6)
-// also floats moving to the streaming watch API (?watch=true&resourceVersion=N)
-// for near-zero resolution latency; that is deliberately deferred here as a much
-// larger change (streaming event decode, bookmark/resourceVersion tracking,
-// 410-Gone resync, and a watch goroutine per resource kind) that would not be a
-// safe single-file edit. The periodic list stays as the map's source of truth;
-// the catch-up registry (retryPending) closes the narrower gap the watch was
-// meant to help — entries already buffered when their pod was still unknown.
+// refresh rebuilds the IP snapshot from complete lists. A failed Pod list
+// leaves the snapshot in place. A failed Service list reuses the last complete
+// Service inventory so fresh Pod mappings can still be published.
 func (r *resolver) refresh(ctx context.Context) {
-	m := r.listPods(ctx, r.listReplicaSetOwners(ctx))
+	owners := r.listReplicaSetOwners(ctx)
+	m := r.listPods(ctx, owners)
 	if m == nil {
 		r.refreshFailures.Add(1)
-		return // request failed; keep the previous map
+		return
 	}
-	// Services fill ClusterIP gaps; pods win on any overlap (disjoint in practice).
-	for ip, rf := range r.listServices(ctx) {
+	services := r.listServices(ctx)
+	if owners == nil || services == nil {
+		r.refreshFailures.Add(1)
+	}
+	if services != nil {
+		r.services = services
+	}
+	// Services fill ClusterIP gaps; pods win on any overlap.
+	for ip, rf := range r.services {
 		if _, ok := m[ip]; !ok {
 			m[ip] = rf
 		}
@@ -230,19 +226,19 @@ func (r *resolver) get(ctx context.Context, path, accept string, out any) bool {
 }
 
 func (r *resolver) getJSON(ctx context.Context, path, accept string, out any) (int, error) {
-	return r.getBody(ctx, path, accept, r.token, func(body io.Reader) error {
+	token, err := serviceAccountToken(r.tokenFile, r.token)
+	if err != nil {
+		return 0, err
+	}
+	return r.getBody(ctx, path, accept, token, func(body io.Reader) error {
 		return json.NewDecoder(body).Decode(out)
 	})
 }
 
 func (r *resolver) getScopeJSON(ctx context.Context, path string, out any) (int, error) {
-	token := r.token
-	if r.tokenFile != "" {
-		data, err := os.ReadFile(r.tokenFile)
-		if err != nil {
-			return 0, err
-		}
-		token = string(data)
+	token, err := serviceAccountToken(r.tokenFile, r.token)
+	if err != nil {
+		return 0, err
 	}
 	return r.getBody(ctx, path, "", token, func(body io.Reader) error {
 		const limit = 32 << 20
@@ -256,6 +252,19 @@ func (r *resolver) getScopeJSON(ctx context.Context, path string, out any) (int,
 		}
 		return nil
 	})
+}
+
+// serviceAccountToken reads the current projected token on each request. A
+// configured but unreadable file must not fall back to a stale token.
+func serviceAccountToken(path, fallback string) (string, error) {
+	if path == "" {
+		return fallback, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
 }
 
 // getBody calls read only for a successful response and closes the body afterward.
@@ -357,9 +366,8 @@ func listSelected[T any](ctx context.Context, r *resolver, path, accept, selecto
 }
 
 // listReplicaSetOwners maps "namespace/replicaset-name" to the owning
-// Deployment's name, so pods resolve to the stable Deployment rather than a
-// hash-suffixed ReplicaSet. Best effort: on failure workloadOf falls back to
-// stripping the pod-template hash off the ReplicaSet name.
+// Deployment name for ReplicaSets with a Deployment owner. A pod whose
+// ReplicaSet has no known Deployment uses its direct owner name.
 func (r *resolver) listReplicaSetOwners(ctx context.Context) map[string]string {
 	type rs struct {
 		Metadata objMeta `json:"metadata"`
@@ -387,11 +395,6 @@ func workloadOf(meta objMeta, rsOwners map[string]string) string {
 		case "ReplicaSet":
 			if d, ok := rsOwners[meta.Namespace+"/"+o.Name]; ok {
 				return d
-			}
-			// ReplicaSet names are "<deployment>-<pod-template-hash>"; stripping
-			// the last segment recovers the Deployment when the RS list failed.
-			if i := strings.LastIndexByte(o.Name, '-'); i > 0 {
-				return o.Name[:i]
 			}
 			return o.Name
 		case "StatefulSet", "DaemonSet", "Job":
@@ -508,16 +511,12 @@ func (r *resolver) enrichEndpoint(ep *api.Endpoint) {
 	}
 }
 
-// endpointUnresolved reports whether ep carries an IP the resolver could still
-// put a name to (an IP is set but no name was filled). External IPs also match —
-// they simply never become resolvable, and the attempts cap ages them out of
-// the registry.
+// endpointUnresolved reports whether Kubernetes can still fill identity fields.
 func endpointUnresolved(ep *api.Endpoint) bool {
-	return ep.IP != "" && ep.Name == ""
+	return ep.IP != "" && (ep.Name == "" || ep.Namespace == "" || ep.Workload == "")
 }
 
-// unresolvedIPs returns the source and destination IPs of e that still have no
-// name, "" for a side that needs nothing.
+// unresolvedIPs returns IPs for endpoints with missing identity fields.
 func unresolvedIPs(e *api.Entry) (ips [2]string) {
 	if endpointUnresolved(&e.Source) {
 		ips[0] = e.Source.IP
@@ -535,8 +534,8 @@ func (r *resolver) clock() time.Time {
 	return time.Now()
 }
 
-// trackPending records e in the catch-up registry when it still has a bare
-// endpoint IP. Called once per entry, after store.add assigned its Seq.
+// trackPending records e when an endpoint still has missing identity fields.
+// It runs once per entry after store.add assigns its Seq.
 func (r *resolver) trackPending(e *api.Entry) {
 	// Checked *before* taking pmu, which is the only exclusive lock this adds to
 	// the ingest path: in a cluster with working enrichment the overwhelming
@@ -561,7 +560,7 @@ func capPending(p []pendingResolve) []pendingResolve {
 }
 
 // retryPending checks every tracked IP against the freshly rebuilt byIP map and
-// returns how many entries gained a name this cycle. Records are dropped once
+// returns how many entries could be enriched this cycle. Records are dropped once
 // nothing is left to resolve, once the ring no longer holds the entry, or after
 // maxPendingAge.
 func (r *resolver) retryPending() int {
@@ -574,10 +573,12 @@ func (r *resolver) retryPending() int {
 		return 0
 	}
 
-	now := r.clock()
 	resolved := 0
 	keep := make([]pendingResolve, 0, len(pending))
 	for _, p := range pending {
+		if r.clock().Sub(p.since) >= maxPendingAge {
+			continue
+		}
 		if r.retained != nil && !r.retained(p.id, p.seq) {
 			continue
 		}
@@ -597,7 +598,7 @@ func (r *resolver) retryPending() int {
 				}
 			}
 		}
-		if p.ips != [2]string{} && now.Sub(p.since) < maxPendingAge {
+		if p.ips != [2]string{} {
 			keep = append(keep, p)
 		}
 	}

@@ -97,10 +97,10 @@ func TestCompactEntryClassifiesEveryField(t *testing.T) {
 	}
 	assertProjection(t, *full, *row,
 		[]string{"ID", "Protocol", "Timestamp", "ElapsedMs", "Node", "Source", "Destination", "Status",
-			"StatusCode", "Pairing", "PairingReason", "Seq", "Rev", "TraceID", "AppSec", "Crossings", "IngressAmbiguous",
+			"StatusCode", "Pairing", "PairingReason", "OneWay", "DirectionalRaw", "ICMPv4", "Seq", "Rev", "TraceID", "AppSec", "Crossings", "IngressAmbiguous",
 			"HTTPStreamRevision", "LatencyUnknown"},
 		[]string{"Request", "Response", "Policy", "Compact", "HTTP2"},
-		[]string{"NodeIP", "L4", "HTTPStreamFinal", "CaptureEpoch"})
+		[]string{"NodeIP", "L4", "HTTPStreamFinal", "CaptureEpoch", "HubCaptureGeneration"})
 	payloadKept := []string{"Summary", "Size", "Method", "Path", "Host", "StatusCode", "Question", "Answer",
 		"Command", "Query", "RowCount", "Exchange", "RoutingKey", "Queue", "Class", "Packets", "Bytes", "Flags",
 		"WSOpcode", "ContentType", "Truncated"}
@@ -213,6 +213,9 @@ func TestFrontViewNegotiation(t *testing.T) {
 	}
 	env, data = readBatch(t, compact)
 	assertRow(t, env.Entries[0])
+	if !strings.Contains(data, `"replaySeqs":[`) {
+		t.Fatalf("compact replay missing sequence metadata: %s", data)
+	}
 	if !strings.HasPrefix(data, `{"type":"entryBatch","count":1,`) {
 		t.Fatalf("compact frame must lead with its count: %s", data)
 	}
@@ -225,7 +228,10 @@ func TestFrontViewNegotiation(t *testing.T) {
 	noMatch.Request.Body = "{}"
 	s.ingest(noMatch)
 
-	env, _ = readBatch(t, compact)
+	env, data = readBatch(t, compact)
+	if !strings.Contains(data, `"maxCaptureSeq":`) {
+		t.Fatalf("compact live batch missing sequence metadata: %s", data)
+	}
 	if len(env.Entries) != 1 || env.Count != 1 || env.Entries[0].ID != "live" {
 		t.Fatalf("compact live batch = %+v", env.Entries)
 	}
@@ -302,6 +308,19 @@ func TestCompactRowsAreCachedAndShared(t *testing.T) {
 	}
 	if replay := s.store.recentRows(10, nil); len(replay) != 1 || &replay[0].b[0] != &cached[0] {
 		t.Error("replay did not reuse the cached row")
+	}
+}
+
+func TestCompactReplayCountsOnlyOriginalCaptures(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	e := bodyEntry("corrected")
+	s.ingest(e)
+	s.applyAppSecVerdict(e, &api.AppSecVerdict{Action: "ban"})
+	c := registerFront(t, s, "", true)
+	s.replayHistory(c, nil)
+	frame := string(<-c.send)
+	if !strings.Contains(frame, `"captures":0,"replaySeqs":[]`) {
+		t.Fatalf("correction replay counted as a capture: %s", frame)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -148,6 +149,10 @@ type Server struct {
 	workers     map[string]*workerEntry
 	workerConns map[string]chan []byte
 
+	// wmu also protects upgraded workers before hello and gates shutdown.
+	workerSockets map[*websocket.Conn]chan struct{}
+	workersClosed bool
+
 	coverage observationHistory
 
 	broadcastDropped int64 // entries dropped during live fan-out (atomic)
@@ -165,10 +170,14 @@ type Server struct {
 
 	resolver *resolver // k8s IP -> pod/service name enrichment (no-op off-cluster)
 
-	exporter  *exporter // optional EXT-4 export sink (nil when unconfigured)
-	appSec    *appSecMirror
-	appSecErr error
-	capture   *captureManager
+	// httpFinalMu keeps snapshot consumption and history completion together
+	// so a duplicate final cannot correct history ahead of the export owner.
+	httpFinalMu sync.Mutex
+	httpExports pendingHTTPExports
+	exporter    *exporter // optional EXT-4 export sink (nil when unconfigured)
+	appSec      *appSecMirror
+	appSecErr   error
+	capture     *captureManager
 	// hubble streams Cilium policy verdicts (nil unless --hubble-relay);
 	// policies counts them per policy for /api/policies.
 	hubble    *hubbleClient
@@ -325,20 +334,21 @@ func New(log *slog.Logger, opts Options) *Server {
 		size = config.EntryBufferSize
 	}
 	s := &Server{
-		store:        newStore(size, opts.BufferBytes),
-		startedAt:    time.Now().UTC(),
-		log:          log,
-		apiToken:     opts.APIToken,
-		workerToken:  opts.WorkerToken,
-		adminToken:   opts.AdminToken,
-		allowOrigins: opts.AllowedOrigins,
-		tlsCert:      opts.TLSCert,
-		tlsKey:       opts.TLSKey,
-		frontClients: map[*frontClient]struct{}{},
-		workers:      map[string]*workerEntry{},
-		workerConns:  map[string]chan []byte{},
-		resolver:     newResolver(log),
-		uiDir:        opts.UIDir,
+		store:         newStore(size, opts.BufferBytes),
+		startedAt:     time.Now().UTC(),
+		log:           log,
+		apiToken:      opts.APIToken,
+		workerToken:   opts.WorkerToken,
+		adminToken:    opts.AdminToken,
+		allowOrigins:  opts.AllowedOrigins,
+		tlsCert:       opts.TLSCert,
+		tlsKey:        opts.TLSKey,
+		frontClients:  map[*frontClient]struct{}{},
+		workers:       map[string]*workerEntry{},
+		workerConns:   map[string]chan []byte{},
+		workerSockets: make(map[*websocket.Conn]chan struct{}),
+		resolver:      newResolver(log),
+		uiDir:         opts.UIDir,
 		// EnableCompression is deliberately left off. permessage-deflate was
 		// evaluated and rejected on measurement, not on principle — recorded
 		// here so it doesn't get re-litigated every time someone notices the
@@ -498,6 +508,17 @@ func (s *Server) trackViewers(h http.Handler) http.Handler {
 // Run serves until ctx is cancelled (e.g. SIGINT/SIGTERM), then drains
 // in-flight requests via a bounded graceful shutdown.
 func (s *Server) Run(ctx context.Context, addr string) error {
+	return s.run(ctx, addr, func(srv *http.Server) error {
+		if s.tlsCert != "" && s.tlsKey != "" {
+			return srv.ListenAndServeTLS(s.tlsCert, s.tlsKey)
+		}
+		return srv.ListenAndServe()
+	})
+}
+
+func (s *Server) run(ctx context.Context, addr string, serve func(*http.Server) error) error {
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	if s.exporter != nil {
 		if err := validateExportWebhook(s.exporter.webhookURL); err != nil {
 			return err
@@ -535,8 +556,10 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 	if s.capture != nil {
 		go s.captureLoop(ctx)
 	}
+	exportCtx, cancelExport := context.WithCancel(context.Background())
+	defer cancelExport()
 	if s.exporter != nil {
-		go s.exporter.run(ctx)
+		go s.exporter.run(exportCtx)
 	}
 	if s.hubble != nil {
 		go s.hubble.run(ctx)
@@ -554,12 +577,7 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		var err error
-		if useTLS {
-			err = srv.ListenAndServeTLS(s.tlsCert, s.tlsKey)
-		} else {
-			err = srv.ListenAndServe()
-		}
+		err := serve(srv)
 		if err != nil && err != http.ErrServerClosed {
 			errCh <- err
 			return
@@ -567,28 +585,55 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 		errCh <- nil
 	}()
 
+	var serveErr error
 	select {
-	case err := <-errCh:
-		return err
+	case serveErr = <-errCh:
 	case <-ctx.Done():
-		s.log.Info("hub shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		err := srv.Shutdown(shutdownCtx)
-		s.stopExporter()
-		return err
+	}
+	cancelRun()
+	s.log.Info("hub shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), exportShutdownTimeout)
+	defer cancel()
+	httpDone := make(chan error, 1)
+	go func() { httpDone <- srv.Shutdown(shutdownCtx) }()
+
+	s.stopWorkers(shutdownCtx)
+	s.stopExporter(shutdownCtx, cancelExport)
+	return errors.Join(serveErr, <-httpDone)
+}
+
+// stopWorkers closes every upgraded socket, including connections awaiting
+// hello. Closing the socket interrupts both the reader and the command writer.
+func (s *Server) stopWorkers(ctx context.Context) {
+	s.wmu.Lock()
+	s.workersClosed = true
+	sockets := maps.Clone(s.workerSockets)
+	s.wmu.Unlock()
+
+	for conn := range sockets {
+		_ = conn.Close()
+	}
+	for _, done := range sockets {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			s.log.Warn("worker cleanup did not finish before shutdown deadline")
+			return
+		}
 	}
 }
 
-// stopExporter waits for the export drain goroutine to flush and exit after ctx
-// cancellation, bounded so a wedged sink can't hold shutdown open indefinitely.
-func (s *Server) stopExporter() {
+// Seal after worker cleanup so entries from already accepted frames can drain.
+func (s *Server) stopExporter(ctx context.Context, cancelIO context.CancelFunc) {
 	if s.exporter == nil {
 		return
 	}
+	s.exporter.seal()
 	select {
 	case <-s.exporter.done:
-	case <-time.After(exportShutdownTimeout):
+	case <-ctx.Done():
+		cancelIO()
+		s.exporter.abort()
 		s.log.Warn("export drain did not finish before shutdown deadline")
 	}
 }
@@ -666,11 +711,19 @@ func (we *workerEntry) lastSeenTime() time.Time {
 // Shared by the MsgEntry and MsgEntryBatch branches so a batched entry can
 // never take a different path from an unbatched one.
 func (s *Server) ingest(e *api.Entry) {
+	s.ingestScoped(e, "")
+}
+
+func (s *Server) ingestScoped(e *api.Entry, generation string) {
 	e.AppSec, e.Rev, e.HTTPStreamRevision = nil, 0, false // only the hub sets verdicts and revisions
 	e.Compact = false
+	e.HubCaptureGeneration = generation
 	s.resolver.enrichEndpoints(e)
 	s.isolation.annotate(e)
 	raw := s.store.add(e)
+	if s.exporter != nil && e.HTTPResponseOpen() {
+		s.httpExports.add(e, raw)
+	}
 	s.broadcast(e, raw)
 	// Tracked only after the original is queued, so no correction can precede it.
 	if s.resolver.enabled() {
@@ -691,27 +744,59 @@ func (s *Server) completeHTTPStream(final *api.Entry) {
 	default:
 		return
 	}
-	old := s.store.get(final.ID)
-	if old == nil {
+	s.httpFinalMu.Lock()
+	defer s.httpFinalMu.Unlock()
+	if !s.scope.accepts(final.HubCaptureGeneration) {
 		return
 	}
-	updated, raw, err := s.correct(final.ID, old.Seq, func(e *api.Entry) bool {
-		if !e.HTTPResponseOpen() || e.Node != final.Node ||
-			!e.Timestamp.Equal(final.Timestamp) || e.StatusCode != final.StatusCode {
-			return false
-		}
+	key := httpExportIdentity(final)
+	pending := s.httpExports.take(key)
+	apply := func(e *api.Entry) {
 		e.Response, e.ElapsedMs = final.Response, final.ElapsedMs
 		e.HTTPStreamRevision = true
-		return true
-	})
-	if err != nil {
-		s.log.Error("cache HTTP stream completion", "err", err)
+	}
+
+	old := s.store.get(final.ID)
+	if old != nil && (pending.seq == 0 || old.Seq == pending.seq) {
+		updated, raw, err := s.correct(final.ID, old.Seq, func(e *api.Entry) bool {
+			if !e.HTTPResponseOpen() || httpExportIdentity(e) != key {
+				return false
+			}
+			apply(e)
+			return true
+		})
+		if err != nil {
+			s.log.Error("cache HTTP stream completion", "err", err)
+		}
+		if updated != nil {
+			s.store.facets.observeHTTPBodyState(updated.Response.HTTP.BodyState)
+			if pending.raw != nil {
+				s.exporter.export(raw)
+			}
+			s.appSec.enqueue(updated)
+			return
+		}
+	}
+	if pending.raw == nil {
 		return
 	}
-	if updated != nil {
-		s.store.facets.observeHTTPBodyState(updated.Response.HTTP.BodyState)
-		s.exporter.export(raw)
-		s.appSec.enqueue(updated)
+
+	// When history cannot be corrected, complete the original capture
+	// snapshot without inserting it into history.
+	var captured api.Entry
+	err := json.Unmarshal(pending.raw, &captured)
+	if err == nil {
+		apply(&captured)
+		captured.Rev++
+		var raw []byte
+		raw, err = json.Marshal(&captured)
+		if err == nil {
+			s.exporter.export(raw)
+		}
+	}
+	if err != nil {
+		s.httpExports.dropped.Add(1)
+		s.log.Error("encode HTTP stream export", "err", err)
 	}
 }
 
@@ -770,26 +855,36 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("worker upgrade failed", "err", err)
 		return
 	}
-	defer conn.Close()
+	socketDone := make(chan struct{})
+	s.wmu.Lock()
+	if s.workersClosed {
+		s.wmu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	s.workerSockets[conn] = socketDone
+	atomic.AddInt32(&s.workerCount, 1)
+	s.wmu.Unlock()
 	conn.SetReadLimit(workerReadLimit)
 
-	atomic.AddInt32(&s.workerCount, 1)
-	defer atomic.AddInt32(&s.workerCount, -1)
-
-	// send carries commands (pause/resume) down to this worker; workerWriter
-	// drains it concurrently with the read loop below so a command can go
-	// out at any time without waiting on (or blocking) message reads.
+	// send carries commands (pause/resume) down to this worker.
 	send := make(chan []byte, 8)
 	done := make(chan struct{})
-	go s.workerWriter(conn, send, done)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		s.workerWriter(conn, send, done)
+	}()
 
 	node := ""
 	// row is this connection's registry row, resolved once at hello so the
 	// per-entry bookkeeping below is two atomic stores rather than a map
-	// lookup under a global mutex. nil until hello arrives (a pre-hello
-	// connection isn't tracked at all — see workerRowLocked).
+	// lookup under a global mutex. nil until hello arrives.
 	var row *workerEntry
 	defer func() {
+		close(done)
+		_ = conn.Close()
+		<-writerDone
 		s.wmu.Lock()
 		// A reconnect may already own the channel and registry status.
 		if row != nil && s.workerConns[node] == send {
@@ -797,13 +892,18 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			row.info.Connected = false
 			s.coverage.workerConnection(node, time.Now(), coverageDisconnected)
 		}
+		atomic.AddInt32(&s.workerCount, -1)
+		delete(s.workerSockets, conn)
+		close(socketDone)
 		s.wmu.Unlock()
-		close(done)
 	}()
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			s.log.Debug("worker disconnected", "node", node, "err", err)
+			return
+		}
+		if r.Context().Err() != nil {
 			return
 		}
 		var env api.Envelope
@@ -828,6 +928,8 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			row.info.Version = version
 			row.info.Connected = true
 			row.info.CaptureLive = false // wait for this connection's first report
+			row.info.CaptureTLS = false
+			row.info.CapturePaused = false
 			row.info.ConnectedAt = now
 			row.info.LastSeen = now
 			s.workerConns[node] = send
@@ -836,7 +938,7 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 		case api.MsgEntry:
 			if env.Entry != nil && s.scope.accepts(env.CaptureGeneration) {
 				env.Entry.Node = node
-				s.ingest(env.Entry)
+				s.ingestScoped(env.Entry, s.ingestGeneration(env.CaptureGeneration))
 				recordWorkerEntries(row, 1)
 			}
 		case api.MsgEntryBatch:
@@ -848,19 +950,21 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			// coalesces what was already queued (see sink.assembleBatch). The
 			// per-connection bookkeeping is hoisted out of the loop: it is the
 			// whole batch's worth of work reported once, not per entry.
+			generation := s.ingestGeneration(env.CaptureGeneration)
 			n := 0
 			for _, e := range env.Entries {
 				if e == nil {
 					continue
 				}
 				e.Node = node
-				s.ingest(e)
+				s.ingestScoped(e, generation)
 				n++
 			}
 			recordWorkerEntries(row, n)
 			for _, e := range env.HTTPUpdates {
 				if e != nil {
 					e.Node = node
+					e.HubCaptureGeneration = generation
 					s.completeHTTPStream(e)
 				}
 			}
@@ -966,13 +1070,17 @@ func (s *Server) handleWorkerCapture(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Node   string `json:"node"`
-		Paused bool   `json:"paused"`
+		Paused *bool  `json:"paused"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
-	sent := s.sendWorkerCommand(req.Node, api.WorkerCommand{Paused: req.Paused})
+	if req.Paused == nil {
+		http.Error(w, "paused must be a boolean", http.StatusBadRequest)
+		return
+	}
+	sent := s.sendWorkerCommand(req.Node, api.WorkerCommand{Paused: *req.Paused})
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]int{"sent": sent})
 }
@@ -998,7 +1106,7 @@ func (s *Server) handleCaptureSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// Keep a structured state even when the ServiceAccount/API is broken so
 		// the UI can explain why its session controls cannot act.
-		writeJSONStatus(w, CaptureSession{Target: s.scope.preview(), Enabled: true, State: "stopped", Error: err.Error(), DefaultDuration: s.capture.defaultDuration.String(), MaxDuration: s.capture.maxDuration.String()}, http.StatusServiceUnavailable)
+		writeJSONStatus(w, CaptureSession{Target: s.scope.preview(), Enabled: true, State: "unavailable", Error: err.Error(), DefaultDuration: s.capture.defaultDuration.String(), MaxDuration: s.capture.maxDuration.String()}, http.StatusServiceUnavailable)
 		return
 	}
 	session.Target = s.scope.preview()
@@ -1015,16 +1123,16 @@ func (s *Server) handleCaptureStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Duration string `json:"duration"`
+		Duration *string `json:"duration"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil && err != io.EOF {
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
-	var duration time.Duration
+	duration := s.capture.defaultDuration
 	var err error
-	if req.Duration != "" {
-		duration, err = time.ParseDuration(req.Duration)
+	if req.Duration != nil {
+		duration, err = time.ParseDuration(*req.Duration)
 	}
 	if err != nil {
 		http.Error(w, "invalid duration", http.StatusBadRequest)
@@ -1137,6 +1245,13 @@ func (s *Server) gcWorkers() {
 	s.wmu.Unlock()
 }
 
+// registeredWorkerCount counts the current command recipients, one per node.
+func (s *Server) registeredWorkerCount() int {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return len(s.workerConns)
+}
+
 // workerSnapshot copies the registry, sorted by node name.
 func (s *Server) workerSnapshot() []workerInfo {
 	s.wmu.Lock()
@@ -1157,11 +1272,8 @@ type frontClient struct {
 	mu   sync.RWMutex
 	pred Predicate
 	// filterKey identifies pred for the purpose of sharing one assembled
-	// batch frame between clients (see flushBroadcast). It is derived from the
-	// filter *source*, never from the Predicate value: CompileFilter("")
-	// returns a non-nil always-true closure, so "no filter" can't be detected
-	// with a nil check, and two closures compiled from the same source are
-	// never comparable as values.
+	// batch frame between clients (see flushBroadcast). Closures cannot be
+	// compared, so the key is derived from the filter source.
 	//
 	// The empty string is reserved for "unknown" — a frontClient built without
 	// going through handleFront/frontReader, i.e. a test — and is never
@@ -1188,6 +1300,14 @@ func filterKeySource(filter string) string { return "f:" + filter }
 // those clients pool only with each other.
 const filterKeyReject = "!reject"
 
+// compileFrontFilter lets an empty filter use the store's bounded replay path.
+func compileFrontFilter(source string) (Predicate, error) {
+	if strings.TrimSpace(source) == "" {
+		return nil, nil
+	}
+	return CompileFilter(source)
+}
+
 func (s *Server) handleFront(w http.ResponseWriter, r *http.Request) {
 	const maxFrontClients = 64
 	if s.frontSlots.Add(1) > maxFrontClients {
@@ -1213,7 +1333,7 @@ func (s *Server) handleFront(w http.ResponseWriter, r *http.Request) {
 		return conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 	})
 
-	pred, filterErr := CompileFilter(r.URL.Query().Get("filter"))
+	pred, filterErr := compileFrontFilter(r.URL.Query().Get("filter"))
 	if filterErr != nil {
 		// A bad ?filter= must not fall back to nil (which matches everything and
 		// replays the whole firehose); match nothing until the client sends a
@@ -1306,7 +1426,7 @@ func (s *Server) frontReader(ctx context.Context, c *frontClient) {
 				}
 			}
 			nextFilter = time.Now().Add(250 * time.Millisecond)
-			pred, err := CompileFilter(env.Filter)
+			pred, err := compileFrontFilter(env.Filter)
 			if err != nil {
 				if b, merr := json.Marshal(api.Envelope{Type: api.MsgFilterError, Error: err.Error()}); merr == nil {
 					c.trySend(b)
@@ -1355,10 +1475,12 @@ func (s *Server) replayHistory(c *frontClient, pred Predicate) {
 		start := max(0, end-replayBatchSize)
 		raws := make([][]byte, 0, end-start)
 		captures := 0
+		replaySeqs := make([]int64, 0, end-start)
 		for i := end - 1; i >= start; i-- {
 			if c.compact {
 				raws = append(raws, rows[i].b)
 				if rows[i].e.Rev == 0 {
+					replaySeqs = append(replaySeqs, rows[i].e.Seq)
 					captures++
 				}
 			} else {
@@ -1367,7 +1489,8 @@ func (s *Server) replayHistory(c *frontClient, pred Predicate) {
 		}
 		prefix := fullBatchPrefix
 		if c.compact {
-			prefix = rowBatchPrefix(len(raws), captures)
+			seqs, _ := json.Marshal(replaySeqs)
+			prefix = strings.TrimSuffix(rowBatchPrefix(len(raws), captures), `"entries":[`) + `"replaySeqs":` + string(seqs) + `,"entries":[`
 		}
 		size := batchWireSize(prefix, raws)
 		if !c.reserve(size) || !c.sendReserved(spliceBatchSized(prefix, raws, size)) {
@@ -1650,6 +1773,7 @@ func (s *Server) flushBroadcast() {
 		raws = raws[:0]
 		var removed map[int64]api.EntryRef
 		captures := 0
+		var maxCaptureSeq int64
 		if g.compact && rows == nil {
 			rows = make([][]byte, len(batch))
 		}
@@ -1678,6 +1802,7 @@ func (s *Server) flushBroadcast() {
 				raws = append(raws, b)
 				if g.compact && p.entry.Rev == 0 {
 					captures++
+					maxCaptureSeq = max(maxCaptureSeq, p.entry.Seq)
 				}
 			}
 		}
@@ -1686,7 +1811,8 @@ func (s *Server) flushBroadcast() {
 		}
 		var frame []byte
 		if g.compact {
-			frame = assembleRowBatch(raws, captures)
+			prefix := strings.TrimSuffix(rowBatchPrefix(len(raws), captures), `"entries":[`) + `"maxCaptureSeq":` + strconv.FormatInt(maxCaptureSeq, 10) + `,"entries":[`
+			frame = spliceBatch(prefix, raws)
 		} else {
 			frame = assembleBatch(raws)
 		}
@@ -1747,7 +1873,7 @@ func (s *Server) statsLoop(ctx context.Context) {
 // statsSnapshot returns the store's aggregate stats plus hub-level counters
 // the store doesn't own (broadcastDropped is tracked on Server, see broadcast).
 func (s *Server) statsSnapshot() api.Stats {
-	st := s.store.stats(int(atomic.LoadInt32(&s.workerCount)))
+	st := s.store.stats(s.registeredWorkerCount())
 	st.HubStartedAt = &s.startedAt
 	st.BroadcastDropped = atomic.LoadInt64(&s.broadcastDropped)
 	return st
@@ -1821,12 +1947,17 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Preserve the bounded store path when there is no history predicate.
+	q := r.URL.Query()
+	if strings.TrimSpace(q.Get("filter")) == "" && q.Get("since") == "" && q.Get("until") == "" {
+		pred = nil
+	}
 	// before_seq is the robust pagination anchor (see recentBeforeSeq): unlike
 	// before (an entry ID that must still be present in the ring to locate
 	// the starting point), it keeps working once the anchoring entry itself
 	// has aged out, since it's a plain numeric comparison. Preferred over
 	// before when both are given.
-	if beforeSeq := r.URL.Query().Get("before_seq"); beforeSeq != "" {
+	if beforeSeq := q.Get("before_seq"); beforeSeq != "" {
 		n, err := strconv.ParseInt(beforeSeq, 10, 64)
 		if err != nil {
 			http.Error(w, "invalid before_seq: "+err.Error(), http.StatusBadRequest)
@@ -1835,7 +1966,7 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 		writeJSONArray(w, s.store.recentBeforeSeqRaw(n, limit, pred))
 		return
 	}
-	if before := r.URL.Query().Get("before"); before != "" {
+	if before := q.Get("before"); before != "" {
 		writeJSONArray(w, s.store.recentBeforeRaw(before, limit, pred))
 		return
 	}
@@ -2196,7 +2327,7 @@ func (s *Server) handleWorkers(w http.ResponseWriter, r *http.Request) {
 // handleMetrics emits the hub's self-metrics in Prometheus text exposition
 // format, hand-rolled to avoid a client_golang dependency (stdlib only).
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	st := s.store.stats(int(atomic.LoadInt32(&s.workerCount)))
+	st := s.store.stats(s.registeredWorkerCount())
 	s.mu.RLock()
 	frontClients := len(s.frontClients)
 	s.mu.RUnlock()
@@ -2218,7 +2349,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"Entries dropped during live fan-out.", strconv.FormatInt(dropped, 10))
 	if s.exporter != nil {
 		metric("k8shark_hub_export_dropped_total", "counter",
-			"Entries/batches dropped by the export sink (full buffer or failed delivery).",
+			"Entries dropped by export due to backpressure, shutdown or delivery failure.",
 			strconv.FormatUint(s.exporter.drops(), 10))
 		if s.exporter.filePath != "" {
 			disabled := "0"
@@ -2228,6 +2359,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			metric("k8shark_hub_export_file_disabled", "gauge",
 				"Whether an error disabled the configured file export backend.", disabled)
 		}
+	}
+	if s.exporter != nil {
+		metric("k8shark_hub_http_stream_export_dropped_total", "counter",
+			"HTTP streams lost to pending export capacity or snapshot encoding errors.",
+			strconv.FormatUint(s.httpExports.dropped.Load(), 10))
 	}
 	s.appSec.writeMetrics(&b)
 	metric("k8shark_hub_entries_per_sec", "gauge",
@@ -2242,7 +2378,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	metric("k8shark_hub_buffer_bytes", "gauge", "Serialized JSON bytes currently retained (not process RSS).", strconv.FormatInt(used, 10))
 	metric("k8shark_hub_buffer_bytes_budget", "gauge", "Serialized JSON byte retention budget (not process RSS).", strconv.FormatInt(budget, 10))
 	metric("k8shark_hub_k8s_enrich_failures_total", "counter",
-		"Failed k8s enrichment refresh cycles (e.g. broken RBAC).", strconv.FormatInt(s.resolver.failures(), 10))
+		"Failed or partial k8s enrichment refresh cycles (e.g. broken RBAC).", strconv.FormatInt(s.resolver.failures(), 10))
 	if s.isolation != nil {
 		s.isolation.writeMetrics(&b)
 	}

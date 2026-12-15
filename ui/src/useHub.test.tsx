@@ -155,6 +155,104 @@ describe("useHub", () => {
     expect(latest?.entries.map((e) => e.id)).toEqual(["e1"]);
   });
 
+  it.each(["visible", "hidden"] as const)("drops pending %s batches at pause and accepts later arrivals", (visibility) => {
+    const ws = FakeWebSocket.instances[0];
+    act(() => ws.emit({ type: "entry", entry: fakeEntry("stable") }));
+    act(() => rafCallbacks[0](0));
+    setVisibility(visibility);
+    act(() => ws.emit({ type: "entryBatch", entries: [fakeEntry("pending"), { ...fakeEntry("stable"), rev: 1 }] }));
+    const pendingFrame = rafCallbacks[1];
+    act(() => latest?.setPaused(true));
+    act(() => {
+      if (pendingFrame) pendingFrame(0);
+      vi.advanceTimersByTime(1000);
+    });
+    expect(latest?.entries.map((e) => e.id)).toEqual(["stable"]);
+    expect(latest?.pausedCount).toBe(1);
+    act(() => latest?.setPaused(false));
+    setVisibility("visible");
+    act(() => ws.emit({ type: "entry", entry: fakeEntry("new") }));
+    act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    expect(latest?.entries.map((e) => e.id)).toEqual(["new", "stable"]);
+  });
+
+  it.each(["visible", "hidden"] as const)("counts only new buffered captures after clear and reconnect in %s mode", (visibility) => {
+    const stats: Stats = { hubStartedAt: "2026-01-01T10:00:00Z", totalEntries: 3, entriesPerSec: 0,
+      workers: 1, byProtocol: {}, byStatus: {}, broadcastDropped: 0 };
+    const row = (seq: number, rev = 0) => ({ ...fakeEntry(`row-${seq}`), seq, rev });
+    const first = FakeWebSocket.instances[0];
+    act(() => { first.onopen?.(); first.emit({ type: "stats", stats }); first.emit({ type: "entryBatch", entries: [row(1), row(2)] }); });
+    act(() => rafCallbacks[0](0));
+    act(() => latest?.clear());
+    act(() => first.emit({ type: "entry", entry: row(3) }));
+    act(() => rafCallbacks[1](0));
+    act(() => first.onclose?.());
+    act(() => vi.advanceTimersByTime(2_000));
+    const reconnect = FakeWebSocket.instances[1];
+    setVisibility(visibility);
+    act(() => {
+      reconnect.onopen?.();
+      reconnect.emit({ type: "stats", stats });
+      reconnect.emit({ type: "entryBatch", replaySeqs: [1, 3, 4], entries: [row(1), row(2, 1), row(3), row(3, 1), row(4), row(4)] });
+    });
+    act(() => latest?.setPaused(true));
+    act(() => { vi.advanceTimersByTime(1000); rafCallbacks[rafCallbacks.length - 1]?.(0); });
+    expect(latest?.entries.map((entry) => entry.seq)).toEqual([3]);
+    expect(latest?.pausedCount).toBe(1);
+  });
+
+  it.each(["visible", "hidden"] as const)("counts out-of-order live captures once before pause in %s mode", (visibility) => {
+    const ws = FakeWebSocket.instances[0];
+    const row = (seq: number, rev = 0) => ({ ...fakeEntry(`row-${seq}`), seq, rev });
+    setVisibility(visibility);
+    act(() => ws.emit({ type: "entryBatch", entries: [row(3), row(2), row(2), row(2, 1)] }));
+    act(() => latest?.setPaused(true));
+    expect(latest?.pausedCount).toBe(2);
+    expect(latest?.entries).toEqual([]);
+  });
+
+  it("marks truncation only when a merged row or staging buffer is dropped", () => {
+    const ws = FakeWebSocket.instances[0];
+    const rows = Array.from({ length: MAX_ENTRIES }, (_, i) => ({ ...fakeEntry(`row-${i}`), seq: i + 1 }));
+    const flush = () => act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    act(() => ws.emit({ type: "entryBatch", entries: rows }));
+    flush();
+    expect(latest?.truncated).toBe(false);
+    act(() => ws.emit({ type: "entryBatch", entries: [rows[0], { ...rows[1], rev: 1 }] }));
+    flush();
+    expect(latest?.truncated).toBe(false);
+    act(() => ws.emit({ type: "entry", entry: { ...fakeEntry("new"), seq: MAX_ENTRIES + 1 } }));
+    flush();
+    expect(latest?.truncated).toBe(true);
+  });
+
+  it("uses the preceding queued flush when deciding whether rows were truncated", () => {
+    const ws = FakeWebSocket.instances[0];
+    const rows = Array.from({ length: MAX_ENTRIES }, (_, i) => ({ ...fakeEntry(`queued-${i}`), seq: i + 1 }));
+    act(() => {
+      ws.emit({ type: "entryBatch", entries: rows });
+      rafCallbacks[rafCallbacks.length - 1](0);
+      ws.emit({ type: "entry", entry: { ...fakeEntry("overflow"), seq: MAX_ENTRIES + 1 } });
+      rafCallbacks[rafCallbacks.length - 1](0);
+    });
+    expect(latest?.entries).toHaveLength(MAX_ENTRIES);
+    expect(latest?.truncated).toBe(true);
+  });
+
+  it("does not replay a pending batch after clear or a filter change", () => {
+    const ws = FakeWebSocket.instances[0];
+    act(() => ws.emit({ type: "entry", entry: fakeEntry("cleared") }));
+    const stale = rafCallbacks[0];
+    act(() => latest?.clear());
+    act(() => stale(0));
+    expect(latest?.entries).toEqual([]);
+    act(() => ws.emit({ type: "entry", entry: fakeEntry("old-filter") }));
+    const oldFilter = rafCallbacks[1];
+    act(() => root.render(<Harness filter="protocol == dns" />));
+    act(() => oldFilter(0));
+    expect(latest?.entries).toEqual([]);
+  });
+
   it("preserves live state on a browser reconnect and replaces it on a confirmed hub restart", () => {
     const firstStart = "2026-01-01T10:00:00Z";
     const stats = (hubStartedAt: string, totalEntries: number): Stats => ({
@@ -256,6 +354,71 @@ describe("useHub", () => {
     });
     flush();
     expect(latest?.entries).toEqual([corrected]);
+  });
+
+  it("keeps ordinary replay behind Clear while accepting new and legacy rows", () => {
+    const ws = FakeWebSocket.instances[0];
+    const row = (id: string, seq?: number, rev?: number) => ({ ...fakeEntry(id), seq, rev });
+    act(() => ws.emit({ type: "entryBatch", entries: [row("old", 1), row("corrected", 2)] }));
+    act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    act(() => latest?.clear());
+    act(() => ws.emit({ type: "entryBatch", entries: [row("old", 1), row("corrected", 2, 1), row("new", 3), row("legacy")] }));
+    act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    expect(latest?.entries.map((e) => e.id)).toEqual(["legacy", "new"]);
+  });
+
+  it("counts overlapping compact replays only once while paused", () => {
+    const ws = FakeWebSocket.instances[0];
+    act(() => ws.emit({ type: "entry", entry: { ...fakeEntry("seen"), seq: 10 } }));
+    act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    act(() => latest?.setPaused(true));
+    const frame = (seqs: number[]) => ws.onmessage?.({ data: `{"type":"entryBatch","count":${seqs.length},"replaySeqs":[${seqs}],"entries":[]}` });
+    act(() => { frame([9, 10, 11]); frame([9, 10, 11, 12]); });
+    expect(latest?.pausedCount).toBe(2);
+    act(() => ws.onmessage?.({ data: '{"type":"entryBatch","count":1,"captures":0,"replaySeqs":[],"entries":[]}' }));
+    expect(latest?.pausedCount).toBe(2);
+    act(() => ws.onmessage?.({ data: '{"type":"entryBatch","count":1,"maxCaptureSeq":13,"entries":[]}' }));
+    act(() => frame([10, 11, 12, 13]));
+    expect(latest?.pausedCount).toBe(3);
+  });
+
+  it("does not append a stale history row after a retraction", async () => {
+    let resolvePage!: (value: { ok: boolean; json: () => Promise<Entry[]> }) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve) => { resolvePage = resolve; })));
+    const ws = FakeWebSocket.instances[0];
+    const row = (id: string, seq: number, rev = 0) => ({ ...fakeEntry(id), seq, rev });
+    act(() => ws.emit({ type: "entry", entry: row("anchor", 10) }));
+    act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    act(() => latest?.loadOlder());
+    act(() => ws.emit({ type: "entryBatch", retracted: [{ id: "old", seq: 1, rev: 2 }] }));
+    await act(async () => { resolvePage({ ok: true, json: async () => [row("old", 1, 1), row("old", 1, 3), row("other", 2)] }); });
+    expect(latest?.entries.map((e) => e.id)).toEqual(["anchor", "old", "other"]);
+  });
+
+  it("records paused retractions for history including IDs with brackets", async () => {
+    let resolvePage!: (value: { ok: boolean; json: () => Promise<Entry[]> }) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve) => { resolvePage = resolve; })));
+    const ws = FakeWebSocket.instances[0];
+    const row = (id: string, seq: number, rev = 0) => ({ ...fakeEntry(id), seq, rev });
+    act(() => ws.emit({ type: "entry", entry: row("anchor", 10) }));
+    act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    act(() => latest?.loadOlder());
+    act(() => latest?.setPaused(true));
+    act(() => ws.onmessage?.({ data: JSON.stringify({ type: "entryBatch", count: 0, maxCaptureSeq: 0, entries: [], removedIds: ["old]id"], retracted: [{ id: "old]id", seq: 1, rev: 2 }] }) }));
+    await act(async () => { resolvePage({ ok: true, json: async () => [row("old]id", 1, 1), row("other", 2)] }); });
+    expect(latest?.entries.map((e) => e.id)).toEqual(["anchor", "other"]);
+  });
+
+  it("discards history when its scope changes before the response", async () => {
+    let resolvePage!: (value: { ok: boolean; json: () => Promise<Entry[]> }) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve) => { resolvePage = resolve; })));
+    const ws = FakeWebSocket.instances[0];
+    act(() => ws.emit({ type: "entry", entry: { ...fakeEntry("anchor"), seq: 10 } }));
+    act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    act(() => latest?.loadOlder());
+    act(() => root.render(<Harness filter="protocol == http" />));
+    await act(async () => { resolvePage({ ok: true, json: async () => [{ ...fakeEntry("stale"), seq: 1 }] }); });
+    expect(latest?.entries.some((entry) => entry.id === "stale")).toBe(false);
   });
 
   it("reconnects with the current filter when the subscription changes during backoff", () => {

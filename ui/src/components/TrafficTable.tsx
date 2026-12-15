@@ -2,6 +2,7 @@ import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } fr
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { isTypingTarget } from "../dom";
+import { hasMeasuredLatency } from "../entryLatency";
 import type { Entry } from "../types";
 import { PROTO_COLORS, UNKNOWN_PROTO_COLOR } from "../constants";
 import "./traffic-detail.css";
@@ -156,7 +157,7 @@ function cellContent(key: string, e: Entry): ReactNode {
     case "destination":
       return endpoint(e.dst);
     case "latency":
-      return e.latencyUnknown || e.pairing || e.response.http?.bodyState === "open" ? "—" : `${e.elapsedMs}ms`;
+      return hasMeasuredLatency(e) ? `${e.elapsedMs}ms` : "—";
     case "time":
       return time(e.timestamp);
     case "node":
@@ -174,6 +175,8 @@ interface Props {
   entries: Entry[];
   selectedId: string | null;
   onSelect: (e: Entry, keepListFocus?: boolean) => void;
+  onRowPress?: () => void;
+  onRowPressCancel?: () => void;
   onLoadOlder: () => void;
   loadingOlder: boolean;
   noMoreHistory: boolean;
@@ -190,6 +193,8 @@ export const TrafficTable = memo(function TrafficTable({
   entries,
   selectedId,
   onSelect,
+  onRowPress,
+  onRowPressCancel,
   onLoadOlder,
   loadingOlder,
   noMoreHistory,
@@ -226,6 +231,7 @@ export const TrafficTable = memo(function TrafficTable({
   };
 
   const onHeaderClick = (key: SortKey) => {
+    if (!sort) setFrozenBase(entries);
     setSort((prev) => {
       if (!prev || prev.key !== key) return { key, dir: "asc" };
       if (prev.dir === "asc") return { key, dir: "desc" };
@@ -265,7 +271,15 @@ export const TrafficTable = memo(function TrafficTable({
   const sortedFrozen = useMemo(() => {
     if (!sort || !frozenBase) return null;
     const copy = frozenBase.slice();
-    copy.sort((a, b) => compareEntries(a, b, sort.key) * (sort.dir === "asc" ? 1 : -1));
+    copy.sort((a, b) => {
+      if (sort.key === "latency") {
+        const aMeasured = hasMeasuredLatency(a);
+        const bMeasured = hasMeasuredLatency(b);
+        if (aMeasured !== bMeasured) return aMeasured ? -1 : 1;
+        if (!aMeasured) return 0;
+      }
+      return compareEntries(a, b, sort.key) * (sort.dir === "asc" ? 1 : -1);
+    });
     return copy;
   }, [sort, frozenBase]);
 
@@ -436,6 +450,7 @@ export const TrafficTable = memo(function TrafficTable({
 
   const scrollToTop = () => {
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    pendingRowsRef.current = 0;
     setNewCount(0);
   };
 
@@ -493,7 +508,10 @@ export const TrafficTable = memo(function TrafficTable({
           }
         }}
         onScroll={(e) => {
-          if (e.currentTarget.scrollTop <= 0) setNewCount(0);
+          if (e.currentTarget.scrollTop <= 0) {
+            pendingRowsRef.current = 0;
+            setNewCount(0);
+          }
           if (ignoreNextScrollRef.current) {
             ignoreNextScrollRef.current = false;
           } else {
@@ -543,6 +561,8 @@ export const TrafficTable = memo(function TrafficTable({
                   columns={columns}
                   selected={e.id === selectedId}
                   onSelect={onSelect}
+                  onRowPress={onRowPress}
+                  onRowPressCancel={onRowPressCancel}
                   pinned={pinnedIds.has(e.id)}
                   onTogglePin={onTogglePin}
                   onCompare={pinnedIds.size === 2 && pinnedIds.has(e.id) ? compareFromRow : undefined}
@@ -562,7 +582,10 @@ export const TrafficTable = memo(function TrafficTable({
                   ) : (
                     <>
                       {olderError && <span className="older-error" role="alert">Request failed. {olderError}</span>}
-                      <button type="button" className="chip" onClick={onLoadOlder} disabled={loadingOlder}>
+                      <button type="button" className="chip" onClick={() => {
+                        setSort(null);
+                        onLoadOlder();
+                      }} disabled={loadingOlder}>
                         {loadingOlder ? "loading…" : olderError ? "Retry loading older" : "load older"}
                       </button>
                     </>
@@ -673,6 +696,8 @@ const Row = memo(function Row({
   columns,
   selected,
   onSelect,
+  onRowPress,
+  onRowPressCancel,
   pinned,
   onTogglePin,
   onCompare,
@@ -681,10 +706,15 @@ const Row = memo(function Row({
   columns: ColumnDef[];
   selected: boolean;
   onSelect: (e: Entry) => void;
+  onRowPress?: () => void;
+  onRowPressCancel?: () => void;
   pinned: boolean;
   onTogglePin: (e: Entry) => void;
   onCompare?: (id: string) => void;
 }) {
+  const pressed = useRef(false);
+  const cancelGesture = useRef<(() => void) | null>(null);
+  useEffect(() => () => cancelGesture.current?.(), []);
   return (
     <tr
       className={`row ${selected ? "sel" : ""} st-${e.status || "na"}`}
@@ -692,7 +722,38 @@ const Row = memo(function Row({
       tabIndex={0}
       data-entry-id={e.id}
       aria-keyshortcuts={onCompare ? "C" : undefined}
-      onClick={() => onSelect(e)}
+      onPointerDown={(ev) => {
+        if (ev.pointerType !== "mouse" || ev.button !== 0 || (ev.target as HTMLElement).closest(".col-pin")) return;
+        cancelGesture.current?.();
+        pressed.current = true;
+        onRowPress?.();
+        const row = ev.currentTarget;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = () => {
+          window.removeEventListener("pointerup", finish);
+          window.removeEventListener("pointercancel", finish);
+          window.removeEventListener("blur", cancel);
+          if (timer !== undefined) clearTimeout(timer);
+          cancelGesture.current = null;
+        };
+        const cancel = () => {
+          cleanup();
+          if (pressed.current) {
+            pressed.current = false;
+            onRowPressCancel?.();
+          }
+        };
+        const finish = (up: PointerEvent) => {
+          if (up.pointerId !== ev.pointerId) return;
+          if (up.type === "pointercancel" || !row.contains(up.target as Node)) cancel();
+          else timer = setTimeout(cancel, 0);
+        };
+        cancelGesture.current = cancel;
+        window.addEventListener("pointerup", finish);
+        window.addEventListener("pointercancel", finish);
+        window.addEventListener("blur", cancel);
+      }}
+      onClick={() => { pressed.current = false; cancelGesture.current?.(); onSelect(e); }}
       onKeyDown={(ev) => {
         if (ev.target !== ev.currentTarget) return;
         if (onCompare && ev.key.toLowerCase() === "c" && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {

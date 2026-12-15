@@ -90,6 +90,17 @@ it("uses explicit equal fixed windows and supports editing the baseline", async 
   await screen.findByText("shop/checkout");
 });
 
+it("requests an exact preceding window for a sub-millisecond incident", async () => {
+  const params = stubDiff();
+  const narrow = { since: "2026-01-01T10:00:00.000100Z", until: "2026-01-01T10:00:00.000900Z" };
+  render(<TrafficDiffView filter="" range={narrow} onPivot={vi.fn()} />);
+  await screen.findByText("shop/checkout");
+  expect(params().get("baselineSince")).toBe("2026-01-01T09:59:59.9993Z");
+  expect(params().get("baselineUntil")).toBe(narrow.since);
+  expect(params().get("currentSince")).toBe(narrow.since);
+  expect(params().get("currentUntil")).toBe(narrow.until);
+});
+
 it("advances the Live current window on each poll when the baseline is custom", async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(current.until));
@@ -189,4 +200,24 @@ it.each(["Fixed", "Live"])("pivots %s comparison routes into List and switches t
   await checkList(windows.current);
   fireEvent.click(screen.getByRole("button", { name: `Remove filter ${clause}` }));
   expect(screen.queryByRole("button", { name: "Switch to baseline window" })).not.toBeInTheDocument();
+});
+
+it("shows a measured zero and hides unavailable latency even when both windows are covered", async () => {
+  const group = fixture.groups[0];
+  stubDiff({
+    ...fixture,
+    coverage: { baseline: "full", current: "full" },
+    groups: [{
+      ...group,
+      baseline: { ...group.baseline, p50: 0, p95: 0, latencySamples: 1 },
+      current: { ...group.current, p50: 0, p95: 0, latencySamples: 0 },
+      delta: { ...group.delta, p50: 0, p95: 0, latencySamples: -1 },
+      latencyDeltaUnavailable: true,
+    }],
+  });
+  render(<TrafficDiffView filter="" range={current} onPivot={vi.fn()} />);
+  const row = (await screen.findByRole("rowheader", { name: group.key })).closest("tr")!;
+  expect(within(row).getAllByRole("cell").map((cell) => cell.textContent)).toEqual([
+    "8", "12", "+4", "25%", "50%", "+25 pp", "0 ms", "—", "—", "Seen in both",
+  ]);
 });

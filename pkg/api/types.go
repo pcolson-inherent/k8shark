@@ -3,7 +3,10 @@
 // with its response) captured on the wire.
 package api
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Protocol identifies the L7 protocol of an Entry.
 type Protocol string
@@ -168,6 +171,11 @@ type TLSInfo struct {
 // every consumer must read Data first and fall back to parsing Hex. See
 // pcapPayloadBytes (internal/hub/pcap.go) and payloadBytes (ui/src/pcap.ts) for
 // the two decoders that implement that order.
+//
+// HTTP, Redis, Valkey, PostgreSQL, MySQL, MongoDB, Kafka and AMQP share a
+// directional connection prefix across entries. It can contain earlier messages
+// or read-ahead from later ones. PCAP exporters use the selected message's
+// body or summary for these protocols (issues #177 and #219).
 type RawView struct {
 	Data      []byte `json:"data,omitempty"`  // captured bytes, base64-encoded on the wire
 	Hex       string `json:"hex,omitempty"`   // legacy pre-rendered "0000  48 54 54 50 ...  HTTP..." block
@@ -225,10 +233,44 @@ type DNSQuestion struct {
 
 // DNSRecord is one resource record (answer/authority/additional).
 type DNSRecord struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-	TTL  uint32 `json:"ttl,omitempty"`
-	Data string `json:"data"` // rendered rdata (IP, target, TXT, ...)
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	TTL        uint32 `json:"ttl,omitempty"` // cache TTL in seconds
+	Data       string `json:"data"`          // rendered rdata (IP, target, TXT, ...)
+	TTLPresent bool   `json:"-"`             // distinguishes an observed zero TTL from an absent TTL
+}
+
+// MarshalJSON retains legacy omission of zero TTLs unless explicitly observed.
+func (r DNSRecord) MarshalJSON() ([]byte, error) {
+	var ttl *uint32
+	if r.TTLPresent || r.TTL != 0 {
+		ttl = &r.TTL
+	}
+	return json.Marshal(struct {
+		Name string  `json:"name"`
+		Type string  `json:"type"`
+		TTL  *uint32 `json:"ttl,omitempty"`
+		Data string  `json:"data"`
+	}{Name: r.Name, Type: r.Type, TTL: ttl, Data: r.Data})
+}
+
+// UnmarshalJSON remembers whether a cache TTL was present on the wire.
+func (r *DNSRecord) UnmarshalJSON(data []byte) error {
+	type record DNSRecord
+	var decoded struct {
+		*record
+		TTL *uint32 `json:"ttl"`
+	}
+	decoded.record = (*record)(r)
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	r.TTL = 0
+	r.TTLPresent = decoded.TTL != nil
+	if decoded.TTL != nil {
+		r.TTL = *decoded.TTL
+	}
+	return nil
 }
 
 // DNSDetail is the fully decoded DNS message.
@@ -378,6 +420,14 @@ const (
 	PairingUnpairedResponse = "unpaired-response"
 )
 
+// ICMPv4Info identifies the observed ICMP packet, including zero-valued types.
+type ICMPv4Info struct {
+	Type uint8  `json:"type"`
+	Code uint8  `json:"code"`
+	ID   uint16 `json:"id"`
+	Seq  uint16 `json:"seq"`
+}
+
 // Entry is a single captured L7 interaction. It is the atomic unit streamed
 // from worker -> hub -> front.
 type Entry struct {
@@ -390,6 +440,8 @@ type Entry struct {
 	LatencyUnknown bool `json:"latencyUnknown,omitempty"`
 	// CaptureEpoch is worker-local metadata for validating queued entries.
 	CaptureEpoch uint64 `json:"-"`
+	// HubCaptureGeneration is hub-local metadata for matching HTTP completions.
+	HubCaptureGeneration string `json:"-"`
 	// HTTPStreamFinal is worker queue metadata, sent in Envelope.HTTPUpdates.
 	HTTPStreamFinal bool `json:"-"`
 	// HTTPStreamRevision is assigned by the hub when an open response ends.
@@ -409,6 +461,10 @@ type Entry struct {
 	// Pairing marks a one-sided observation for which no latency was measured.
 	Pairing       string `json:"pairing,omitempty"`
 	PairingReason string `json:"pairingReason,omitempty"`
+	OneWay        bool   `json:"oneWay,omitempty"`
+	// DirectionalRaw marks generic flow samples assigned to their observed sender.
+	DirectionalRaw bool        `json:"directionalRaw,omitempty"`
+	ICMPv4         *ICMPv4Info `json:"icmpv4,omitempty"`
 	// L4 is connection-level L2/L3/L4 metadata for TCP/UDP entries (nil for
 	// entries captured mid-connection or without header context).
 	L4 *L4Info `json:"l4,omitempty"`
@@ -449,7 +505,13 @@ func (e *Entry) HTTPResponseOpen() bool {
 
 // HasLatency reports whether ElapsedMs represents a complete timing observation.
 func (e *Entry) HasLatency() bool {
-	return !e.LatencyUnknown && e.Pairing == "" && !e.HTTPResponseOpen()
+	switch e.Protocol {
+	case ProtocolAMQP, ProtocolWS, ProtocolICMP, ProtocolCilium:
+		// Older standalone entries do not carry LatencyUnknown.
+		return false
+	}
+	return !e.LatencyUnknown && e.Pairing == "" && !e.HTTPResponseOpen() &&
+		!(e.Protocol == ProtocolMemcached && e.Request.Memcached != nil && e.Request.Memcached.Outcome == "noreply")
 }
 
 // AppSecVerdict is a detection-only annotation, not an applied remediation.

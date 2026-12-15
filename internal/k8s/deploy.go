@@ -152,17 +152,6 @@ func Uninstall(ctx context.Context, log *slog.Logger, release, namespace string,
 	return run(ctx, log, "kubectl", "delete", "namespace", namespace, "--ignore-not-found")
 }
 
-// PortForward starts `kubectl port-forward` for a service. The returned command
-// is already started; call Wait or Process.Kill to stop it.
-func PortForward(ctx context.Context, namespace, svc string, local, remote int) (*exec.Cmd, error) {
-	cmd := exec.CommandContext(ctx, "kubectl", "port-forward",
-		"--namespace", namespace,
-		"svc/"+svc, fmt.Sprintf("%d:%d", local, remote))
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	return cmd, cmd.Start()
-}
-
 // Logs streams logs from a component (by app.kubernetes.io/name label).
 func Logs(ctx context.Context, namespace, component string, follow bool) error {
 	args := []string{"logs", "--namespace", namespace,

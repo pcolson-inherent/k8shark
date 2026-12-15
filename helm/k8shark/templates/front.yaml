@@ -98,19 +98,19 @@ spec:
             {{- end }}
           ports:
             - name: http
-              containerPort: {{ .Values.front.port }}
+              containerPort: 80
           readinessProbe:
             httpGet:
               path: /
               httpHeaders: [{ name: Host, value: localhost }]
-              port: {{ .Values.front.port }}
+              port: 80
             initialDelaySeconds: 2
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /
               httpHeaders: [{ name: Host, value: localhost }]
-              port: {{ .Values.front.port }}
+              port: 80
             initialDelaySeconds: 10
             periodSeconds: 10
           # nginx:1.27-alpine writes to /var/cache/nginx, /var/run and /tmp, so
@@ -149,4 +149,4 @@ spec:
   ports:
     - name: http
       port: {{ .Values.front.port }}
-      targetPort: {{ .Values.front.port }}
+      targetPort: 80

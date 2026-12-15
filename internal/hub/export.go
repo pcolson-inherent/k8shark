@@ -28,6 +28,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -37,6 +38,8 @@ const (
 	// drain goroutine. Large enough to ride out a slow-webhook blip; past it,
 	// export drops rather than blocking capture.
 	exportBufferSize = 4096
+	// defaultExportBufferBytes covers cached JSON and the encoded webhook body.
+	defaultExportBufferBytes int64 = 32 << 20
 	// defaultExportFileMaxBytes is the JSONL rotation threshold when unset.
 	defaultExportFileMaxBytes int64 = 100 << 20 // 100 MiB
 	// exportFileRotations bounds retained rotated files: <path>.1 … <path>.N.
@@ -69,6 +72,8 @@ type ExportOptions struct {
 	File string
 	// FileMaxBytes overrides the rotation threshold (0 = default).
 	FileMaxBytes int64
+	// BufferBytes bounds retained payload bytes (0 = default).
+	BufferBytes int64
 	// Webhook, when set, POSTs batches of entries (a JSON array) to this URL.
 	Webhook string
 	// WebhookInterval overrides the partial-batch flush interval (0 = default).
@@ -84,8 +89,17 @@ type exporter struct {
 	// ch carries each entry's cached JSON (the store's immutable bytes) to the
 	// drain goroutine. Buffered so export never blocks ingestion.
 	ch      chan []byte
-	dropped atomic.Uint64 // entries/batches lost to a full buffer or failed delivery
+	dropped atomic.Uint64 // entries lost to backpressure, shutdown or failed delivery
 	done    chan struct{} // closed when run returns (shutdown flush barrier)
+
+	// mu serializes admission, reservations and closing the handoff. No sink
+	// work runs under it. A reservation follows each entry until delivery.
+	mu          sync.Mutex
+	bufferBytes int64
+	reserved    int64
+	outstanding int
+	sealed      bool
+	aborted     bool
 
 	// file backend; only fileDisabled can change while metrics read it.
 	filePath     string
@@ -122,16 +136,19 @@ func validateExportWebhook(rawURL string) error {
 }
 
 // newExporter builds an exporter, or returns nil when no backend is configured
-// (so the whole feature is a no-op cost on an unconfigured hub — export, drops
-// and stopExporter are all nil-safe).
+// (export and drops are nil-safe).
 func newExporter(log *slog.Logger, opts ExportOptions) *exporter {
 	if opts.File == "" && opts.Webhook == "" {
 		return nil
 	}
 	e := &exporter{
-		log:  log,
-		ch:   make(chan []byte, exportBufferSize),
-		done: make(chan struct{}),
+		log:         log,
+		ch:          make(chan []byte, exportBufferSize),
+		done:        make(chan struct{}),
+		bufferBytes: opts.BufferBytes,
+	}
+	if e.bufferBytes <= 0 {
+		e.bufferBytes = defaultExportBufferBytes
 	}
 	if opts.File != "" {
 		e.filePath = opts.File
@@ -154,23 +171,75 @@ func newExporter(log *slog.Logger, opts ExportOptions) *exporter {
 	return e
 }
 
-// export queues an entry's cached JSON for background delivery. Nil-safe (an
-// unconfigured hub holds a nil exporter). Never blocks: a full buffer drops the
-// newest entry and counts it, so export can never slow ingestion.
+// entryBytes charges the cached allocation and, for webhook export, its
+// share of the JSON array. Two framing bytes per entry cover even a batch of one.
+func (e *exporter) entryBytes(raw []byte) int64 {
+	size := int64(cap(raw))
+	if e.webhookURL != "" {
+		size += int64(len(raw)) + 2
+	}
+	return size
+}
+
+// export never waits for space or delivery. Oversized entries and entries
+// arriving after the handoff is sealed follow the same drop-newest policy.
 func (e *exporter) export(raw []byte) {
 	if e == nil || raw == nil {
 		return
 	}
-	select {
-	case e.ch <- raw:
-	default:
-		if n := e.dropped.Add(1); n%1000 == 0 {
-			e.log.Warn("export buffer full, dropping entries", "dropped", n)
+	size := e.entryBytes(raw)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.sealed && size <= e.bufferBytes-e.reserved {
+		select {
+		case e.ch <- raw:
+			e.reserved += size
+			e.outstanding++
+			return
+		default:
 		}
+	}
+	e.dropped.Add(1)
+}
+
+func (e *exporter) seal() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.sealed {
+		e.sealed = true
+		close(e.ch)
 	}
 }
 
-// drops reports how many entries/batches the sink has dropped. Nil-safe.
+// abort accounts for all unfinished deliveries before shutdown returns, even
+// if a file operation is still blocked in the kernel.
+func (e *exporter) abort() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.aborted {
+		return
+	}
+	e.aborted = true
+	e.dropped.Add(uint64(e.outstanding))
+	// The handoff is already sealed. Release queued payloads even if the
+	// drain goroutine is still inside a file operation.
+	for raw := range e.ch {
+		e.reserved -= e.entryBytes(raw)
+		e.outstanding--
+	}
+}
+
+func (e *exporter) finish(n int, size int64, failed bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.reserved -= size
+	e.outstanding -= n
+	if failed && !e.aborted {
+		e.dropped.Add(uint64(n))
+	}
+}
+
+// drops reports how many entries the sink has dropped. Nil-safe.
 func (e *exporter) drops() uint64 {
 	if e == nil {
 		return 0
@@ -178,8 +247,8 @@ func (e *exporter) drops() uint64 {
 	return e.dropped.Load()
 }
 
-// run drains the buffer to the configured backends until ctx is cancelled,
-// then flushes whatever remains and closes done. Start once, from Server.Run.
+// run drains the handoff until seal closes it. ctx is the separate I/O
+// cancellation signal for when the shutdown deadline expires.
 func (e *exporter) run(ctx context.Context) {
 	defer close(e.done)
 
@@ -199,35 +268,31 @@ func (e *exporter) run(ctx context.Context) {
 
 	for {
 		select {
-		case <-ctx.Done():
-			// Clean shutdown: drain what's already buffered, then flush a final
-			// webhook batch, so the last few entries aren't silently discarded.
-			for {
-				select {
-				case raw := <-e.ch:
-					e.consume(raw)
-				default:
-					e.flushWebhook()
-					return
-				}
+		case raw, ok := <-e.ch:
+			if !ok {
+				e.flushWebhook(ctx)
+				return
 			}
-		case raw := <-e.ch:
-			e.consume(raw)
+			e.consume(ctx, raw)
 		case <-tick:
-			e.flushWebhook()
+			e.flushWebhook(ctx)
 		}
 	}
 }
 
-// consume writes one entry to every configured backend, flushing the webhook
-// batch early once it fills.
-func (e *exporter) consume(raw []byte) {
+func (e *exporter) consume(ctx context.Context, raw []byte) {
+	if ctx.Err() != nil {
+		e.finish(1, e.entryBytes(raw), true)
+		return
+	}
 	e.writeFile(raw)
-	if e.webhookURL != "" {
-		e.batch = append(e.batch, raw)
-		if len(e.batch) >= exportWebhookMaxBatch {
-			e.flushWebhook()
-		}
+	if e.webhookURL == "" {
+		e.finish(1, e.entryBytes(raw), e.file == nil)
+		return
+	}
+	e.batch = append(e.batch, raw)
+	if len(e.batch) >= exportWebhookMaxBatch {
+		e.flushWebhook(ctx)
 	}
 }
 
@@ -282,9 +347,15 @@ func (e *exporter) writeFile(raw []byte) {
 // disables the file backend instead of blocking the drain goroutine.
 func (e *exporter) rotate() {
 	e.closeFile()
-	_ = os.Remove(fmt.Sprintf("%s.%d", e.filePath, exportFileRotations))
+	if err := os.Remove(fmt.Sprintf("%s.%d", e.filePath, exportFileRotations)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		e.disableFile("rotate", err)
+		return
+	}
 	for i := exportFileRotations - 1; i >= 1; i-- {
-		_ = os.Rename(fmt.Sprintf("%s.%d", e.filePath, i), fmt.Sprintf("%s.%d", e.filePath, i+1))
+		if err := os.Rename(fmt.Sprintf("%s.%d", e.filePath, i), fmt.Sprintf("%s.%d", e.filePath, i+1)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			e.disableFile("rotate", err)
+			return
+		}
 	}
 	if err := os.Rename(e.filePath, e.filePath+".1"); err != nil {
 		e.disableFile("rotate", err)
@@ -314,24 +385,33 @@ func (e *exporter) closeFile() {
 // batch is dropped (counted) if the request can't be built, the POST fails or
 // times out, or the sink answers non-2xx — the export path must never wedge on
 // an unreachable endpoint.
-func (e *exporter) flushWebhook() {
+func (e *exporter) flushWebhook(ctx context.Context) {
 	if e.webhookURL == "" || len(e.batch) == 0 {
 		return
 	}
-	body := assembleEntryArray(e.batch)
 	n := len(e.batch)
-	clear(e.batch)
-	e.batch = e.batch[:0]
+	var size int64
+	for _, raw := range e.batch {
+		size += e.entryBytes(raw)
+	}
+	delivered := false
+	defer func() {
+		clear(e.batch)
+		e.batch = e.batch[:0]
+		e.finish(n, size, !delivered)
+	}()
+	if ctx.Err() != nil {
+		return
+	}
 
-	req, err := http.NewRequest(http.MethodPost, e.webhookURL, bytes.NewReader(body))
+	body := assembleEntryArray(e.batch)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.webhookURL, bytes.NewReader(body))
 	if err != nil {
-		e.countDrops(n)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := e.client.Do(req)
 	if err != nil {
-		e.countDrops(n)
 		var requestErr *url.Error
 		if errors.As(err, &requestErr) {
 			err = requestErr.Err // do not log the configured URL
@@ -341,19 +421,9 @@ func (e *exporter) flushWebhook() {
 	}
 	_, _ = io.CopyN(io.Discard, resp.Body, 4096)
 	_ = resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		e.countDrops(n)
+	delivered = resp.StatusCode >= 200 && resp.StatusCode < 300
+	if !delivered {
 		e.log.Warn("export webhook non-2xx; dropping batch", "status", resp.StatusCode, "entries", n)
-	}
-}
-
-// countDrops records n dropped entries, logging on the same 1000-entry cadence
-// as export so a persistently failing webhook stays visible.
-func (e *exporter) countDrops(n int) {
-	prev := e.dropped.Load()
-	total := e.dropped.Add(uint64(n))
-	if prev/1000 != total/1000 {
-		e.log.Warn("export webhook dropping entries", "dropped", total)
 	}
 }
 
@@ -361,7 +431,7 @@ func (e *exporter) countDrops(n int) {
 // mirroring assembleBatch (server.go) but without the WebSocket envelope — the
 // webhook body is a bare array of api.Entry objects.
 func assembleEntryArray(raws [][]byte) []byte {
-	size := 2 + len(raws) // '[' ']' plus one comma per element (overcounts by 1)
+	size := 2 + max(0, len(raws)-1) // brackets and commas
 	for _, r := range raws {
 		size += len(r)
 	}

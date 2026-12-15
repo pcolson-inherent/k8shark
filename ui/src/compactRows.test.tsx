@@ -238,7 +238,7 @@ describe("detail cache", () => {
     stubDetails({ a: full("a"), "a-2": full("a-2") });
     await fetchDetail("a");
     await fetchDetail("a-2");
-    expect(skipPausedFrame(batchFrame([row("a-2"), row("z")]))).toBe(2);
+    expect(skipPausedFrame(batchFrame([row("a-2"), row("z")]))?.count).toBe(2);
     expect(cachedDetail("a-2")).toBeUndefined();
     expect(cachedDetail("a")).toBeDefined(); // a prefix of the id that did arrive
     expect(skipPausedFrame('{"type":"stats","stats":{}}')).toBeNull();
@@ -251,7 +251,7 @@ describe("detail cache", () => {
     await Promise.all([fetchDetail("a"), fetchDetail("b")]);
     const revision = JSON.stringify({ ...row("a"), rev: 1 });
     const frame = `{"type":"entryBatch","count":1,"captures":0,"entries":[${revision}],"removedIds":["b"],"retracted":[{"id":"b","seq":2,"rev":1}]}`;
-    expect(skipPausedFrame(frame)).toBe(0);
+    expect(skipPausedFrame(frame)?.count).toBe(0);
     expect(cachedDetail("a")).toBeUndefined();
     expect(cachedDetail("b")).toBeUndefined();
   });
@@ -454,14 +454,37 @@ describe("exports of live rows", () => {
     expect(request.mock.calls.some(([url]) => url.startsWith("/api/entries"))).toBe(false);
   });
 
-  it("hydrates before the local pcap fallback", async () => {
-    vi.spyOn(console, "warn").mockImplementation(() => {});
+  it("hydrates only after explicit partial PCAP selection", async () => {
     const request = stubExport([full("a", "payload")]);
     render(bar([row("a")]));
     await exportAs(/PCAP/);
+    const partial = await screen.findByRole("button", { name: "Export visible rows as partial PCAP" });
+    expect(downloadFile).not.toHaveBeenCalled();
+    expect(request.mock.calls.some(([url]) => url.startsWith("/api/entries?"))).toBe(false);
+    await userEvent.click(partial);
     await waitFor(() => expect(downloadFile).toHaveBeenCalled());
     expect(request.mock.calls.some(([url]) => url.startsWith("/api/entries?"))).toBe(true);
     const pcap = vi.mocked(downloadFile).mock.calls[0][0] as Uint8Array;
     expect(new TextDecoder().decode(pcap)).toContain("payload");
+  });
+});
+
+describe("one-way latency", () => {
+  it("shows unavailable duration for pushes and legacy noreply while preserving measured zero", () => {
+    stubDetails({});
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(500);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(500);
+    const entries: Entry[] = [
+      { ...row("redis"), protocol: "redis", elapsedMs: 0, latencyUnknown: true },
+      { ...row("valkey", 2), protocol: "valkey", elapsedMs: 0, latencyUnknown: true },
+      { ...row("noreply", 3), protocol: "memcached", elapsedMs: 0, request: { summary: "SET noreply", memcached: { command: "set", outcome: "noreply" } } },
+      { ...row("zero", 4), protocol: "memcached", elapsedMs: 0 },
+    ];
+    render(<TrafficTable entries={entries} selectedId={null} onSelect={() => {}} onLoadOlder={() => {}}
+      loadingOlder={false} noMoreHistory={false} pinnedIds={new Set()} onTogglePin={() => {}} onCompare={() => {}} />);
+    for (const name of [/GET \/redis/, /GET \/valkey/, /SET noreply/]) {
+      expect(within(screen.getByRole("button", { name })).getByRole("cell", { name: "—" })).toBeInTheDocument();
+    }
+    expect(within(screen.getByRole("button", { name: /GET \/zero/ })).getByRole("cell", { name: "0ms" })).toBeInTheDocument();
   });
 });

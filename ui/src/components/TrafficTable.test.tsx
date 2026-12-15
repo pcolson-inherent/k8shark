@@ -480,6 +480,35 @@ describe("TrafficTable", () => {
       }
     });
 
+    it.each(["native scroll", "jump button"])("discards deferred compensation after returning to the top via %s", (method) => {
+      vi.useFakeTimers();
+      try {
+        const initial = [entry({ id: "b" }), entry({ id: "c" })];
+        const { rerender } = render(<TrafficTable {...baseProps} entries={initial} />);
+        const scrollEl = document.querySelector(".table-wrap") as HTMLDivElement;
+        scrollEl.scrollTop = 100;
+        // Create a visible jump button before banking another batch.
+        rerender(<TrafficTable {...baseProps} entries={[entry({ id: "a" }), ...initial]} />);
+        fireEvent.scroll(scrollEl);
+        fireEvent.scroll(scrollEl);
+        const batch = Array.from({ length: 100 }, (_, i) => entry({ id: `batch-${i}` }));
+        rerender(<TrafficTable {...baseProps} entries={[...batch, entry({ id: "a" }), ...initial]} />);
+        if (method === "native scroll") {
+          scrollEl.scrollTop = 0;
+          fireEvent.scroll(scrollEl);
+        } else {
+          fireEvent.click(screen.getByText("↑ 1 new entry"));
+        }
+        scrollEl.scrollTop = 100;
+        fireEvent.scroll(scrollEl);
+        vi.advanceTimersByTime(200);
+        rerender(<TrafficTable {...baseProps} entries={[entry({ id: "next" }), ...batch, entry({ id: "a" }), ...initial]} />);
+        expect(scrollEl.scrollTop).toBe(100 + ROW_HEIGHT);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     // Regression: Clear (or a filter change / range load) resets `entries`
     // to [] without touching scroll position. Left scrolled deep into the
     // old list, the viewport pointed at an offset the emptied/rebuilding
@@ -512,6 +541,67 @@ describe("TrafficTable", () => {
       entry({ id: "fast", elapsedMs: 10, request: { summary: "fast" } }),
       entry({ id: "mid", elapsedMs: 100, request: { summary: "mid" } }),
     ];
+
+    it("leaves the frozen sort when loading history, including the final page", async () => {
+      const user = userEvent.setup();
+      const initial = bySpeed();
+      const onLoadOlder = vi.fn();
+      const { rerender } = render(<TrafficTable {...baseProps} onLoadOlder={onLoadOlder} entries={initial} />);
+      await user.click(screen.getByText("latency"));
+      const live = entry({ id: "live", request: { summary: "live" } });
+      rerender(<TrafficTable {...baseProps} onLoadOlder={onLoadOlder} entries={[live, ...initial]} />);
+      expect(summaries()).toEqual(["fast", "mid", "slow"]);
+
+      await user.click(screen.getByRole("button", { name: "load older" }));
+      expect(onLoadOlder).toHaveBeenCalledOnce();
+      const older = entry({ id: "older", request: { summary: "older" } });
+      rerender(<TrafficTable {...baseProps} onLoadOlder={onLoadOlder} entries={[live, ...initial, older]} noMoreHistory />);
+      expect(summaries()).toEqual(["live", "slow", "fast", "mid", "older"]);
+      expect(screen.getByText("no more history")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /stream frozen/i })).not.toBeInTheDocument();
+    });
+
+    it("sorts measured latency before unavailable latency in both directions", async () => {
+      const user = userEvent.setup();
+      const rows = [
+        entry({ id: "open", request: { summary: "open" }, response: { http: { bodyState: "open" } } }),
+        entry({ id: "unpaired", request: { summary: "unpaired" }, pairing: "unpaired-request" }),
+        entry({ id: "unknown", request: { summary: "unknown" }, latencyUnknown: true }),
+        entry({ id: "zero", request: { summary: "zero" }, elapsedMs: 0 }),
+        entry({ id: "measured", request: { summary: "measured" }, elapsedMs: 25 }),
+      ];
+      const { rerender } = render(<TrafficTable {...baseProps} entries={rows} />);
+      await user.click(screen.getByText("latency"));
+      expect(summaries()).toEqual(["zero", "measured", "open", "unpaired", "unknown"]);
+      rerender(<TrafficTable {...baseProps} entries={[entry({ id: "new", request: { summary: "new" } }), ...rows]} />);
+      await user.click(screen.getByText("latency"));
+      expect(summaries()).toEqual(["measured", "zero", "open", "unpaired", "unknown"]);
+    });
+
+    it("shows legacy standalone latency as unavailable and keeps those rows last in both directions", async () => {
+      const user = userEvent.setup();
+      const rows = [
+        entry({ id: "amqp", protocol: "amqp", elapsedMs: 80, request: { summary: "amqp event" } }),
+        entry({ id: "zero", elapsedMs: 0, request: { summary: "measured zero" } }),
+        entry({ id: "ws", protocol: "ws", elapsedMs: 5, request: { summary: "ws event" } }),
+        entry({ id: "positive", elapsedMs: 25, request: { summary: "measured positive" } }),
+        entry({ id: "icmp", protocol: "icmp", elapsedMs: 0, request: { summary: "icmp event" } }),
+        entry({ id: "cilium", protocol: "cilium", elapsedMs: 40, request: { summary: "cilium event" } }),
+      ];
+      render(<TrafficTable {...baseProps} entries={rows} />);
+
+      const latencyButton = screen.getByRole("button", { name: "latency" });
+      const latencies = () => Array.from(document.querySelectorAll("td.col-lat"), (cell) => cell.textContent);
+      const standalone = ["amqp event", "ws event", "icmp event", "cilium event"];
+
+      await user.click(latencyButton);
+      expect(summaries()).toEqual(["measured zero", "measured positive", ...standalone]);
+      expect(latencies()).toEqual(["0ms", "25ms", "—", "—", "—", "—"]);
+
+      await user.click(latencyButton);
+      expect(summaries()).toEqual(["measured positive", "measured zero", ...standalone]);
+      expect(latencies()).toEqual(["25ms", "0ms", "—", "—", "—", "—"]);
+    });
 
     it("keeps the sorted order stable across a re-render that does not change entries", async () => {
       const user = userEvent.setup();

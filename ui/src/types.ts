@@ -283,6 +283,9 @@ export interface Entry {
   statusCode: number;
   pairing?: "unpaired-request" | "unpaired-response";
   pairingReason?: string;
+  oneWay?: boolean;
+  directionalRaw?: boolean;
+  icmpv4?: { type: number; code: number; id: number; seq: number };
   l4?: L4Info;
   seq?: number;
   // EXT-3: end-to-end correlation id (traceparent trace-id / x-request-id /
@@ -362,6 +365,7 @@ export interface GroupSummary {
   errors: number;
   warnings: number;
   protocols?: string[];
+  latencySamples?: number;
   p50Ms: number;
   p95Ms: number;
   maxMs: number;
@@ -398,6 +402,7 @@ export interface Envelope {
   removedIds?: string[];
   count?: number; // entries.length, on compact batches
   captures?: number; // non-revision rows, if different from count
+  replaySeqs?: number[] | null; // present on compact replay batches
   stats?: Stats;
   filter?: string;
   error?: string;
@@ -462,6 +467,7 @@ export interface TrafficDiffMetrics {
   count: number;
   errors: number;
   errorRate: number;
+  latencySamples?: number;
   p50: number;
   p95: number;
 }
@@ -471,6 +477,7 @@ export interface TrafficDiffGroup {
   baseline: TrafficDiffMetrics;
   current: TrafficDiffMetrics;
   delta: TrafficDiffMetrics;
+  latencyDeltaUnavailable?: boolean;
   novelty: "appeared" | "disappeared" | "unknown" | "both";
 }
 

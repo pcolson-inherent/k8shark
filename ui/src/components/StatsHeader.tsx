@@ -11,6 +11,27 @@ import type { useCaptureSession } from "../useCaptureSession";
 
 const STATUS_ORDER = ["success", "warning", "error"] as const;
 
+// Durations from the hub use Go's duration syntax (for example 1h30m0s).
+function durationSeconds(value: string): number {
+  if (typeof value !== "string") return NaN;
+  const units: Record<string, number> = { h: 3600, m: 60, s: 1, ms: 0.001, us: 0.000001, "µs": 0.000001, ns: 0.000000001 };
+  const parts = [...value.matchAll(/(\d+(?:\.\d+)?)(ms|us|µs|ns|h|m|s)/g)];
+  if (!parts.length || parts.map((part) => part[0]).join("") !== value) return NaN;
+  return parts.reduce((total, part) => total + Number(part[1]) * units[part[2]], 0);
+}
+
+function durationOptions(defaultDuration: string, maxDuration: string): string[] {
+  const max = durationSeconds(maxDuration);
+  if (!Number.isFinite(max) || max <= 0) return [];
+  const seen = new Set<number>();
+  return [defaultDuration, "30m", maxDuration].filter((value) => {
+    const seconds = durationSeconds(value);
+    if (!Number.isFinite(seconds) || seconds <= 0 || seconds > max || seen.has(seconds)) return false;
+    seen.add(seconds);
+    return true;
+  });
+}
+
 // memo()'d: everything the header shows changes at most once a second (the
 // hub's stats tick), but its parent re-renders with every rAF flush of the
 // live entry stream. The memo only holds if the callbacks App passes down are
@@ -38,7 +59,7 @@ export const StatsHeader = memo(function StatsHeader({
   const { locale, t, fmt } = useI18n();
   const h = t.header;
   const { theme, toggleTheme } = useTheme();
-  const { workers, setCapturePaused } = useWorkers();
+  const { workers, command, setCapturePaused } = useWorkers();
   const { session, error: captureError, start, stop } = capture;
   const defaultDuration = session?.defaultDuration;
   const [duration, setDuration] = useState(defaultDuration || "15m");
@@ -47,6 +68,9 @@ export const StatsHeader = memo(function StatsHeader({
     setPreviousDefault(defaultDuration);
     if (defaultDuration) setDuration(defaultDuration);
   }
+
+  const options = session ? durationOptions(session.defaultDuration, session.maxDuration) : [];
+  const selectedDuration = options.includes(duration) ? duration : options[0] ?? "";
 
   // Capture session popover (audit plan L6): the mutations that touch worker
   // pods (start/stop) live one deliberate click away from the passive health
@@ -100,6 +124,21 @@ export const StatsHeader = memo(function StatsHeader({
 
   const connectedWorkers = workers.filter((w) => w.connected);
   const capturePaused = connectedWorkers.length > 0 && connectedWorkers.every((w) => w.capturePaused);
+
+  const commandPending = command?.status === "sending" || command?.status === "pending";
+  let commandMessage = "";
+  switch (command?.status) {
+    case "sending": commandMessage = h.workerCommandSending; break;
+    case "pending": commandMessage = h.workerCommandPending; break;
+    case "partial": commandMessage = h.workerCommandPartial(fmt.number(command.sent), fmt.number(command.expected)); break;
+    case "failed":
+      commandMessage = command.httpStatus ? h.workerCommandHttpError(String(command.httpStatus)) : h.workerCommandFailed;
+      break;
+    case "no-delivery": commandMessage = h.workerCommandNoDelivery; break;
+    case "unconfirmed": commandMessage = h.workerCommandUnconfirmed; break;
+    case "unknown": commandMessage = h.workerCommandUnknown; break;
+    case "confirmed": commandMessage = command.paused ? h.workerCommandPaused : h.workerCommandResumed; break;
+  }
 
   const nodes = h.connectedNodes(connectedWorkers.length, fmt.number(connectedWorkers.length));
 
@@ -184,7 +223,7 @@ export const StatsHeader = memo(function StatsHeader({
               <button
                 ref={popTriggerRef}
                 type="button"
-                className={`toggle${session.state !== "stopped" ? " active" : ""}`}
+                className={`toggle${session.state !== "stopped" && session.state !== "unavailable" ? " active" : ""}`}
                 onClick={() => setPopOpen((o) => !o)}
                 aria-expanded={popOpen}
                 aria-haspopup="dialog"
@@ -200,18 +239,18 @@ export const StatsHeader = memo(function StatsHeader({
               </button>
               {popOpen && (
                 <div className="capture-pop-menu" id="capture-session-popover" role="dialog" aria-label={h.captureSession}>
-                  {session.state === "stopped" || session.state === "stopping" ? (
+                  {session.state === "unavailable" ? (
+                    <span className="capture-detail">{h.captureUnavailable}</span>
+                  ) : session.state === "stopped" || session.state === "stopping" ? (
                     <>
                       <div className="capture-pop-row">
                         <CaptureTarget target={session.target} />
                       </div>
                       <div className="capture-pop-row">
-                        <select aria-label={h.captureDuration} value={duration} onChange={(e) => setDuration(e.target.value)}>
-                          <option value={session.defaultDuration}>{session.defaultDuration}</option>
-                          <option value="30m">30m</option>
-                          <option value={session.maxDuration}>{session.maxDuration}</option>
+                        <select aria-label={h.captureDuration} value={selectedDuration} onChange={(e) => setDuration(e.target.value)}>
+                          {options.map((option) => <option key={option} value={option}>{option}</option>)}
                         </select>
-                        <button type="button" className="toggle" onClick={() => start(duration)}>
+                        <button type="button" className="toggle" disabled={!selectedDuration} onClick={() => start(selectedDuration)}>
                           {session.state === "stopping" ? h.restartCapture : h.startCapture}
                         </button>
                       </div>
@@ -246,19 +285,24 @@ export const StatsHeader = memo(function StatsHeader({
             </div>
             {captureError && <span className="capture-error" title={captureError}>⚠ {h.captureUnavailable}</span>}
           </>
-        ) : <button
-          type="button"
-          className={`toggle capture-toggle${capturePaused ? " active" : ""}`}
-          onClick={() => setCapturePaused(!capturePaused)}
-          disabled={connectedWorkers.length === 0}
-          title={
-            connectedWorkers.length === 0
-              ? h.noWorkers
-              : capturePaused ? h.resumeDetails(nodes) : h.pauseDetails(nodes)
-          }
-        >
-          {capturePaused ? `▶ ${h.resumeCapture}` : `⏸ ${h.pauseCapture}`}
-        </button>}
+        ) : (
+          <>
+            <button
+              type="button"
+              className={`toggle capture-toggle${capturePaused ? " active" : ""}`}
+              onClick={() => setCapturePaused(!capturePaused)}
+              disabled={connectedWorkers.length === 0 || commandPending}
+              title={
+                connectedWorkers.length === 0
+                  ? h.noWorkers
+                  : capturePaused ? h.resumeDetails(nodes) : h.pauseDetails(nodes)
+              }
+            >
+              {capturePaused ? `▶ ${h.resumeCapture}` : `⏸ ${h.pauseCapture}`}
+            </button>
+            <span role="status">{commandMessage}</span>
+          </>
+        )}
       </div>
 
       <LanguageSwitcher />

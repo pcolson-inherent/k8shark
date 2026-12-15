@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -344,8 +346,8 @@ func TestSniffTLS(t *testing.T) {
 		{"pg-backend", pgMsg('T', []byte{0, 1}), false, api.ProtocolPostgres, false},
 		{"pg-query-wrong-hint", pgMsg('Q', []byte("SELECT 1\x00")), false, api.ProtocolPostgres, true}, // 'Q' frontend overrides read hint (server-side)
 		{"pg-auth-wrong-hint", pgMsg('R', []byte{0, 0, 0, 0}), true, api.ProtocolPostgres, false},      // 'R' backend overrides write hint (server-side)
-		{"redis-cmd", []byte("*1\r\n$4\r\nPING\r\n"), false, api.ProtocolRedis, true},                  // '*' = command, overrides hint
-		{"redis-reply", []byte("+OK\r\n"), true, api.ProtocolRedis, false},                             // '+' = reply, overrides hint
+		{"redis-cmd", []byte("*1\r\n$4\r\nPING\r\n"), false, api.ProtocolRedis, true},
+		{"redis-reply", []byte("+OK\r\n"), true, api.ProtocolRedis, false}, // '+' = reply, overrides hint
 		{"amqp", []byte("AMQP\x00\x00\x09\x01"), false, api.ProtocolAMQP, true},
 		{"http-req", []byte("GET / HTTP/1.1\r\n"), true, api.ProtocolHTTP, true},
 		{"http-resp", []byte("HTTP/1.1 200 OK\r\n"), false, api.ProtocolHTTP, false},
@@ -355,6 +357,158 @@ func TestSniffTLS(t *testing.T) {
 			gotP, gotReq := sniffTLS(bufio.NewReader(strings.NewReader(string(c.head))), c.dirHint)
 			if gotP != c.wantP || gotReq != c.wantReq {
 				t.Errorf("sniffTLS = (%q,%v), want (%q,%v)", gotP, gotReq, c.wantP, c.wantReq)
+			}
+		})
+	}
+}
+
+func TestSniffedRedisServerSideDirections(t *testing.T) {
+	for _, reply := range []string{"+PONG\r\n", "*1\r\n$4\r\nPONG\r\n"} {
+		t.Run(strings.TrimSpace(reply), func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "", discardLogger())
+			client := connID{srcIP: "client", dstIP: "server", srcPort: 50000, dstPort: 6380}
+			server := connID{srcIP: client.dstIP, dstIP: client.srcIP, srcPort: client.dstPort, dstPort: client.srcPort}
+			h2 := p.newH2Pair(client)
+			p.consumeSniffedStream(client, strings.NewReader("*1\r\n$4\r\nPING\r\n"), false, &h2Direction{pair: h2, side: 0})
+			p.consumeSniffedStream(server, strings.NewReader(reply), true, &h2Direction{pair: h2, side: 1})
+			select {
+			case e := <-s.ch:
+				if e.Protocol != api.ProtocolRedis || e.Request.Command != "PING" || e.Response.Summary == "" || e.Pairing != "" {
+					t.Fatalf("unexpected entry: %+v", e)
+				}
+			default:
+				t.Fatal("request and reply were not paired")
+			}
+		})
+	}
+}
+
+func TestSniffedRedisServerSideIntegerCommands(t *testing.T) {
+	for _, command := range []string{"INCR", "TTL"} {
+		t.Run(command, func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "", discardLogger())
+			client := connID{srcIP: "client", dstIP: "server", srcPort: 50000, dstPort: 6380}
+			server := connID{srcIP: client.dstIP, dstIP: client.srcIP, srcPort: client.dstPort, dstPort: client.srcPort}
+			h2 := p.newH2Pair(client)
+			request := "*2\r\n$" + strconv.Itoa(len(command)) + "\r\n" + command + "\r\n$1\r\nk\r\n"
+			p.consumeSniffedStream(client, strings.NewReader(request), false, &h2Direction{pair: h2, side: 0})
+			p.consumeSniffedStream(server, strings.NewReader(":1\r\n"), true, &h2Direction{pair: h2, side: 1})
+			select {
+			case e := <-s.ch:
+				if e.Request.Command != command+" k" || e.Response.Summary == "" || e.Pairing != "" {
+					t.Fatalf("unexpected entry: %+v", e)
+				}
+			default:
+				t.Fatal("request and integer reply were not paired")
+			}
+		})
+	}
+}
+
+func TestSniffedRedisRepliesOnOpenStreams(t *testing.T) {
+	for _, transport := range []string{"nonstandard-port", "decrypted"} {
+		for _, reply := range []string{"+OK\r\n", ":1\r\n", "_\r\n", "*0\r\n", "*-1\r\n", "*1\r\n$4\r\nPING\r\n", "*2\r\n$1\r\na\r\n$1\r\nb\r\n"} {
+			t.Run(transport+"/"+strings.TrimSpace(reply), func(t *testing.T) {
+				s := newSink("", "", "n", discardLogger())
+				p := newPipeline(s, "n", "", discardLogger())
+				client := connID{srcIP: "client", dstIP: "server", srcPort: 50000, dstPort: 6380}
+				server := connID{srcIP: client.dstIP, dstIP: client.srcIP, srcPort: client.dstPort, dstPort: client.srcPort}
+				request := "*2\r\n$4\r\nMGET\r\n$1\r\na\r\n*1\r\n$4\r\nPING\r\n"
+				reader, writer := io.Pipe()
+				done := make(chan struct{})
+				if transport == "nonstandard-port" {
+					p.consumeStreamID(client, strings.NewReader(request))
+					go func() { defer close(done); p.consumeStreamID(server, reader) }()
+				} else {
+					h2 := p.newH2Pair(client)
+					p.consumeSniffedStream(client, strings.NewReader(request), true, &h2Direction{pair: h2, side: 0})
+					go func() {
+						defer close(done)
+						p.consumeSniffedStream(server, reader, false, &h2Direction{pair: h2, side: 1})
+					}()
+				}
+				defer func() { _ = writer.Close(); <-done }()
+				go func() { _, _ = io.WriteString(writer, reply) }()
+				select {
+				case e := <-s.ch:
+					if e.Protocol != api.ProtocolRedis || e.Request.Command != "MGET a" || e.Pairing != "" {
+						t.Fatalf("unexpected first entry: %+v", e)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("reply was not processed while stream remained open")
+				}
+				go func() { _, _ = io.WriteString(writer, "+PONG\r\n") }()
+				select {
+				case e := <-s.ch:
+					if e.Request.Command != "PING" || e.Response.Summary != "PONG" || e.Pairing != "" {
+						t.Fatalf("unexpected second entry: %+v", e)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("following reply was not paired")
+				}
+				select {
+				case e := <-s.ch:
+					t.Fatalf("unexpected extra entry: %+v", e)
+				default:
+				}
+			})
+		}
+	}
+}
+
+func TestSniffedRedisArrayReplyBeforeRequestEnqueued(t *testing.T) {
+	for _, transport := range []string{"nonstandard-port", "decrypted"} {
+		t.Run(transport, func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "", discardLogger())
+			client := connID{srcIP: "client", dstIP: "server", srcPort: 50000, dstPort: 6380}
+			server := connID{srcIP: client.dstIP, dstIP: client.srcIP, srcPort: client.dstPort, dstPort: client.srcPort}
+			reader, writer := io.Pipe()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if transport == "nonstandard-port" {
+					p.consumeStreamID(server, reader)
+				} else {
+					h2 := p.newH2Pair(client)
+					p.consumeSniffedStream(server, reader, false, &h2Direction{pair: h2, side: 1})
+				}
+			}()
+			defer func() { _ = writer.Close(); <-done }()
+			if _, err := io.WriteString(writer, "*1\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			p.consumeSniffedID(client, strings.NewReader("*2\r\n$4\r\nMGET\r\n$1\r\na\r\n"), true)
+			go func() { _, _ = io.WriteString(writer, "$1\r\na\r\n") }()
+			select {
+			case e := <-s.ch:
+				if e.Request.Command != "MGET a" || e.Response.Summary == "" || e.Pairing != "" {
+					t.Fatalf("unexpected entry: %+v", e)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("array reply was not paired")
+			}
+		})
+	}
+}
+
+func TestRedisEmptyArraySniffDoesNotWaitForNextByte(t *testing.T) {
+	for _, reply := range []string{"*0\r\n", "*-1\r\n"} {
+		t.Run(strings.TrimSpace(reply), func(t *testing.T) {
+			reader, writer := io.Pipe()
+			done := make(chan bool, 1)
+			go func() { done <- redisArrayStartsCommand(bufio.NewReader(reader)) }()
+			defer func() { _ = writer.Close(); _ = reader.Close() }()
+			go func() { _, _ = io.WriteString(writer, reply) }()
+			select {
+			case command := <-done:
+				if command {
+					t.Fatal("empty array classified as command")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("sniff waited beyond the complete array header")
 			}
 		})
 	}

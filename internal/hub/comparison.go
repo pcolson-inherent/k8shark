@@ -16,29 +16,31 @@ import (
 
 // httpExample is the compact record both sides of a comparison use.
 type httpExample struct {
-	ID          string    `json:"id"`
-	Timestamp   time.Time `json:"timestamp"`
-	Src         string    `json:"src"`
-	Dst         string    `json:"dst"`
-	Method      string    `json:"method"`
-	Host        string    `json:"host,omitempty"`
-	Path        string    `json:"path"`
-	StatusCode  int       `json:"statusCode"`
-	Status      string    `json:"status"`
-	ElapsedMs   int64     `json:"elapsedMs"`
-	Pairing     string    `json:"pairing,omitempty"`
-	RequestSize int       `json:"requestSize,omitempty"`
-	ContentType string    `json:"responseContentType,omitempty"`
-	Response    string    `json:"response,omitempty"`
-	TraceID     string    `json:"traceId,omitempty"`
+	ID             string    `json:"id"`
+	Timestamp      time.Time `json:"timestamp"`
+	Src            string    `json:"src"`
+	Dst            string    `json:"dst"`
+	Method         string    `json:"method"`
+	Host           string    `json:"host,omitempty"`
+	Path           string    `json:"path"`
+	StatusCode     int       `json:"statusCode"`
+	Status         string    `json:"status"`
+	ElapsedMs      int64     `json:"elapsedMs"`
+	LatencyUnknown bool      `json:"latencyUnknown,omitempty"`
+	Pairing        string    `json:"pairing,omitempty"`
+	RequestSize    int       `json:"requestSize,omitempty"`
+	ContentType    string    `json:"responseContentType,omitempty"`
+	Response       string    `json:"response,omitempty"`
+	TraceID        string    `json:"traceId,omitempty"`
 }
 
 type comparisonDifferences struct {
-	Query       []string `json:"query,omitempty"`  // [failure, success] when the query strings differ
-	Caller      []string `json:"caller,omitempty"` // source workloads, when they differ (ports ignored)
-	StatusCode  []int    `json:"statusCode"`
-	ElapsedMs   []int64  `json:"elapsedMs"`
-	RequestSize []int    `json:"requestSize,omitempty"`
+	Query          []string `json:"query,omitempty"`  // [failure, success] when the query strings differ
+	Caller         []string `json:"caller,omitempty"` // source workloads, when they differ (ports ignored)
+	StatusCode     []int    `json:"statusCode"`
+	ElapsedMs      []int64  `json:"elapsedMs"`
+	LatencyUnknown [2]bool  `json:"latencyUnknown"`
+	RequestSize    []int    `json:"requestSize,omitempty"`
 	// Header names present on only one side (values are not compared).
 	RequestHeadersOnlyInFailure  []string `json:"requestHeadersOnlyInFailure,omitempty"`
 	RequestHeadersOnlyInSuccess  []string `json:"requestHeadersOnlyInSuccess,omitempty"`
@@ -53,9 +55,10 @@ type comparisonCoverage struct {
 	// SameRoute counts retained entries in the window with the failure's
 	// destination, host, method and path (and caller with sameCaller),
 	// excluding the failure itself.
-	SameRoute          int `json:"sameRoute"`
-	SameRouteSuccesses int `json:"sameRouteSuccesses"`
-	SameRouteFailures  int `json:"sameRouteFailures"`
+	SameRoute             int `json:"sameRoute"`
+	SameRouteSuccesses    int `json:"sameRouteSuccesses"`
+	SameRouteFailures     int `json:"sameRouteFailures"`
+	SameRouteInconclusive int `json:"sameRouteInconclusive"`
 }
 
 type comparisonResponse struct {
@@ -104,12 +107,47 @@ func queryOf(p string) string {
 	return query
 }
 
-func isHTTPSuccess(e *api.Entry) bool {
-	code := e.Response.StatusCode
-	if code == 0 {
-		code = e.StatusCode
+type httpOutcome int
+
+const (
+	httpInconclusive httpOutcome = iota
+	httpSuccess
+	httpFailure
+)
+
+func httpStatusCode(e *api.Entry) int {
+	if e.Response.StatusCode != 0 {
+		return e.Response.StatusCode
 	}
-	return e.Status == "success" && e.Pairing == "" && code > 0 && code < 400
+	return e.StatusCode
+}
+
+func comparisonHTTPOutcome(e *api.Entry) httpOutcome {
+	if e.Pairing != "" || e.HTTPResponseOpen() {
+		return httpInconclusive
+	}
+	if h2 := e.HTTP2; h2 != nil {
+		if h2.Outcome != "complete" {
+			return httpInconclusive
+		}
+		if grpc := h2.GRPC; grpc != nil {
+			if grpc.Status == nil {
+				return httpInconclusive
+			}
+			if *grpc.Status != 0 {
+				return httpFailure
+			}
+		}
+	}
+	code := httpStatusCode(e)
+	switch {
+	case code >= 400 && code < 600:
+		return httpFailure
+	case e.Status == "success" && (code == http.StatusSwitchingProtocols || (code >= 200 && code < 400)):
+		return httpSuccess
+	default:
+		return httpInconclusive
+	}
 }
 
 func compareHTTP(entries []*api.Entry, failure *api.Entry, window queryWindow, sameCaller bool) comparisonResponse {
@@ -132,11 +170,16 @@ func compareHTTP(entries []*api.Entry, failure *api.Entry, window queryWindow, s
 			continue
 		}
 		res.Coverage.SameRoute++
-		if !isHTTPSuccess(e) {
+		switch comparisonHTTPOutcome(e) {
+		case httpFailure:
 			res.Coverage.SameRouteFailures++
 			continue
+		case httpInconclusive:
+			res.Coverage.SameRouteInconclusive++
+			continue
+		case httpSuccess:
+			res.Coverage.SameRouteSuccesses++
 		}
-		res.Coverage.SameRouteSuccesses++
 		d := e.Timestamp.Sub(failure.Timestamp).Abs()
 		if best == nil || d < bestDelta || (d == bestDelta && e.Seq > best.Seq) {
 			best, bestDelta = e, d
@@ -145,6 +188,10 @@ func compareHTTP(entries []*api.Entry, failure *api.Entry, window queryWindow, s
 	res.Coverage.RetainedSince, res.Coverage.RetainedUntil = retained.Oldest, retained.Newest
 	if best == nil {
 		switch {
+		case res.Coverage.SameRouteInconclusive > 0:
+			res.Reason = "no confirmed success among retained same-route calls in the window (" +
+				strconv.Itoa(res.Coverage.SameRouteFailures) + " other failures, " +
+				strconv.Itoa(res.Coverage.SameRouteInconclusive) + " inconclusive)"
 		case res.Coverage.SameRoute > 0:
 			res.Reason = "every retained call to this route in the window failed (" +
 				strconv.Itoa(res.Coverage.SameRouteFailures) + " other failures, no success)"
@@ -161,8 +208,9 @@ func compareHTTP(entries []*api.Entry, failure *api.Entry, window queryWindow, s
 	delta := best.Timestamp.Sub(failure.Timestamp).Milliseconds()
 	res.TimeDeltaMs = &delta
 	diff := &comparisonDifferences{
-		StatusCode: []int{res.Failure.StatusCode, success.StatusCode},
-		ElapsedMs:  []int64{failure.ElapsedMs, best.ElapsedMs},
+		StatusCode:     []int{res.Failure.StatusCode, success.StatusCode},
+		ElapsedMs:      []int64{failure.ElapsedMs, best.ElapsedMs},
+		LatencyUnknown: [2]bool{res.Failure.LatencyUnknown, success.LatencyUnknown},
 	}
 	if fq, sq := queryOf(failure.Request.Path), queryOf(best.Request.Path); fq != sq {
 		diff.Query = []string{fq, sq}
@@ -180,14 +228,10 @@ func compareHTTP(entries []*api.Entry, failure *api.Entry, window queryWindow, s
 }
 
 func compactHTTP(e *api.Entry) httpExample {
-	code := e.Response.StatusCode
-	if code == 0 {
-		code = e.StatusCode
-	}
 	return httpExample{
 		ID: e.ID, Timestamp: e.Timestamp, Src: endpointText(e.Source), Dst: endpointText(e.Destination),
-		Method: e.Request.Method, Host: e.Request.Host, Path: capRunes(e.Request.Path, 512), StatusCode: code,
-		Status: e.Status, ElapsedMs: e.ElapsedMs, Pairing: e.Pairing, RequestSize: e.Request.Size,
+		Method: e.Request.Method, Host: e.Request.Host, Path: capRunes(e.Request.Path, 512), StatusCode: httpStatusCode(e),
+		Status: e.Status, ElapsedMs: e.ElapsedMs, LatencyUnknown: !e.HasLatency(), Pairing: e.Pairing, RequestSize: e.Request.Size,
 		ContentType: e.Response.ContentType, Response: capRunes(e.Response.Summary, 256), TraceID: e.TraceID,
 	}
 }

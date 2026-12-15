@@ -168,6 +168,14 @@ func (c *captureScope) publish(owners map[netip.Addr]string, since time.Time) bo
 	return changed
 }
 
+// Unscoped workers do not need a capture generation for correlation.
+func (s *Server) ingestGeneration(generation string) string {
+	if s.scope == nil {
+		return ""
+	}
+	return generation
+}
+
 func (c *captureScope) accepts(generation string) bool {
 	if c == nil {
 		return true

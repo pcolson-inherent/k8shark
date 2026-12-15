@@ -133,13 +133,14 @@ user-visible capability.
   paused while on-demand capture is stopped.
 - **REST API**: `/api/entries` (filter, `since`/`until` half-open, cursor pagination, `sort=elapsedMs`),
   `/api/entry/{id}`, `/api/entry/{id}/comparison` (nearest retained HTTP success on the same dst/host/method/
-  path, optional `sameCaller`, differences + same-route coverage), `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
+  path, optional `sameCaller`, timing-aware differences and same-route success/failure/inconclusive counts), `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
   `http_route`/any field, ranked by `count|errors|errorRate|p95|p50` before `limit`, `minCount`),
   `/api/error-clusters` (namespace-qualified signatures, baseline seen/absent/unknown), `/api/traffic/diff`
   (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded;
   `direction=outbound|inbound` around `focus`, `examples=true`, per-edge `protocols`, `focusCandidates`),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/policy-verdicts`, `/api/appsec`,
-  `/api/namespaces/flows`, capture session endpoints.
+  `/api/namespaces/flows`, capture session endpoints. Summary, graph and diff report latency
+  sample counts separately from volume. Diff marks percentile deltas unavailable when either group has no timing samples.
 - **Observation coverage history** (`GET /api/coverage`): bounded worker heartbeat/lifecycle and relay-wide
   Hubble evidence, with separate entry-buffer occupancy. Requires an API token; see `docs/observation-coverage.md`.
 - **Kubernetes change timeline** (`GET /api/changes`, opt-in `changes.enabled`/`--change-timeline`):
@@ -168,7 +169,9 @@ user-visible capability.
   `/api/capture/session` is served from the 5 s reconcile pass's snapshot (`observedAt`; refreshed on
   start/stop/expiry, live read only past 10 s), so Kubernetes API calls don't grow with open dashboards.
 - **Continuous export**: JSONL file (rotating, writable volume in Helm, `k8shark_hub_export_file_disabled`) and
-  batched webhook (`hub.export.file` / `hub.export.webhook`, both unset by default).
+  batched webhook (`hub.export.file` / `hub.export.webhook`, both unset by default). A 32 MiB payload
+  budget covers queued entries and in-flight webhook bodies. The hub closes worker sockets before the
+  final export drain and counts entries dropped at the shutdown deadline.
 - **Hubble integration** (`--hubble-relay`, h2c or TLS/mTLS, hand-rolled gRPC): streams Cilium PolicyVerdict +
   Drop events while someone is watching; `/api/policies` joins CNP/CCNP/NetworkPolicy inventory with live
   allowed/denied/audit counters (incl. implicit default-deny); `/api/policy-verdicts` (`policy_verdicts.go`)
@@ -235,13 +238,13 @@ user-visible capability.
 - **Capture controls**: start/stop on-demand sessions with duration, restart during stopping, "capture off"
   state, auto-off notice.
 - **Exports**: JSON (fetches full entries; unavailable details remain marked `compact` in a `-partial` file),
-  CSV (summary columns), PCAP (synthetic packets reconstructed from entries, with only full entries in the local fallback).
+  CSV (summary columns), PCAP (synthetic packets reconstructed from retained entries; an explicit partial export uses only full visible rows when the hub export fails).
 - Light/dark theme, keyboard sorting and row navigation, a focus-trapped comparison dialog with focus
   restoration, and a resizable detail panel.
 
 ### MCP server (`k8shark mcp`, stdio JSON-RPC, no SDK)
 - Tools: `get_stats`, `list_entries` (bounded JSON pages, `nextCursor`, `sort: newest|slowest`), `get_entry`
-  (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`, `direction`, `rank_by`,
+  (`detail: summary|full`), with pairing and timing state in compact list and detail results, `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`, `direction`, `rank_by`,
   `include_examples`, per-edge protocols, candidates for an ambiguous focus),
   `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `find_policy_verdicts`
   (Cilium drop evidence, coverage-aware), `compare_http_examples` (failure vs nearest success),

@@ -7,9 +7,10 @@ import (
 )
 
 func TestDemoIncludesMetadataOnlyGRPC(t *testing.T) {
+	s := newSink("", "", "demo", discardLogger())
 	random := rand.New(rand.NewSource(42))
 	for seq := int64(0); seq < 20; seq++ {
-		e := genEntry(random, "demo", "192.0.2.1", seq)
+		e := s.genEntry(random, "demo", "192.0.2.1", seq)
 		if e.HTTP2 == nil || e.HTTP2.GRPC == nil {
 			continue
 		}

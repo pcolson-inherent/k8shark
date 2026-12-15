@@ -180,12 +180,12 @@ func TestReadToolsRelayHubQueries(t *testing.T) {
 		{
 			name: "timeline with arguments", tool: "get_timeline", path: "/api/timeline",
 			args:    map[string]any{"filter": filter, "since": "15m", "until": "1m", "bucket_seconds": 30},
-			query:   url.Values{"filter": {filter}, "since": {"15m"}, "until": {"1m"}, "bucket": {"30"}},
+			query:   url.Values{"filter": {filter}, "since": {"15m"}, "until": {"1m"}, "bucket": {"30"}, "endExclusive": {"true"}},
 			hubBody: `{"bucketSeconds":30,"buckets":[{"start":"2026-03-10T12:00:00Z","entries":12,"errors":2}]}`,
 		},
 		{
 			name: "timeline defaults", tool: "get_timeline", path: "/api/timeline",
-			query: url.Values{}, hubBody: `{"bucketSeconds":60,"buckets":[]}`,
+			query: url.Values{"endExclusive": {"true"}}, hubBody: `{"bucketSeconds":60,"buckets":[]}`,
 		},
 		{
 			name: "workers", tool: "get_workers", path: "/api/workers",

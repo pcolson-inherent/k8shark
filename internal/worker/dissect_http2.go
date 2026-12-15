@@ -178,6 +178,10 @@ func (c *h2Pair) stopLocked(reason string) {
 }
 
 func (p *pipeline) sniffHTTP2(br *bufio.Reader, wire *httpWireReader, d *h2Direction) bool {
+	first, _ := br.Peek(1)
+	if len(first) == 0 || (first[0] != 'P' && first[0] != 0) {
+		return false
+	}
 	prefix, _ := br.Peek(4)
 	var client bool
 	switch {
@@ -736,7 +740,7 @@ func (c *h2Pair) emit(id uint32, s *h2Stream, outcome, reason string) {
 	}
 	src, dst := c.client.endpoints()
 	e := &api.Entry{
-		ID: c.p.node + "-" + strconv.FormatUint(c.p.seq.Add(1), 36), Protocol: api.ProtocolHTTP,
+		ID: c.p.sink.nextEntryID(), Protocol: api.ProtocolHTTP,
 		Timestamp: ts, LatencyUnknown: true, Node: c.p.node, NodeIP: c.p.nodeIP, Source: src, Destination: dst,
 		Request: req, HTTP2: detail, L4: c.p.snapshotL4(c.key),
 	}

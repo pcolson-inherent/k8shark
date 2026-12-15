@@ -27,8 +27,8 @@ func TestApplyCaptureProfile(t *testing.T) {
 		{name: "full", profile: ProfileFull, bodies: true, wantHeaders: HeadersAll},
 		{name: "full with essential headers", headers: HeadersEssential, bodies: true, wantHeaders: HeadersEssential,
 			trim: entryTrim{headers: true}},
-		{name: "full without bodies trims nothing", explicit: []string{"capture-bodies"},
-			set: func(o *Options) { o.CaptureBodies = false }, wantHeaders: HeadersAll},
+		{name: "full without bodies", explicit: []string{"capture-bodies"},
+			set: func(o *Options) { o.CaptureBodies = false }, wantHeaders: HeadersAll, trim: entryTrim{bodies: true}},
 		{name: "metadata", profile: ProfileMetadata, raw: -1, wantHeaders: HeadersEssential,
 			trim: entryTrim{payloads: true, raw: true, headers: true}},
 		{name: "metadata with bodies back", profile: ProfileMetadata, explicit: []string{"capture-bodies"},
@@ -265,7 +265,7 @@ func TestMetadataProfileDemoFeed(t *testing.T) {
 	_, s := profilePipeline(t, ProfileMetadata)
 	rnd := rand.New(rand.NewSource(1))
 	for seq := range 300 {
-		s.emit(genEntry(rnd, "n", "", int64(seq)))
+		s.emit(s.genEntry(rnd, "n", "", int64(seq)))
 		for _, e := range drain(s) {
 			for _, pl := range []api.Payload{e.Request, e.Response} {
 				if pl.Body != "" || pl.Raw != nil || pl.Headers["accept"] != "" {

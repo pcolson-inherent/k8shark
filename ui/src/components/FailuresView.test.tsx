@@ -67,6 +67,34 @@ it("renders retained failure groups and treats an unknown baseline as unknown", 
   expect(screen.getByText("+25")).toBeVisible();
 });
 
+it.each(["select", "column"])("keeps %s increase sorting consistent with the baseline", async (control) => {
+  const params = stubClusters();
+  render(<FailuresView filter="" range={range} onExamples={vi.fn()} />);
+  const rank = screen.getByLabelText("Rank by");
+  const increase = screen.getByRole("option", { name: "Count increase" });
+  const change = () => screen.findByRole("button", { name: "Count change" });
+  expect(increase).toBeDisabled();
+  expect(await change()).toBeDisabled();
+  expect(params().get("rank")).toBe("count");
+
+  fireEvent.change(screen.getByLabelText("Baseline"), { target: { value: "previous" } });
+  expect(increase).toBeEnabled();
+  expect(await change()).toBeEnabled();
+  if (control === "select") fireEvent.change(rank, { target: { value: "increase" } });
+  else fireEvent.click(await change());
+  expect(params().get("rank")).toBe("increase");
+  expect(params().get("baselineSince")).toBe("2026-01-01T09:55:00.000Z");
+  expect(await screen.findByRole("columnheader", { name: "Count change" })).toHaveAttribute("aria-sort", "descending");
+
+  fireEvent.change(screen.getByLabelText("Baseline"), { target: { value: "none" } });
+  expect(rank).toHaveValue("count");
+  expect(increase).toBeDisabled();
+  expect(await change()).toBeDisabled();
+  expect(await screen.findByRole("columnheader", { name: "Count" })).toHaveAttribute("aria-sort", "descending");
+  expect(await screen.findByRole("columnheader", { name: "Count change" })).not.toHaveAttribute("aria-sort");
+  expect(Object.fromEntries(params())).toEqual({ ...range, rank: "count" });
+});
+
 it("ranks fixed ranges and applies preceding or custom baseline bounds", async () => {
   const params = stubClusters();
   render(<FailuresView filter="" range={range} onExamples={vi.fn()} />);

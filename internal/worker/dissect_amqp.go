@@ -107,14 +107,14 @@ func (p *pipeline) consumeAMQPID(c connID, r io.Reader, isClient bool) {
 			}
 		case amqpFrameBody:
 			if pend := channels[ch]; pend != nil {
-				pend.total += full
-				if room := p.bodyCap - len(pend.body); room > 0 {
+				if room := p.bodyCap - len(pend.body); p.captureBodies && len(pend.body) == pend.total && room > 0 {
 					take := len(payload)
 					if take > room {
 						take = room
 					}
 					pend.body = append(pend.body, payload[:take]...)
 				}
+				pend.total += full
 				if uint64(pend.total) >= pend.bodySize {
 					p.emitAMQPContent(c, cr, pend)
 					delete(channels, ch)
@@ -416,6 +416,7 @@ func (p *pipeline) emitAMQPMethod(c connID, cr *capReader, info amqpMethodInfo) 
 func (p *pipeline) emitAMQPContent(c connID, cr *capReader, pend *amqpPending) {
 	summary := amqpSummary(pend.info, pend.bodySize)
 	req := amqpPayload(pend.info, summary, safeBody(string(pend.body)), int(pend.bodySize))
+	req.Truncated = p.captureBodies && uint64(len(pend.body)) < pend.bodySize
 	req.ContentType = pend.props.contentType
 	req.CorrelationID = pend.props.correlationID
 	req.ReplyTo = pend.props.replyTo
@@ -444,16 +445,18 @@ func amqpPayload(info amqpMethodInfo, summary, body string, size int) api.Payloa
 func (p *pipeline) emitAMQP(c connID, req, resp api.Payload, status string) {
 	src, dst := c.endpoints()
 	p.emit(&api.Entry{
-		ID:          p.node + "-amqp-" + strconv.FormatUint(p.seq.Add(1), 36),
-		Protocol:    api.ProtocolAMQP,
-		Timestamp:   time.Now(),
-		Node:        p.node,
-		NodeIP:      p.nodeIP,
-		Source:      src,
-		Destination: dst,
-		Request:     req,
-		Response:    resp,
-		Status:      status,
+		ID:             p.sink.nextEntryID(),
+		Protocol:       api.ProtocolAMQP,
+		OneWay:         true,
+		LatencyUnknown: true,
+		Timestamp:      time.Now(),
+		Node:           p.node,
+		NodeIP:         p.nodeIP,
+		Source:         src,
+		Destination:    dst,
+		Request:        req,
+		Response:       resp,
+		Status:         status,
 	})
 }
 

@@ -47,19 +47,23 @@ func (s *Server) handleGetCaptureStatus(ctx context.Context, _ map[string]any) (
 			State          string `json:"state"`
 			ExpiresAt      string `json:"expiresAt"`
 			IdleTimeout    string `json:"idleTimeout"`
-			DesiredWorkers int    `json:"desiredWorkers"`
-			ReadyWorkers   int    `json:"readyWorkers"`
+			DesiredWorkers *int   `json:"desiredWorkers"`
+			ReadyWorkers   *int   `json:"readyWorkers"`
 			Error          string `json:"error"`
 		}
 		if err := json.Unmarshal(body, &session); err != nil {
 			return "", fmt.Errorf("hub returned %d: %s", status, strings.TrimSpace(string(body)))
 		}
 		out.Mode, out.State, out.Error = "on-demand", session.State, session.Error
+		if status == http.StatusServiceUnavailable {
+			out.State = "unavailable"
+		} else {
+			out.DesiredWorkers, out.ReadyWorkers = session.DesiredWorkers, session.ReadyWorkers
+		}
 		out.IdleTimeout = session.IdleTimeout
 		if session.ExpiresAt != "" && !strings.HasPrefix(session.ExpiresAt, "0001-") {
 			out.ExpiresAt = session.ExpiresAt
 		}
-		out.DesiredWorkers, out.ReadyWorkers = &session.DesiredWorkers, &session.ReadyWorkers
 	default:
 		return "", fmt.Errorf("hub returned %d: %s", status, strings.TrimSpace(string(body)))
 	}
@@ -86,12 +90,22 @@ func (s *Server) handleGetCaptureStatus(ctx context.Context, _ map[string]any) (
 			out.Workers.Capturing++
 		}
 	}
-	out.Capturing = out.Workers.Capturing > 0 && (out.Mode == "continuous" || out.State == "running")
+	out.Capturing = out.Workers.Capturing > 0
 	switch {
+	case out.State == "unavailable":
+		out.Note = "Capture session state is unavailable; worker observations are reported separately."
+	case out.Capturing && out.Mode == "on-demand" && out.State == "starting":
+		out.Note = "Capture is active on some workers while the session is starting; coverage may be partial. Missing traffic is not evidence that nothing happened."
+	case out.Capturing && out.Mode == "on-demand" && out.State == "stopping":
+		out.Note = "Capture is still active on some workers while the session is stopping; coverage may be partial. Missing traffic is not evidence that nothing happened."
 	case out.Capturing:
-		out.Note = "Capture is active; an empty query result means no matching traffic was observed on capturing nodes."
-	case out.Mode == "on-demand" && out.State != "running":
+		out.Note = "Capture is active on reporting workers; missing traffic is not evidence that nothing happened on other nodes."
+	case out.Mode == "on-demand" && out.State == "stopped":
 		out.Note = "On-demand capture is not running: missing traffic does not mean nothing happened. A human can start a session from the dashboard."
+	case out.Mode == "on-demand" && out.State == "starting":
+		out.Note = "The session is starting, but no worker reports active capture yet; missing traffic is not evidence that nothing happened."
+	case out.Mode == "on-demand" && out.State == "stopping":
+		out.Note = "The session is stopping and no worker reports active capture; missing traffic is not evidence that nothing happened."
 	case out.Workers.Connected == 0:
 		out.Note = "No worker is connected: nothing is being captured. Check get_workers and the worker DaemonSet."
 	default:

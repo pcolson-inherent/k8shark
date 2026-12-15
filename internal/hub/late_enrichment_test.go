@@ -361,3 +361,70 @@ func TestLateEnrichmentCountsEachCrossingOnce(t *testing.T) {
 		t.Fatalf("crossings = %+v rev=%d", got.Crossings, got.Rev)
 	}
 }
+
+func TestLateDNSServerEnrichmentPreservesProtocolLabel(t *testing.T) {
+	for _, transport := range []string{"udp", "tcp"} {
+		t.Run(transport, func(t *testing.T) {
+			s := newLateServer(Options{Isolation: IsolationOptions{Enabled: true}})
+			e := &api.Entry{
+				ID:          "dns-entry",
+				Protocol:    api.ProtocolDNS,
+				Source:      api.Endpoint{IP: "10.0.0.2"},
+				Destination: api.Endpoint{IP: latePodIP, Port: 53, Name: "dns"},
+				Request:     api.Payload{DNS: &api.DNSDetail{Transport: transport}},
+			}
+			s.ingest(e)
+			if len(e.Crossings) != 0 || e.Source.Workload != "pg" {
+				t.Fatalf("unexpected ingest identity: source=%+v crossings=%+v", e.Source, e.Crossings)
+			}
+
+			s.resolver.learn(latePodIP, ref{name: "kube-dns", namespace: "kube-system", workload: "kube-dns"})
+			s.resolver.retryPending()
+			s.resolver.retryPending()
+
+			got := s.store.get(e.ID)
+			want := api.Endpoint{IP: latePodIP, Port: 53, Name: "dns", Namespace: "kube-system", Workload: "kube-dns"}
+			if got.Destination != want || got.Rev != 1 || len(got.Crossings) != 1 || got.Crossings[0].Via != crossingDirect {
+				t.Fatalf("corrected destination=%+v rev=%d crossings=%+v", got.Destination, got.Rev, got.Crossings)
+			}
+			if total, late := s.store.total.Load(), s.resolver.lateResolved(); total != 1 || late != 1 {
+				t.Fatalf("captures=%d late=%d, want one of each", total, late)
+			}
+			if counts := crossingCounts(s.isolation); !reflect.DeepEqual(counts, map[string]uint64{"direct db>kube-system": 1}) {
+				t.Fatalf("crossing counts = %v", counts)
+			}
+		})
+	}
+}
+
+func TestLateEnrichmentExpiryWithIPReuse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+		rev  int
+	}{
+		{"just before", maxPendingAge - time.Nanosecond, 1},
+		{"at deadline", maxPendingAge, 0},
+		{"after deadline", maxPendingAge + time.Nanosecond, 0},
+		{"after long pause", 10 * maxPendingAge, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newLateServer(Options{Isolation: IsolationOptions{Enabled: true}})
+			now := time.Unix(1000, 0)
+			s.resolver.now = func() time.Time { return now }
+			s.ingest(lateEntry("old"))
+			now = now.Add(tc.age)
+			s.resolver.learn(latePodIP, ref{name: "replacement", namespace: "other", workload: "replacement"})
+			s.resolver.retryPending()
+
+			got := s.store.get("old")
+			if int(got.Rev) != tc.rev || len(got.Crossings) != tc.rev || s.resolver.lateResolved() != int64(tc.rev) {
+				t.Fatalf("source=%+v rev=%d crossings=%+v late=%d, want %d corrections",
+					got.Source, got.Rev, got.Crossings, s.resolver.lateResolved(), tc.rev)
+			}
+			if len(s.resolver.pending) != 0 {
+				t.Fatal("completed or expired retry stayed pending")
+			}
+		})
+	}
+}

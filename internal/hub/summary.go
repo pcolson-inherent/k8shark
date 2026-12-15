@@ -13,16 +13,17 @@ import (
 // GroupSummary is one row of /api/summary: the buffered traffic aggregated
 // over one value of the group-by key. Latency percentiles come from ElapsedMs.
 type GroupSummary struct {
-	Key       string    `json:"key"`
-	Count     int64     `json:"count"`
-	Errors    int64     `json:"errors"`
-	Warnings  int64     `json:"warnings"`
-	Protocols []string  `json:"protocols,omitempty"`
-	P50Ms     int64     `json:"p50Ms"`
-	P95Ms     int64     `json:"p95Ms"`
-	MaxMs     int64     `json:"maxMs"`
-	FirstSeen time.Time `json:"firstSeen"`
-	LastSeen  time.Time `json:"lastSeen"`
+	Key            string    `json:"key"`
+	Count          int64     `json:"count"`
+	Errors         int64     `json:"errors"`
+	Warnings       int64     `json:"warnings"`
+	Protocols      []string  `json:"protocols,omitempty"`
+	LatencySamples int       `json:"latencySamples"` // zero means the percentiles are unavailable
+	P50Ms          int64     `json:"p50Ms"`
+	P95Ms          int64     `json:"p95Ms"`
+	MaxMs          int64     `json:"maxMs"`
+	FirstSeen      time.Time `json:"firstSeen"`
+	LastSeen       time.Time `json:"lastSeen"`
 }
 
 type summaryResponse struct {
@@ -163,6 +164,7 @@ func aggregateGroups(entries []*api.Entry, groupBy string) []GroupSummary {
 		}
 		sort.Strings(a.Protocols)
 		sort.Slice(a.elapsed, func(i, j int) bool { return a.elapsed[i] < a.elapsed[j] })
+		a.LatencySamples = len(a.elapsed)
 		a.P50Ms = percentile(a.elapsed, 50)
 		a.P95Ms = percentile(a.elapsed, 95)
 		if n := len(a.elapsed); n > 0 {
@@ -175,6 +177,12 @@ func aggregateGroups(entries []*api.Entry, groupBy string) []GroupSummary {
 
 func rankSummary(groups []GroupSummary, sortBy string, desc bool) {
 	slices.SortFunc(groups, func(a, b GroupSummary) int {
+		if (sortBy == "p50" || sortBy == "p95") && (a.LatencySamples == 0) != (b.LatencySamples == 0) {
+			if a.LatencySamples == 0 {
+				return 1
+			}
+			return -1
+		}
 		var n int
 		switch sortBy {
 		case "count":

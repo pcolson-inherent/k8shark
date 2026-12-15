@@ -54,11 +54,14 @@ export function FailuresView({ filter, range, onExamples }: {
       <ExplainConnection range={range} />
       <div className="top-controls">
         <BaselineControl value={baseline} previous={() => precedingRange(range ?? trailingRange(DEFAULT_LIVE_MINUTES))}
-          onChange={setBaseline} allowNone />
+          onChange={(next) => {
+            setBaseline(next);
+            if (next === null && rank === "increase") setRank("count");
+          }} allowNone />
         <label>
           Rank by{" "}
           <select value={rank} onChange={(event) => setRank(event.target.value as Rank)}>
-            {RANKS.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
+            {RANKS.map(({ key, label }) => <option key={key} value={key} disabled={key === "increase" && baseline === null}>{label}</option>)}
           </select>
         </label>
         {!range && baseline !== null && <span className="top-total">Current · Last {DEFAULT_LIVE_MINUTES} minutes</span>}
@@ -88,7 +91,7 @@ export function FailuresView({ filter, range, onExamples }: {
                 <button type="button" className="th-sort" onClick={() => setRank("count")}>Count</button>
               </th>
               <th scope="col" className="num" aria-sort={rank === "increase" ? "descending" : undefined}>
-                <button type="button" className="th-sort" onClick={() => setRank("increase")}>Count change</button>
+                <button type="button" className="th-sort" disabled={baseline === null} onClick={() => setRank("increase")}>Count change</button>
               </th>
               <th scope="col" aria-sort={rank === "new" ? "descending" : undefined}>
                 <button type="button" className="th-sort" onClick={() => setRank("new")}>First seen</button>

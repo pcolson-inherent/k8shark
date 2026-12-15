@@ -1,3 +1,4 @@
+import { hasMeasuredLatency } from "../entryLatency";
 import { useMemo } from "react";
 import { Modal } from "./Modal";
 import { useEntryDetail, type DetailState } from "../useEntryDetail";
@@ -78,7 +79,7 @@ function BodyDiff({ a, b }: { a: string; b: string }) {
 const META_ROWS: Array<[string, (e: Entry) => string]> = [
   ["protocol", (e) => e.protocol],
   ["status", (e) => String(e.statusCode || e.status || "—")],
-  ["latency", (e) => e.latencyUnknown ? "—" : `${e.elapsedMs} ms`],
+  ["latency", (e) => hasMeasuredLatency(e) ? `${e.elapsedMs} ms` : "—"],
   ["time", (e) => new Date(e.timestamp).toLocaleString([], { hour12: false })],
   ["source", (e) => e.src.name || e.src.ip],
   ["destination", (e) => e.dst.name || e.dst.ip],

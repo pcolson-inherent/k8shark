@@ -45,21 +45,21 @@ func TestHandleTrafficDiff(t *testing.T) {
 		b, c, delta                                                           diffMetrics
 	}{
 		{"default before limit", "10", "20", "20", "30", "", "full", "full", "/errors", "appeared", 4,
-			diffMetrics{}, diffMetrics{1, 1, 1, 50, 50}, diffMetrics{1, 1, 1, 50, 50}},
+			diffMetrics{}, diffMetrics{1, 1, 1, 50, 50, 1}, diffMetrics{1, 1, 1, 0, 0, 1}},
 		{"p95 rank and route grouping", "10", "20", "20", "30", "&rank=p95Delta", "full", "full", "/latency", "both", 4,
-			diffMetrics{1, 0, 0, 4, 4}, diffMetrics{1, 0, 0, 500, 500}, diffMetrics{0, 0, 0, 496, 496}},
+			diffMetrics{1, 0, 0, 4, 4, 1}, diffMetrics{1, 0, 0, 500, 500, 1}, diffMetrics{0, 0, 0, 496, 496, 0}},
 		{"volume and min count", "10", "20", "20", "30", "&rank=volumeDelta&minCount=3", "full", "full", "/steady", "both", 1,
-			diffMetrics{2, 0, 0, 5, 6}, diffMetrics{4, 0, 0, 8, 10}, diffMetrics{2, 0, 0, 3, 4}},
+			diffMetrics{2, 0, 0, 5, 6, 2}, diffMetrics{4, 0, 0, 8, 10, 4}, diffMetrics{2, 0, 0, 3, 4, 2}},
 		{"partial baseline", "5", "20", "20", "30", "", "partial", "full", "/errors", "appeared", 4,
-			diffMetrics{}, diffMetrics{1, 1, 1, 50, 50}, diffMetrics{1, 1, 1, 50, 50}},
+			diffMetrics{}, diffMetrics{1, 1, 1, 50, 50, 1}, diffMetrics{1, 1, 1, 0, 0, 1}},
 		{"missing baseline", "5", "10", "20", "30", "", "none", "full", "/errors", "unknown", 3,
-			diffMetrics{}, diffMetrics{1, 1, 1, 50, 50}, diffMetrics{1, 1, 1, 50, 50}},
+			diffMetrics{}, diffMetrics{1, 1, 1, 50, 50, 1}, diffMetrics{1, 1, 1, 0, 0, 1}},
 		{"missing current", "19", "20", "31", "40", "", "full", "none", "", "", 0,
 			diffMetrics{}, diffMetrics{}, diffMetrics{}},
 		{"covered but filtered out", "10", "20", "20", "30", "&filter=request.path%20%3D%3D%20%22%2Fgone%22", "full", "full", "/gone", "disappeared", 1,
-			diffMetrics{1, 1, 1, 15, 15}, diffMetrics{}, diffMetrics{-1, -1, -1, -15, -15}},
+			diffMetrics{1, 1, 1, 15, 15, 1}, diffMetrics{}, diffMetrics{-1, -1, -1, 0, 0, -1}},
 		{"partial current end", "10", "20", "20", "31", "", "full", "partial", "/boundary", "appeared", 5,
-			diffMetrics{}, diffMetrics{1, 1, 1, 999, 999}, diffMetrics{1, 1, 1, 999, 999}},
+			diffMetrics{}, diffMetrics{1, 1, 1, 999, 999, 1}, diffMetrics{1, 1, 1, 0, 0, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := fmt.Sprintf("/api/traffic/diff?groupBy=http_route&limit=1&baselineSince=%s&baselineUntil=%s&currentSince=%s&currentUntil=%s%s",
@@ -75,7 +75,8 @@ func TestHandleTrafficDiff(t *testing.T) {
 				t.Fatalf("response: %+v", got)
 			}
 			if tc.key != "" {
-				want := diffGroup{Key: "shop/db GET " + tc.key, Baseline: tc.b, Current: tc.c, Delta: tc.delta, Novelty: tc.novelty}
+				want := diffGroup{Key: "shop/db GET " + tc.key, Baseline: tc.b, Current: tc.c, Delta: tc.delta, Novelty: tc.novelty,
+					LatencyDeltaUnavailable: tc.b.LatencySamples == 0 || tc.c.LatencySamples == 0}
 				if got.Groups[0] != want {
 					t.Fatalf("group = %+v, want %+v", got.Groups[0], want)
 				}
@@ -153,5 +154,55 @@ func TestHTTPRouteFilterMatchesGroupedTraffic(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil ||
 		len(got) != 2 || got[0].Request.Path != "/Cart" || got[1].Request.Path != "/Cart?user=42" {
 		t.Fatalf("status = %d, decode = %v: %s", rec.Code, err, rec.Body)
+	}
+}
+
+func TestTrafficDiffRanksComparableLatencyBeforeUnavailable(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	add := func(ts int64, path string, elapsed int64, unpaired bool) {
+		e := mkEntry(time.Unix(ts, 0), api.ProtocolHTTP, "success", elapsed, api.Endpoint{}, api.Endpoint{Workload: "svc"})
+		e.Request.Method, e.Request.Path = "GET", path
+		if unpaired {
+			e.Pairing = api.PairingUnpairedRequest
+			e.Status = "error"
+		}
+		s.store.add(e)
+	}
+	add(10, "/loses-timing", 100, false)
+	add(20, "/loses-timing", 0, true)
+	add(11, "/gains-timing", 0, true)
+	add(21, "/gains-timing", 100, false)
+	add(12, "/comparable", 5, false)
+	add(22, "/comparable", 0, false)
+	add(30, "/outside", 0, false)
+
+	for _, limit := range []int{1, 3} {
+		path := fmt.Sprintf("/api/traffic/diff?groupBy=http_route&rank=p95Delta&limit=%d&baselineSince=10&baselineUntil=20&currentSince=20&currentUntil=30", limit)
+		rec := httptest.NewRecorder()
+		s.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var got diffResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("status = %d, decode = %v: %s", rec.Code, err, rec.Body)
+		}
+		if len(got.Groups) != limit || got.Coverage != (diffCoverage{"full", "full"}) {
+			t.Fatalf("response: %+v", got)
+		}
+		first := got.Groups[0]
+		if first.Key != "svc GET /comparable" || first.LatencyDeltaUnavailable ||
+			first.Delta.P50 != -5 || first.Delta.P95 != -5 || first.Current.P95 != 0 || first.Current.LatencySamples != 1 {
+			t.Fatalf("comparable delta: %+v", first)
+		}
+		for _, group := range got.Groups[1:] {
+			wantBaselineSamples, wantErrorsDelta := 0, int64(-1)
+			if group.Key == "svc GET /loses-timing" {
+				wantBaselineSamples, wantErrorsDelta = 1, 1
+			}
+			if !group.LatencyDeltaUnavailable || group.Delta.P50 != 0 || group.Delta.P95 != 0 ||
+				group.Baseline.LatencySamples != wantBaselineSamples || group.Current.LatencySamples != 1-wantBaselineSamples ||
+				group.Baseline.Count != 1 || group.Current.Count != 1 ||
+				group.Delta.Errors != wantErrorsDelta || group.Delta.ErrorRate != float64(wantErrorsDelta) {
+				t.Errorf("unavailable delta: %+v", group)
+			}
+		}
 	}
 }

@@ -17,26 +17,31 @@ export function useFields(): FieldsState {
   const [fields, setFields] = useState<FieldMeta[]>([]);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
+    let pending = false;
 
     const load = async () => {
+      if (pending) return;
+      pending = true;
       try {
-        const res = await fetch("/api/fields");
+        const res = await fetch("/api/fields", { signal: controller.signal });
         if (!res.ok) return;
         const data: FieldsResponse = await res.json();
-        if (!cancelled && Array.isArray(data.fields)) {
+        if (!controller.signal.aborted && Array.isArray(data.fields)) {
           setFields(data.fields);
         }
       } catch {
         // fail-soft: keep last-known fields, don't clear on transient errors.
+      } finally {
+        pending = false;
       }
     };
 
     load();
     const id = setInterval(load, POLL_MS);
     return () => {
-      cancelled = true;
       clearInterval(id);
+      controller.abort();
     };
   }, []);
 

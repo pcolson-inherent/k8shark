@@ -461,7 +461,7 @@ func (s *Server) registerTools() {
 				"description": "Only entries at/after this time: " + timeFormatDesc,
 			}, map[string]any{
 				"type":        "string",
-				"description": "Only entries at/before this time (same formats as since).",
+				"description": "Only entries before this time (exclusive; same formats as since).",
 			}
 	}
 	sinceProp, untilProp := timeProps()
@@ -514,7 +514,8 @@ func (s *Server) registerTools() {
 		{
 			name: "get_traffic_summary",
 			description: "Aggregate the buffered traffic per group: entry count, error/warning counts, protocols and " +
-				"latency percentiles (p50/p95/max) per workload, namespace, or any filter field. total counts matching " +
+				"latency percentiles (p50/p95/max) per workload, namespace, or any filter field. A latencySamples count of zero means " +
+				"percentiles are unavailable. total counts matching " +
 				"entries once. For workload and namespace, an entry contributes once to each distinct known endpoint " +
 				"group, so cross-group traffic counts in both groups. Use totalContributions (sum of group counts before " +
 				"the limit) as the denominator for shares of grouped traffic. The fastest way to answer " +
@@ -541,7 +542,8 @@ func (s *Server) registerTools() {
 			name: "get_service_graph",
 			description: "Get the service dependency graph from buffered traffic: one directed src→dst edge per " +
 				"workload pair (falling back to pod/service name, then IP) with call count, error/warning counts, " +
-				"per-protocol counts and latency percentiles (p50/p95/max), ranked by rank_by. totalEdges counts all " +
+				"per-protocol counts and latency percentiles (p50/p95/max), ranked by rank_by. A latencySamples count of zero means " +
+				"percentiles are unavailable. totalEdges counts all " +
 				"matching edges before the limit; truncated is true if only a subset is returned. Use it to walk the call " +
 				"chain around an incident before assigning blame to a single hop: focus on a service, then direction=" +
 				"inbound for its callers or outbound for its dependencies. If an unqualified focus names several " +
@@ -573,14 +575,15 @@ func (s *Server) registerTools() {
 			name: "diff_traffic",
 			description: "Compare two traffic windows over one retained snapshot. Returns per-group counts, errors, " +
 				"error rates and latency percentiles with deltas, window coverage and whether a group appeared, disappeared or exists in both. " +
+				"Each side reports latencySamples. When latencyDeltaUnavailable is true, the p50 and p95 deltas are unavailable. " +
 				"Use lookback for adjacent windows of equal length or provide all four explicit bounds.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"baseline_since": map[string]any{"type": "string", "description": "Start of the baseline (\"before\") window: " + timeFormatDesc},
-					"baseline_until": map[string]any{"type": "string", "description": "End of the baseline window (same formats as baseline_since)."},
-					"current_since":  map[string]any{"type": "string", "description": "Start of the current (\"during\"/\"after\") window: " + timeFormatDesc},
-					"current_until":  map[string]any{"type": "string", "description": "End of the current window (same formats as current_since)."},
+					"baseline_since": map[string]any{"type": "string", "description": "Inclusive start of the baseline (\"before\") window: " + timeFormatDesc},
+					"baseline_until": map[string]any{"type": "string", "description": "Exclusive end of the baseline window (same formats as baseline_since)."},
+					"current_since":  map[string]any{"type": "string", "description": "Inclusive start of the current (\"during\"/\"after\") window: " + timeFormatDesc},
+					"current_until":  map[string]any{"type": "string", "description": "Exclusive end of the current window (same formats as current_since)."},
 					"group_by":       map[string]any{"type": "string", "description": groupByDesc},
 					"filter":         map[string]any{"type": "string", "description": filterDesc},
 					"lookback":       map[string]any{"type": "string", "description": "Length of each adjacent window, e.g. 10m. Omit the four explicit bounds when using this."},
@@ -661,7 +664,8 @@ func (s *Server) registerTools() {
 			description: "Namespace-to-namespace crossings classified by the hub: per edge via (direct|ingress), " +
 				"expected or unexpected against the allow-list, evidence signals, protocol counts, Cilium " +
 				"forwarded/dropped/audit counts and example IDs, unexpected edges first, plus coverage. " +
-				"Says enabled=false when isolation analysis is off.",
+				"totalEdges counts all matching edges before the hub's 500-edge cap; truncated is true if " +
+				"only a subset is returned. Says enabled=false when isolation analysis is off.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -816,6 +820,7 @@ func (s *Server) handleGetEntry(ctx context.Context, args map[string]any) (strin
 		return "", fmt.Errorf("decoding entry: %w", err)
 	}
 	if argString(args, "detail") != "full" {
+		e.LatencyUnknown = !e.HasLatency()
 		e.Request = payloadSummary(e.Request)
 		e.Response = payloadSummary(e.Response)
 		if e.L4 != nil {
@@ -826,10 +831,14 @@ func (s *Server) handleGetEntry(ctx context.Context, args map[string]any) (strin
 }
 
 func payloadSummary(p api.Payload) api.Payload {
-	return api.Payload{
+	summary := api.Payload{
 		Summary: p.Summary, Size: p.Size, Method: p.Method, Path: p.Path,
 		StatusCode: p.StatusCode, ContentType: p.ContentType,
 	}
+	if p.HTTP != nil && p.HTTP.BodyState != "" {
+		summary.HTTP = &api.HTTPDetail{BodyState: p.HTTP.BodyState}
+	}
+	return summary
 }
 
 // handleTrafficSummary proxies /api/summary: per-group counts, error totals
@@ -903,7 +912,7 @@ func (s *Server) handleGetServiceGraph(ctx context.Context, args map[string]any)
 // handleTimeline proxies /api/timeline: zero-filled per-bucket entry/error
 // counts across the requested window (default: last 15 minutes).
 func (s *Server) handleTimeline(ctx context.Context, args map[string]any) (string, error) {
-	q := url.Values{}
+	q := url.Values{"endExclusive": {"true"}}
 	if f := argString(args, "filter"); f != "" {
 		q.Set("filter", f)
 	}

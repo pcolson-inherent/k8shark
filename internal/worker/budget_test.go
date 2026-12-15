@@ -130,14 +130,14 @@ func TestPendingBudgetReleasedOnEveryExit(t *testing.T) {
 	question := layers.DNSQuestion{Name: []byte("a.local"), Type: layers.DNSTypeA, Class: layers.DNSClassIN}
 	client, server := api.Endpoint{IP: "10.0.0.1", Port: 5000}, api.Endpoint{IP: "10.0.0.53", Port: 53}
 	query := func(p *pipeline, id uint16) {
-		p.dnsQuery(client, server, "udp", &layers.DNS{ID: id, Questions: []layers.DNSQuestion{question}}, []byte("raw"))
+		p.dnsQuery(client, server, "udp", &layers.DNS{ID: id, Questions: []layers.DNSQuestion{question}}, []byte("raw"), time.Now())
 	}
 	answer := func(p *pipeline, id uint16) {
-		p.dnsResponse(client, server, "udp", &layers.DNS{ID: id, QR: true, Questions: []layers.DNSQuestion{question}}, []byte("raw"))
+		p.dnsResponse(client, server, "udp", &layers.DNS{ID: id, QR: true, Questions: []layers.DNSQuestion{question}}, []byte("raw"), time.Now())
 	}
 	key := budgetConn(40000).key()
 	mongo := func(p *pipeline, id int32) {
-		p.mongoStore(key, id, mongoPendingFor("find", "users", "shop", client, server, nil))
+		p.mongoStore(key, id, mongoPendingFor("find", "users", "shop", client, server, nil, time.Now()))
 	}
 	kafka := func(p *pipeline, id int32) {
 		p.kafkaStore(key, id, &kafkaPending{topic: "orders", ts: time.Now()})
@@ -189,12 +189,12 @@ func TestPendingBudgetReleasedOnEveryExit(t *testing.T) {
 		"dns answered":      func(p *pipeline) { query(p, 1); answer(p, 1) },
 		"dns expired":       func(p *pipeline) { query(p, 1); age(p); p.gc() },
 		"dns evicted":       func(p *pipeline) { p.maxPending = 0; query(p, 1) },
-		"mongo answered":    func(p *pipeline) { mongo(p, 1); p.mongoComplete(key, 1, true, "", nil) },
-		"mongo id reused":   func(p *pipeline) { mongo(p, 1); mongo(p, 1); p.mongoComplete(key, 1, true, "", nil) },
+		"mongo answered":    func(p *pipeline) { mongo(p, 1); p.mongoComplete(key, 1, true, "", nil, time.Now()) },
+		"mongo id reused":   func(p *pipeline) { mongo(p, 1); mongo(p, 1); p.mongoComplete(key, 1, true, "", nil, time.Now()) },
 		"mongo expired":     func(p *pipeline) { mongo(p, 1); age(p); p.gc() },
 		"mongo evicted":     func(p *pipeline) { p.maxPending = 0; mongo(p, 1) },
-		"kafka answered":    func(p *pipeline) { kafka(p, 1); p.kafkaComplete(key, 1, nil, nil) },
-		"kafka id reused":   func(p *pipeline) { kafka(p, 1); kafka(p, 1); p.kafkaComplete(key, 1, nil, nil) },
+		"kafka answered":    func(p *pipeline) { kafka(p, 1); p.kafkaComplete(key, 1, nil, nil, time.Now()) },
+		"kafka id reused":   func(p *pipeline) { kafka(p, 1); kafka(p, 1); p.kafkaComplete(key, 1, nil, nil, time.Now()) },
 		"kafka expired":     func(p *pipeline) { kafka(p, 1); age(p); p.gc() },
 		"kafka evicted":     func(p *pipeline) { p.maxPending = 0; kafka(p, 1) },
 	} {
@@ -217,7 +217,7 @@ func TestPendingBudgetRefusesDNSQuery(t *testing.T) {
 	}
 	client, server := api.Endpoint{IP: "10.0.0.1", Port: 5000}, api.Endpoint{IP: "10.0.0.53", Port: 53}
 	query := func(name string) {
-		p.dnsQuery(client, server, "udp", &layers.DNS{ID: 7, Questions: question(name)}, nil)
+		p.dnsQuery(client, server, "udp", &layers.DNS{ID: 7, Questions: question(name)}, nil, time.Now())
 	}
 
 	query("first.local")
@@ -235,7 +235,7 @@ func TestPendingBudgetRefusesDNSQuery(t *testing.T) {
 	// belong to either, so it must not pair.
 	p.pendingBudget = config.DefaultPendingBudgetBytes
 	query("third.local")
-	p.dnsResponse(client, server, "udp", &layers.DNS{ID: 7, QR: true, ResponseCode: layers.DNSResponseCodeServFail}, nil)
+	p.dnsResponse(client, server, "udp", &layers.DNS{ID: 7, QR: true, ResponseCode: layers.DNSResponseCodeServFail}, nil, time.Now())
 	got = drain(s)
 	if len(got) != 1 || got[0].Pairing != api.PairingUnpairedResponse {
 		t.Fatalf("unechoed reply = %+v, want it unpaired", got)
@@ -246,10 +246,10 @@ func TestPendingBudgetRefusesMongoAndKafka(t *testing.T) {
 	p, s := budgetPipeline(config.DefaultPendingBudgetBytes)
 	key := budgetConn(40000).key()
 	client, server := api.Endpoint{IP: "10.0.0.1", Port: 5000}, api.Endpoint{IP: "10.0.0.2", Port: mongoPort}
-	p.mongoStore(key, 1, mongoPendingFor("find", "old", "db", client, server, nil))
+	p.mongoStore(key, 1, mongoPendingFor("find", "old", "db", client, server, nil, time.Now()))
 	p.kafkaStore(key, 1, &kafkaPending{topic: "old", src: client, dst: server, ts: time.Now()})
 	p.pendingBudget = 1
-	p.mongoStore(key, 1, mongoPendingFor("find", "new", "db", client, server, nil))
+	p.mongoStore(key, 1, mongoPendingFor("find", "new", "db", client, server, nil, time.Now()))
 	p.kafkaStore(key, 1, &kafkaPending{topic: "new", src: client, dst: server, ts: time.Now()})
 
 	got := drain(s)
@@ -262,8 +262,8 @@ func TestPendingBudgetRefusesMongoAndKafka(t *testing.T) {
 		}
 	}
 	// The older requests under the reused ids are gone: no wrong pairing.
-	p.mongoComplete(key, 1, true, "", nil)
-	p.kafkaComplete(key, 1, nil, nil)
+	p.mongoComplete(key, 1, true, "", nil, time.Now())
+	p.kafkaComplete(key, 1, nil, nil, time.Now())
 	if got := drain(s); len(got) != 0 {
 		t.Fatalf("replies paired with a superseded request: %+v", got)
 	}

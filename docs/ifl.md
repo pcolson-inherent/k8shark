@@ -8,7 +8,9 @@ This page is the field reference. The live catalog is served at
 `GET /api/fields` (that's what the FilterBar autocompletes from); this doc
 mirrors it. If you add a field, keep `internal/hub/filter.go` (`fieldGetter`)
 and `internal/hub/facets.go` (the catalog) in sync — `TestFieldCatalogMatchesGetter`
-enforces it — then regenerate this list.
+enforces it — then regenerate this list. The `protocol` row is pinned to the
+catalog by `TestIFLDocsProtocolListMatchesCatalog`, so a new protocol without
+a doc update fails CI.
 
 ## Grammar
 
@@ -54,11 +56,12 @@ Which operators a given field accepts depends on its **type**:
 
 | Field | Type |
 |-------|------|
-| `protocol` | enum (`http` `dns` `redis` `valkey` `postgres` `mysql` `amqp` `ws` `tcp` `udp` `icmp`) |
+| `entry.id` | string (the catalog suggests `==` and `!=` for exact, case-sensitive comparisons) |
+| `protocol` | enum (`http` `dns` `redis` `valkey` `memcached` `postgres` `mysql` `mongodb` `kafka` `tcp` `udp` `icmp` `amqp` `ws` `cilium`) |
 | `status` | enum (`success` `warning` `error`) |
 | `pairing` | enum (`unpaired-request` `unpaired-response`; absent for normal entries) |
 | `node` | string |
-| `elapsedMs` | number |
+| `elapsedMs` | number (measured timing only. Standalone AMQP, WebSocket, ICMP and Cilium events have no latency.) |
 | `namespace` | string (either endpoint's namespace) |
 | `bytes` / `packets` | number |
 | `flags` | string |
@@ -256,3 +259,7 @@ ws.opcode in ("text", "binary")
 request.header.user-agent contains "curl"
 "checkout"          # bare token = full-text match across the entry
 ```
+
+### Policy decision membership
+
+`policy.name` retains its scalar first-reference behavior. `policy.decision` matches any reference credited for the verdict, using `kind|namespace/name` (or `kind|name` for cluster-wide policies). A kindless reference uses `|namespace/name`. The value `implicit|(default deny)` matches a POLICY_DENIED drop with no denying reference.

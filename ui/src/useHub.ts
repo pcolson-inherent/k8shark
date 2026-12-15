@@ -150,7 +150,14 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   // Snapshot views still need live header stats. A match-none subscription
   // keeps the WebSocket open without streaming entries into the REST results.
   const liveFilter = useSnapshot ? "protocol == http and protocol != http" : filter;
-  const [entries, setEntries] = useState<Entry[]>([]);
+  const [entryState, setEntryState] = useState<{ entries: Entry[]; truncated: boolean }>({ entries: [], truncated: false });
+  const { entries, truncated } = entryState;
+  const setEntries = useCallback((update: Entry[] | ((prev: Entry[]) => Entry[])) => {
+    setEntryState((prev) => ({ ...prev, entries: typeof update === "function" ? update(prev.entries) : update }));
+  }, []);
+  const setTruncated = useCallback((value: boolean) => {
+    setEntryState((prev) => ({ ...prev, truncated: value }));
+  }, []);
   const [stats, setStats] = useState<Stats | null>(null);
   const [restartAt, setRestartAt] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
@@ -162,7 +169,6 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   // True once the client-side buffer has evicted an entry for exceeding
   // MAX_ENTRIES, so the UI can say "showing latest N" instead of implying a
   // complete result set.
-  const [truncated, setTruncated] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [noMoreHistory, setNoMoreHistory] = useState(false);
   const [statsHistory, setStatsHistory] = useState<StatsPoint[]>([]);
@@ -191,6 +197,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   const pausedRef = useRef(paused);
   const restRef = useRef<AbortController | null>(null);
   const historyRef = useRef<AbortController | null>(null);
+  const pendingRetractionsRef = useRef<{ revisions: Map<string, number>; overflow: boolean } | null>(null);
   const backoffRef = useRef(BACKOFF_BASE);
 
   // Coalesce arriving entries: buffer them and flush to state once per animation
@@ -207,25 +214,18 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   const bufRef = useRef(new Map<string, Entry>());
   const correctionsRef = useRef(new Map<string, Entry>());
   const bufTruncatedRef = useRef(false);
+  const bufferedCapturesRef = useRef(0);
+  const bufferedCaptureKeysRef = useRef(new Set<string>());
   const frameRef = useRef<number | null>(null);
+  const flushGenerationRef = useRef(0);
   const frameKindRef = useRef<"raf" | "timeout">("raf");
 
-  // Mirrors the last committed entries.length so flush() can decide whether a
-  // batch overflows the cap *outside* the setEntries updater. React treats an
-  // updater as a pure function of `prev` and is free to call it more than once
-  // for the same update (<StrictMode> deliberately double-invokes it in dev),
-  // so the updater must neither mutate its inputs nor call another setState —
-  // see flush() below. Worst case this is one flush stale (React commits
-  // between frames, so in practice it isn't), which would only delay the
-  // "showing latest N" note by a frame.
-  const entriesLenRef = useRef(0);
-  const entriesLength = entries.length;
   useLayoutEffect(() => {
     pausedRef.current = paused;
-    entriesLenRef.current = entriesLength;
-  }, [paused, entriesLength]);
+  }, [paused]);
 
   const cancelScheduledFlush = useCallback(() => {
+    flushGenerationRef.current++;
     if (frameRef.current === null) return;
     if (frameKindRef.current === "raf") cancelAnimationFrame(frameRef.current);
     else clearTimeout(frameRef.current);
@@ -237,6 +237,8 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     bufRef.current.clear();
     correctionsRef.current.clear();
     bufTruncatedRef.current = false;
+    bufferedCapturesRef.current = 0;
+    bufferedCaptureKeysRef.current.clear();
     capRef.current = MAX_ENTRIES;
   }, [cancelScheduledFlush]);
 
@@ -248,7 +250,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     setLoadingOlder(false);
     setRequestError(null);
     setOlderError(null);
-  }, []);
+  }, [setEntries, setTruncated]);
 
   const resetEntries = useCallback(() => {
     resetBuffers();
@@ -265,17 +267,27 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
 
   const scheduleFlush = useCallback(() => {
     if (frameRef.current !== null) return;
+    const generation = flushGenerationRef.current;
     const flush = () => {
+      if (generation !== flushGenerationRef.current) return;
       frameRef.current = null;
+      if (pausedRef.current) return;
+      bufferedCapturesRef.current = 0;
+      bufferedCaptureKeysRef.current.clear();
       const buf = [...bufRef.current.values(), ...correctionsRef.current.values()].reverse();
       const overflow = bufTruncatedRef.current;
       bufRef.current.clear();
       correctionsRef.current.clear();
       bufTruncatedRef.current = false;
-      // Likewise hoisted out of the updater — queueing a further state update
-      // from inside one is a side effect in what must be a pure function.
-      if (overflow || entriesLenRef.current + buf.length > capRef.current) setTruncated(true);
-      if (buf.length) setEntries(flushUpdater(buf, capRef.current));
+      if (buf.length || overflow) {
+        const cap = capRef.current;
+        setEntryState((prev) => {
+          const next = mergeEntries(prev.entries, buf);
+          const truncated = prev.truncated || overflow || next.length > cap;
+          if (next.length > cap) next.length = cap;
+          return { entries: next, truncated };
+        });
+      }
     };
     if (document.visibilityState === "hidden") {
       frameKindRef.current = "timeout";
@@ -287,19 +299,28 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   }, []);
 
   // Feeds one frame's entries (oldest first) into the flush buffer.
-  const receive = useCallback((batch: Entry[]) => {
+  const receive = useCallback((batch: Entry[], replay = false) => {
     if (pausedRef.current) {
       // A correction is not traffic that went by.
       const captured = batch.filter((e) => !e.rev && !e.httpStreamRevision).length;
       setPausedCount((c) => c + captured);
       return;
     }
+    const replayBaseline = maxSeqRef.current;
     for (const e of batch) {
       const seq = e.seq ?? 0;
-      if (e.rev && seq <= clearedSeqRef.current) continue;
-      maxSeqRef.current = Math.max(maxSeqRef.current, seq);
+      if (seq > 0 && seq <= clearedSeqRef.current) continue;
       const key = entryKey(e);
       const correction = Boolean(e.rev || e.httpStreamRevision);
+      if (!correction && (!replay || seq === 0 || seq > replayBaseline) && !bufferedCaptureKeysRef.current.has(key)) {
+        bufferedCapturesRef.current++;
+        bufferedCaptureKeysRef.current.add(key);
+        if (bufferedCaptureKeysRef.current.size > MAX_ENTRIES) {
+          const oldest = bufferedCaptureKeysRef.current.values().next();
+          if (!oldest.done) bufferedCaptureKeysRef.current.delete(oldest.value);
+        }
+      }
+      maxSeqRef.current = Math.max(maxSeqRef.current, seq);
       const buf = correction && !bufRef.current.has(key) ? correctionsRef.current : bufRef.current;
       const previous = buf.get(key);
       if (previous && !supersedes(e, previous)) continue;
@@ -314,6 +335,14 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   }, [scheduleFlush]);
 
   const retract = useCallback((retracted: EntryRef[]) => {
+    for (const ref of retracted) {
+      const pending = pendingRetractionsRef.current;
+      if (pending) {
+        const key = entryKey(ref);
+        if (pending.revisions.size >= MAX_ENTRIES && !pending.revisions.has(key)) pending.overflow = true;
+        else pending.revisions.set(key, Math.max(pending.revisions.get(key) ?? 0, ref.rev ?? 0));
+      }
+    }
     if (pausedRef.current) return;
     for (const ref of retracted) {
       const key = entryKey(ref);
@@ -323,7 +352,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       }
     }
     setEntries((prev) => retractEntries(prev, retracted));
-  }, []);
+  }, [setEntries]);
 
   const connect = useCallback(function connectSocket(filter: string) {
     wsRef.current?.close();
@@ -354,7 +383,21 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       if (pausedRef.current) {
         const skipped = skipPausedFrame(ev.data);
         if (skipped !== null) {
-          setPausedCount((c) => c + skipped);
+          if (pendingRetractionsRef.current) {
+            const marker = ',"retracted":';
+            const start = ev.data.lastIndexOf(marker);
+            if (start !== -1) {
+              try { retract(JSON.parse(ev.data.slice(start + marker.length, -1)) as EntryRef[]); } catch { /* malformed frame */ }
+            }
+          }
+          let count = skipped.count;
+          if (skipped.replaySeqs) {
+            count = skipped.replaySeqs.filter((seq) => seq > maxSeqRef.current).length;
+            for (const seq of skipped.replaySeqs) maxSeqRef.current = Math.max(maxSeqRef.current, seq);
+          } else if (skipped.maxCaptureSeq !== undefined) {
+            maxSeqRef.current = Math.max(maxSeqRef.current, skipped.maxCaptureSeq);
+          }
+          setPausedCount((c) => c + count);
           return;
         }
       }
@@ -405,7 +448,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
         for (const id of msg.removedIds ?? []) invalidated.add(id);
         for (const ref of msg.retracted ?? []) invalidated.add(ref.id);
         for (const id of invalidated) invalidateDetail(id);
-        if (msg.entries?.length) receive(msg.entries);
+        if (msg.entries?.length) receive(msg.entries, msg.replaySeqs != null);
         if (msg.retracted?.length) {
           retract(msg.retracted);
         } else if (!pausedRef.current && msg.removedIds?.length) {
@@ -421,7 +464,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
         setFilterError(msg.error ?? "invalid filter");
       }
     };
-  }, [receive, refreshSnapshot, resetEntries, retract, useSnapshot]);
+  }, [receive, refreshSnapshot, resetEntries, retract, setEntries, useSnapshot]);
 
   // Hydrate history once from the hub's rolling buffer so a fresh page load
   // shows a trend immediately instead of an empty sparkline that only fills
@@ -475,9 +518,21 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   // Wraps setPaused so resuming clears the "arrived while paused" count —
   // otherwise it would keep climbing from the previous pause window.
   const togglePause = useCallback((p: boolean) => {
+    pausedRef.current = p;
+    if (p) {
+      cancelScheduledFlush();
+      const skipped = bufferedCapturesRef.current;
+      bufRef.current.clear();
+      correctionsRef.current.clear();
+      bufTruncatedRef.current = false;
+      bufferedCapturesRef.current = 0;
+      bufferedCaptureKeysRef.current.clear();
+      if (skipped) setPausedCount((count) => count + skipped);
+    } else {
+      setPausedCount(0);
+    }
     setPaused(p);
-    if (!p) setPausedCount(0);
-  }, []);
+  }, [cancelScheduledFlush]);
 
   // The range and filter identify one REST snapshot. Abort both its first
   // page and any in-flight pagination when the query changes.
@@ -503,7 +558,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     }
 
     return () => restRef.current?.abort();
-  }, [filter, range, ranked, snapshotRequest, useSnapshot, resetBuffers]);
+  }, [filter, range, ranked, snapshotRequest, useSnapshot, resetBuffers, setEntries]);
 
   const clear = useCallback(() => {
     restRef.current?.abort();
@@ -515,6 +570,9 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     bufRef.current.clear();
     correctionsRef.current.clear();
     bufTruncatedRef.current = false;
+    bufferedCapturesRef.current = 0;
+    bufferedCaptureKeysRef.current.clear();
+    cancelScheduledFlush();
     clearedSeqRef.current = maxSeqRef.current;
     setEntries([]);
     setTruncated(false);
@@ -524,7 +582,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     // baseline (workers/rate are live and stay untouched).
     const s = statsRef.current;
     setBaseline(s ? { total: s.totalEntries, byProto: { ...s.byProtocol } } : null);
-  }, []);
+  }, [cancelScheduledFlush, setEntries, setTruncated]);
 
   // Pages further back than the WS replay/live buffer via the REST history
   // endpoint, anchored on the oldest entry currently shown. Appended results
@@ -542,12 +600,18 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     if (ranked || !oldest || loadingOlder || !controller) return;
     setLoadingOlder(true);
     setOlderError(null);
+    const retractions = { revisions: new Map<string, number>(), overflow: false };
+    pendingRetractionsRef.current = retractions;
     const q = trafficParams(filter, range,
       oldest.seq ? { before_seq: String(oldest.seq), limit: "200" } : { before: oldest.id, limit: "200" }
     );
     fetchEntries(q, controller.signal)
       .then((older) => {
         if (controller.signal.aborted) return;
+        if (retractions.overflow) {
+          setOlderError("History changed while loading. Please try again.");
+          return;
+        }
         if (!older.length) {
           setNoMoreHistory(true);
           return;
@@ -556,16 +620,18 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
         // A correction may have delivered one of these already.
         setEntries((cur) => {
           const shown = new Set(cur.map(entryKey));
-          return cur.concat(older.filter((e) => !shown.has(entryKey(e))));
+          return cur.concat(older.filter((e) => !shown.has(entryKey(e)) &&
+            (retractions.revisions.get(entryKey(e)) === undefined || (e.rev ?? 0) > retractions.revisions.get(entryKey(e))!)));
         });
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) setOlderError(errorMessage(error));
       })
       .finally(() => {
+        if (pendingRetractionsRef.current === retractions) pendingRetractionsRef.current = null;
         if (!controller.signal.aborted) setLoadingOlder(false);
       });
-  }, [entries, filter, loadingOlder, range, ranked]);
+  }, [entries, filter, loadingOlder, range, ranked, setEntries]);
 
   const displayStats = useMemo(() => applyBaseline(stats, baseline), [stats, baseline]);
 
