@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -272,6 +273,26 @@ func (p *pipeline) consumeSniffedStream(c connID, r io.Reader, isRequest bool, h
 		return
 	}
 	proto, req := sniffTLS(br, isRequest)
+	if proto == api.ProtocolRedis {
+		// An array may be either a command or a reply. A queued request
+		// supplies stronger direction evidence than the array marker.
+		if first, _ := br.Peek(1); len(first) == 1 && first[0] == '*' {
+			req = isRequest
+			queued := false
+			p.mu.Lock()
+			if cs := p.conns[c.key()]; cs != nil && len(cs.reqs) > 0 && cs.reqs[0].protocol == api.ProtocolRedis {
+				src, _ := c.endpoints()
+				req = cs.reqs[0].src.IP == src.IP && cs.reqs[0].src.Port == src.Port
+				queued = true
+			}
+			p.mu.Unlock()
+			// TLS direction is process-relative. When no request is queued,
+			// recognize commands even if the capture is on the server side.
+			if !queued && h2 != nil && wire == nil && redisArrayStartsCommand(br) {
+				req = true
+			}
+		}
+	}
 	switch proto {
 	case api.ProtocolPostgres:
 		p.consumePostgresID(c, br, req)
@@ -287,17 +308,82 @@ func (p *pipeline) consumeSniffedStream(c connID, r io.Reader, isRequest bool, h
 	}
 }
 
+// redisArrayStartsCommand recognizes common command names without consuming
+// bytes or waiting for the rest of a potentially large array.
+func redisArrayStartsCommand(br *bufio.Reader) bool {
+	for n := 1; n <= 128; n++ {
+		b, err := br.Peek(n)
+		if err != nil {
+			return false
+		}
+		first := strings.Index(string(b), "\r\n")
+		if first < 0 {
+			continue
+		}
+		count, err := strconv.Atoi(string(b[1:first]))
+		if err != nil || count <= 0 {
+			return false
+		}
+		if len(b) <= first+2 {
+			continue
+		}
+		if b[first+2] != '$' {
+			return false
+		}
+		second := strings.Index(string(b[first+2:]), "\r\n")
+		if second < 0 {
+			continue
+		}
+		start := first + 2 + second + 2
+		length, err := strconv.Atoi(string(b[first+3 : first+2+second]))
+		if err != nil || length < 1 || length > 32 {
+			return false
+		}
+		if len(b) < start+length+2 {
+			continue
+		}
+		if string(b[start+length:start+length+2]) != "\r\n" {
+			return false
+		}
+		switch strings.ToUpper(string(b[start : start+length])) {
+		case "PING", "GET", "SET", "MGET", "MSET", "DEL", "EXISTS", "INCR", "TTL", "AUTH", "HELLO", "SELECT", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE", "PUBLISH", "SPUBLISH", "LRANGE", "HGET", "HGETALL", "HSET", "SCAN", "MULTI", "EXEC", "QUIT", "COMMAND", "CLIENT", "CONFIG", "INFO", "EVAL", "EVALSHA":
+			return true
+		}
+		return false
+	}
+	return false
+}
+
 // sniffTLS peeks the head of a decrypted stream and returns the L7 protocol
 // plus whether this direction is the request side. Peek-only: the bytes stay
 // buffered for the dissector. Role is taken from content for the unambiguous
 // client markers (a Postgres StartupMessage/SSLRequest or an AMQP protocol
 // header can only be the client), otherwise from dirHint.
 func sniffTLS(br *bufio.Reader, dirHint bool) (api.Protocol, bool) {
-	// AMQP client opens with the literal 8-byte protocol header.
-	if b, _ := br.Peek(4); len(b) == 4 && string(b) == "AMQP" {
-		return api.ProtocolAMQP, true
+	first, _ := br.Peek(1)
+	if len(first) == 0 {
+		return api.ProtocolHTTP, dirHint
 	}
-	b, _ := br.Peek(8)
+	switch first[0] {
+	case '*':
+		return api.ProtocolRedis, true
+	case '$', '>', '~', '%', '_', '#', ',', '(', '=':
+		return api.ProtocolRedis, dirHint
+	case '+', '-', ':':
+		return api.ProtocolRedis, false
+	}
+	// AMQP client opens with the literal 8-byte protocol header.
+	if first[0] == 'A' {
+		if b, _ := br.Peek(4); len(b) == 4 && string(b) == "AMQP" {
+			return api.ProtocolAMQP, true
+		}
+	}
+	var b []byte
+	if first[0] == 0 || first[0] == amqpFrameMethod {
+		b, _ = br.Peek(8)
+	} else if isPGTypeByte(first[0]) {
+		b, _ = br.Peek(2)
+	}
 	if len(b) == 8 && b[0] == amqpFrameMethod {
 		if header, _ := br.Peek(11); len(header) == 11 {
 			size := binary.BigEndian.Uint32(header[3:7])
@@ -342,18 +428,6 @@ func sniffTLS(br *bufio.Reader, dirHint bool) (api.Protocol, bool) {
 				return api.ProtocolPostgres, role
 			}
 			return api.ProtocolPostgres, dirHint
-		}
-		// RESP (Redis/Valkey): every value begins with one of these markers.
-		// A leading '*' (array) is a command (request); a simple-status/error/
-		// integer reply marks the response side — again content, not direction,
-		// so server-side capture isn't inverted.
-		switch b[0] {
-		case '*':
-			return api.ProtocolRedis, true
-		case '+', '-', ':':
-			return api.ProtocolRedis, false
-		case '$', '>', '~', '%', '_', '#', ',', '(', '=':
-			return api.ProtocolRedis, dirHint
 		}
 	}
 	return api.ProtocolHTTP, dirHint
