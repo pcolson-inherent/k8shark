@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -582,7 +583,7 @@ func TestDNSAnswerDetail(t *testing.T) {
 	reqNet, _, respNet, _ := flows(50000, 53)
 
 	q := &layers.DNS{ID: 7, Questions: []layers.DNSQuestion{{Name: []byte("svc.local"), Type: layers.DNSTypeA, Class: layers.DNSClassIN}}}
-	p.handleDNS(reqNet, &layers.UDP{SrcPort: 50000, DstPort: 53}, q, []byte("raw-query-bytes"))
+	p.handleDNS(reqNet, &layers.UDP{SrcPort: 50000, DstPort: 53}, q, []byte("raw-query-bytes"), time.Now())
 
 	resp := &layers.DNS{
 		ID: 7, QR: true, AA: true, RA: true, ResponseCode: layers.DNSResponseCodeNoErr,
@@ -591,7 +592,7 @@ func TestDNSAnswerDetail(t *testing.T) {
 			{Name: []byte("svc.local"), Type: layers.DNSTypeA, TTL: 30, IP: net.IP{5, 6, 7, 8}},
 		},
 	}
-	p.handleDNS(respNet, &layers.UDP{SrcPort: 53, DstPort: 50000}, resp, []byte("raw-response-bytes"))
+	p.handleDNS(respNet, &layers.UDP{SrcPort: 53, DstPort: 50000}, resp, []byte("raw-response-bytes"), time.Now())
 
 	got := drain(s)
 	if len(got) != 1 {
@@ -622,7 +623,7 @@ func TestDNSNXDomainDetail(t *testing.T) {
 	reqNet, _, respNet, _ := flows(50001, 53)
 
 	q := &layers.DNS{ID: 8, Questions: []layers.DNSQuestion{{Name: []byte("nope.local"), Type: layers.DNSTypeA, Class: layers.DNSClassIN}}}
-	p.handleDNS(reqNet, &layers.UDP{SrcPort: 50001, DstPort: 53}, q, nil)
+	p.handleDNS(reqNet, &layers.UDP{SrcPort: 50001, DstPort: 53}, q, nil, time.Now())
 
 	resp := &layers.DNS{
 		ID: 8, QR: true, RA: true, ResponseCode: layers.DNSResponseCodeNXDomain,
@@ -630,7 +631,7 @@ func TestDNSNXDomainDetail(t *testing.T) {
 			{Name: []byte("local"), Type: layers.DNSTypeSOA, TTL: 30, SOA: layers.DNSSOA{MName: []byte("ns.local"), RName: []byte("hostmaster.local")}},
 		},
 	}
-	p.handleDNS(respNet, &layers.UDP{SrcPort: 53, DstPort: 50001}, resp, nil)
+	p.handleDNS(respNet, &layers.UDP{SrcPort: 53, DstPort: 50001}, resp, nil, time.Now())
 
 	got := drain(s)
 	if len(got) != 1 {
@@ -723,8 +724,8 @@ func TestDNSSameIDDistinctSourcePorts(t *testing.T) {
 	mkQ := func(name string) *layers.DNS {
 		return &layers.DNS{ID: 99, Questions: []layers.DNSQuestion{{Name: []byte(name), Type: layers.DNSTypeA, Class: layers.DNSClassIN}}}
 	}
-	p.handleDNS(reqNet, &layers.UDP{SrcPort: 50002, DstPort: 53}, mkQ("one.local"), nil)
-	p.handleDNS(reqNet, &layers.UDP{SrcPort: 50003, DstPort: 53}, mkQ("two.local"), nil)
+	p.handleDNS(reqNet, &layers.UDP{SrcPort: 50002, DstPort: 53}, mkQ("one.local"), nil, time.Now())
+	p.handleDNS(reqNet, &layers.UDP{SrcPort: 50003, DstPort: 53}, mkQ("two.local"), nil, time.Now())
 
 	mkA := func(name string, ip net.IP) *layers.DNS {
 		return &layers.DNS{
@@ -732,8 +733,8 @@ func TestDNSSameIDDistinctSourcePorts(t *testing.T) {
 			Answers: []layers.DNSResourceRecord{{Name: []byte(name), Type: layers.DNSTypeA, TTL: 30, IP: ip}},
 		}
 	}
-	p.handleDNS(respNet, &layers.UDP{SrcPort: 53, DstPort: 50002}, mkA("one.local", net.IP{1, 1, 1, 1}), nil)
-	p.handleDNS(respNet, &layers.UDP{SrcPort: 53, DstPort: 50003}, mkA("two.local", net.IP{2, 2, 2, 2}), nil)
+	p.handleDNS(respNet, &layers.UDP{SrcPort: 53, DstPort: 50002}, mkA("one.local", net.IP{1, 1, 1, 1}), nil, time.Now())
+	p.handleDNS(respNet, &layers.UDP{SrcPort: 53, DstPort: 50003}, mkA("two.local", net.IP{2, 2, 2, 2}), nil, time.Now())
 
 	got := drain(s)
 	if len(got) != 2 {

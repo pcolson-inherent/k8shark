@@ -551,6 +551,7 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 				assembler.FlushAll() // pcap EOF: finish incomplete streams without waiting for wall-clock expiry
 				if offline {
 					p.scopeReaders.Wait()
+					p.gcCorrelations(time.Time{}, true)
 					p.flushFlowsAt(0, replay.now.Add(time.Nanosecond))
 				}
 				packets = nil // keep the hub connection and periodic flow flushes alive
@@ -568,7 +569,7 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 // replayClock advances monotonically even when capture timestamps arrive out of order.
 // Sweeps follow capture time, so replay speed cannot change flow expiry.
 type replayClock struct {
-	now, flowSweep, tcpSweep time.Time
+	now, flowSweep, tcpSweep, correlationSweep time.Time
 }
 
 func (c *replayClock) advance(p *pipeline, assembler *workerAssembler, ts time.Time) {
@@ -583,6 +584,10 @@ func (c *replayClock) advance(p *pipeline, assembler *workerAssembler, ts time.T
 	if c.flowSweep.IsZero() || ts.Sub(c.flowSweep) >= 15*time.Second {
 		p.flushFlowsAt(20*time.Second, ts)
 		c.flowSweep = ts
+	}
+	if c.correlationSweep.IsZero() || ts.Sub(c.correlationSweep) >= 15*time.Second {
+		p.gcCorrelations(ts, false)
+		c.correlationSweep = ts
 	}
 }
 
@@ -681,7 +686,7 @@ func (p *pipeline) route(assembler *workerAssembler, pkt gopacket.Packet) {
 		udp, _ := ul.(*layers.UDP)
 		if dl := pkt.Layer(layers.LayerTypeDNS); dl != nil {
 			dns, _ := dl.(*layers.DNS)
-			p.handleDNS(net.NetworkFlow(), udp, dns, dl.LayerContents())
+			p.handleDNS(net.NetworkFlow(), udp, dns, dl.LayerContents(), ts)
 			return
 		}
 		p.trackUDP(net.NetworkFlow(), udp.TransportFlow(), length, ts, udp.Payload)

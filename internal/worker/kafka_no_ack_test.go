@@ -37,13 +37,13 @@ func TestKafkaProduceNoAckAndFollowingRequest(t *testing.T) {
 				p.consumeStream(rNet, rTr, bytes.NewReader(next))
 				p.consumeStream(sNet, sTr, bytes.NewReader(kafkaFrame(kafkaProduceRespPayload(43, "next", 0))))
 				got = drain(s)
-				if len(got) != 1 || got[0].Request.Kafka.CorrelationID != 43 || !got[0].HasLatency() || got[0].Status != "success" {
+				if len(got) != 1 || got[0].Request.Kafka.CorrelationID != 43 || got[0].HasLatency() || got[0].Status != "success" {
 					t.Fatalf("following exchange: %+v", got)
 				}
 				if acks != 0 {
 					p.consumeStream(sNet, sTr, bytes.NewReader(kafkaFrame(kafkaProduceRespPayload(42, "first", 0))))
 					got = drain(s)
-					if len(got) != 1 || got[0].Request.Kafka.CorrelationID != 42 || !got[0].HasLatency() {
+					if len(got) != 1 || got[0].Request.Kafka.CorrelationID != 42 || got[0].HasLatency() {
 						t.Fatalf("first exchange: %+v", got)
 					}
 				}

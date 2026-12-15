@@ -18,7 +18,7 @@ func feedDNSUDP(t *testing.T, p *pipeline, c connID, msg *layers.DNS) {
 		t.Fatal(err)
 	}
 	netFlow := gopacket.NewFlow(layers.EndpointIPv4, net.ParseIP(c.srcIP).To4(), net.ParseIP(c.dstIP).To4())
-	p.handleDNS(netFlow, &layers.UDP{SrcPort: layers.UDPPort(c.srcPort), DstPort: layers.UDPPort(c.dstPort)}, &dns, raw)
+	p.handleDNS(netFlow, &layers.UDP{SrcPort: layers.UDPPort(c.srcPort), DstPort: layers.UDPPort(c.dstPort)}, &dns, raw, time.Now())
 }
 
 func TestDNSUDPTruncatedReplyDoesNotConsumeTCPQuery(t *testing.T) {

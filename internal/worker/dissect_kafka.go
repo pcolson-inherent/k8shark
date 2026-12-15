@@ -65,32 +65,37 @@ const (
 
 // kafkaPending is a request awaiting its response, keyed by conn+correlation_id.
 type kafkaPending struct {
-	apiKey     int
-	apiVersion int
-	topic      string
-	clientID   string
-	groupID    string
-	corrID     int32
-	summary    string
-	src, dst   api.Endpoint
-	ts         time.Time
-	raw        *api.RawView
-	charge     int // see pendingReq.charge
+	apiKey      int
+	apiVersion  int
+	topic       string
+	clientID    string
+	groupID     string
+	corrID      int32
+	summary     string
+	src, dst    api.Endpoint
+	ts          time.Time
+	fallbackAge time.Time // insertion time when the wire timestamp is absent
+	raw         *api.RawView
+	charge      int // see pendingReq.charge
 }
 
 // consumeKafkaID dissects one direction of a Kafka connection. isRequest means
 // client -> server (requests); the other direction carries responses. Both feed
 // the same correlation_id-keyed pairing map.
 func (p *pipeline) consumeKafkaID(c connID, r io.Reader, isRequest bool) {
+	wire := tcpHTTPWireReader(r)
+	if wire != nil {
+		r = wire
+	}
 	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolKafka, isRequest))
-	br := bufio.NewReader(r)
+	br := bufio.NewReaderSize(r, httpReadBuffer)
 	key := c.key()
 	if isRequest {
 		src, dst := c.endpoints()
-		p.kafkaRequests(br, cr, key, src, dst)
+		p.kafkaRequests(br, cr, wire, key, src, dst)
 		return
 	}
-	p.kafkaResponses(br, cr, key)
+	p.kafkaResponses(br, cr, wire, key)
 }
 
 // readKafkaFrame reads the 4-byte big-endian size prefix and materializes a
@@ -122,9 +127,10 @@ func readKafkaFrame(br *bufio.Reader) ([]byte, error) {
 	return buf, nil
 }
 
-func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key connTuple, src, dst api.Endpoint) {
+func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, wire *httpWireReader, key connTuple, src, dst api.Endpoint) {
 	marked := false
 	for {
+		start := wire.frameStart(br)
 		payload, err := readKafkaFrame(br)
 		if err != nil {
 			return
@@ -152,7 +158,7 @@ func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key connTuple,
 			summary:    kafkaSummary(name, apiVersion, topic),
 			src:        src,
 			dst:        dst,
-			ts:         time.Now(),
+			ts:         start,
 			raw:        rawOf(cr),
 		}
 		if kafkaProduceNoAck(apiKey, apiVersion, body) {
@@ -165,7 +171,7 @@ func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key connTuple,
 	}
 }
 
-func (p *pipeline) kafkaResponses(br *bufio.Reader, cr *capReader, key connTuple) {
+func (p *pipeline) kafkaResponses(br *bufio.Reader, cr *capReader, wire *httpWireReader, key connTuple) {
 	for {
 		payload, err := readKafkaFrame(br)
 		if err != nil {
@@ -175,7 +181,7 @@ func (p *pipeline) kafkaResponses(br *bufio.Reader, cr *capReader, key connTuple
 			return // too short for a response header (correlation_id) — desynced
 		}
 		corrID := int32(binary.BigEndian.Uint32(payload[0:4]))
-		p.kafkaComplete(key, corrID, payload[4:], rawOf(cr))
+		p.kafkaComplete(key, corrID, payload[4:], rawOf(cr), wire.boundary(br, nil, true))
 	}
 }
 
@@ -194,6 +200,9 @@ func (p *pipeline) kafkaStore(key connTuple, corrID int32, pend *kafkaPending) {
 		p.emit(p.kafkaEntry(pend, api.PairingUnpairedRequest, pairingBudget))
 		return
 	}
+	if pend.ts.IsZero() {
+		pend.fallbackAge = time.Now()
+	}
 	pend.charge = charge
 	p.kafka[rk] = pend
 	if evicted := evictOverCapLocked(p.kafka, p.maxPending, nil); evicted != nil {
@@ -208,7 +217,7 @@ func (p *pipeline) kafkaEntry(pend *kafkaPending, pairing, reason string) *api.E
 	e := &api.Entry{
 		ID:          p.sink.nextEntryID(),
 		Protocol:    api.ProtocolKafka,
-		Timestamp:   pend.ts,
+		Timestamp:   captureTimestamp(pend.ts),
 		Node:        p.node,
 		NodeIP:      p.nodeIP,
 		Source:      pend.src,
@@ -234,7 +243,7 @@ func (p *pipeline) kafkaEntry(pend *kafkaPending, pairing, reason string) *api.E
 	return e
 }
 
-func (p *pipeline) kafkaComplete(key connTuple, corrID int32, body []byte, raw *api.RawView) {
+func (p *pipeline) kafkaComplete(key connTuple, corrID int32, body []byte, raw *api.RawView, ts time.Time) {
 	mk := reqKey{key, corrID}
 	p.mu.Lock()
 	pend := p.kafka[mk]
@@ -258,7 +267,7 @@ func (p *pipeline) kafkaComplete(key connTuple, corrID int32, body []byte, raw *
 		summary = "outcome partially decoded"
 	}
 	e := p.kafkaEntry(pend, "", "")
-	e.ElapsedMs = time.Since(pend.ts).Milliseconds()
+	setCaptureLatency(e, pend.ts, ts)
 	e.Response = api.Payload{
 		Summary: summary,
 		Raw:     raw,

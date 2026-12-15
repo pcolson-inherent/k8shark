@@ -58,6 +58,82 @@ func TestReplayCleanupAndEOF(t *testing.T) {
 	}
 }
 
+func TestReplayDNSCorrelation(t *testing.T) {
+	start := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	reused := start.Add(time.Minute)
+	query := &layers.DNS{ID: 7, Questions: dnsTestQuestion("example.test", layers.DNSTypeA)}
+	reply := *query
+	reply.QR = true
+	const client = 45000
+	request := replayTimingPacket(t, client, dnsPort, false, nil, dnsWire(t, query))
+	response := replayTimingPacket(t, dnsPort, client, true, nil, dnsWire(t, &reply))
+	for _, tc := range []struct {
+		name      string
+		queries   []time.Time
+		replyTime time.Time
+	}{
+		{"reuse after gap", []time.Time{start, reused}, reused.Add(900 * time.Millisecond)},
+		{"missing query timestamp", []time.Time{{}}, start},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := discardLogger()
+			s := newSink("", "", "n", log)
+			p := configuredPipeline(s, log, Options{Node: "n", PcapFile: "replay.pcap"})
+			src := &fakeSource{ch: make(chan gopacket.Packet, len(tc.queries)+1)}
+			send := func(data []byte, ts time.Time) {
+				pkt := gopacket.NewPacket(data, layers.LayerTypeEthernet, gopacket.Default)
+				pkt.Metadata().Timestamp = ts
+				src.ch <- pkt
+			}
+			for _, ts := range tc.queries {
+				send(request, ts)
+			}
+			send(response, tc.replyTime)
+			src.endStream()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- captureLoop(ctx, log, p, src, nil) }()
+			t.Cleanup(func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			})
+			timeout := time.NewTimer(2 * time.Second)
+			defer timeout.Stop()
+			next := func() *api.Entry {
+				t.Helper()
+				select {
+				case entry := <-s.ch:
+					return entry
+				case <-timeout.C:
+					t.Fatal("replay did not emit the expected DNS entries")
+					return nil
+				}
+			}
+			if len(tc.queries) == 2 {
+				first := next()
+				if first.Pairing != api.PairingUnpairedRequest || first.PairingReason != "no reply observed" ||
+					first.Request.DNS == nil || first.Request.DNS.Outcome != "no-reply" || !first.Timestamp.Equal(start) {
+					t.Fatalf("first query = %+v, want no reply observed at %v", first, start)
+				}
+			}
+			paired := next()
+			if paired.Pairing != "" || paired.Request.Question != "example.test" || paired.Response.DNS == nil {
+				t.Fatalf("expected a paired DNS transaction, got %+v", paired)
+			}
+			if len(tc.queries) == 2 {
+				if !paired.Timestamp.Equal(reused) || !paired.HasLatency() || paired.ElapsedMs != 900 {
+					t.Fatalf("second query = %+v, want timestamp %v and 900 ms latency", paired, reused)
+				}
+			} else if !paired.Timestamp.Equal(tc.replyTime) || !paired.LatencyUnknown || paired.HasLatency() {
+				t.Fatalf("untimestamped query = %+v, want reply timestamp %v and unknown latency", paired, tc.replyTime)
+			}
+		})
+	}
+}
+
 func TestReplayClockTCPExpiry(t *testing.T) {
 	p := newPipeline(newSink("", "", "n", discardLogger()), "n", "", discardLogger())
 	var live atomic.Int64
