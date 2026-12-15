@@ -8,5 +8,6 @@ export function hasMeasuredLatency(entry: Entry): boolean {
     case "cilium":
       return false;
   }
-  return !entry.latencyUnknown && !entry.pairing && entry.response.http?.bodyState !== "open" && Number.isFinite(entry.elapsedMs);
+  return !(entry.protocol === "memcached" && entry.request.memcached?.outcome === "noreply") &&
+    !entry.latencyUnknown && !entry.pairing && entry.response.http?.bodyState !== "open" && Number.isFinite(entry.elapsedMs);
 }

@@ -508,7 +508,8 @@ func (e *Entry) HasLatency() bool {
 		// Older standalone entries do not carry LatencyUnknown.
 		return false
 	}
-	return !e.LatencyUnknown && e.Pairing == "" && !e.HTTPResponseOpen()
+	return !e.LatencyUnknown && e.Pairing == "" && !e.HTTPResponseOpen() &&
+		!(e.Protocol == ProtocolMemcached && e.Request.Memcached != nil && e.Request.Memcached.Outcome == "noreply")
 }
 
 // AppSecVerdict is a detection-only annotation, not an applied remediation.

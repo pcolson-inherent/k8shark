@@ -58,7 +58,8 @@ func (p *pipeline) consumeMemcachedID(c connID, r io.Reader, isRequest bool) {
 					Timestamp: time.Now(), Node: p.node, NodeIP: p.nodeIP,
 					OneWay: true,
 					Source: src, Destination: dst, Request: req, L4: p.snapshotL4(key),
-					Response: api.Payload{Summary: "No reply requested"},
+					Response:       api.Payload{Summary: "No reply requested"},
+					LatencyUnknown: true,
 				})
 			}
 		}
