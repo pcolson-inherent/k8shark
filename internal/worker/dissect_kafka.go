@@ -142,7 +142,7 @@ func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key connTuple,
 		clientID, body := kafkaClientIDAndBody(payload[8:])
 		name := kafkaAPIKeyName(apiKey)
 		topic := kafkaRequestTopic(apiKey, apiVersion, body)
-		p.kafkaStore(key, corrID, &kafkaPending{
+		pend := &kafkaPending{
 			apiKey:     apiKey,
 			apiVersion: apiVersion,
 			topic:      topic,
@@ -154,7 +154,14 @@ func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key connTuple,
 			dst:        dst,
 			ts:         time.Now(),
 			raw:        rawOf(cr),
-		})
+		}
+		if kafkaProduceNoAck(apiKey, apiVersion, body) {
+			e := p.kafkaEntry(pend, "", "")
+			e.LatencyUnknown = true
+			p.emit(e)
+		} else {
+			p.kafkaStore(key, corrID, pend)
+		}
 	}
 }
 
@@ -289,6 +296,23 @@ func kafkaClientIDAndBody(rest []byte) (string, []byte) {
 		return "", nil
 	}
 	return string(rest[:n]), rest[n:]
+}
+
+// kafkaProduceNoAck recognizes only supported Produce layouts with a complete
+// header and acks field. Flexible headers precede the compact transactional ID.
+func kafkaProduceNoAck(key, version int, body []byte) bool {
+	if key != apiKeyProduce || version < 0 || version > 13 {
+		return false
+	}
+	r := kafkaCursor{b: body, flex: version >= kafkaProduceFlexible}
+	if r.flex {
+		r.tags()
+	}
+	if version >= 3 {
+		r.text(true)
+	}
+	acks := r.take(2)
+	return !r.bad && binary.BigEndian.Uint16(acks) == 0
 }
 
 // kafkaReadNullableString decodes a Kafka NULLABLE_STRING (INT16 length + bytes,
