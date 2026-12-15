@@ -53,6 +53,13 @@ jobs:
           jq -rj .notes "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/release-notes.md"
           printf 'tag=%s\nversion=%s\n' "$tag" "${tag#v}" >> "$GITHUB_OUTPUT"
 
+      - name: Set up ARM64 emulation
+        if: steps.release.outputs.complete != 'true'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         if: steps.release.outputs.complete != 'true'
 
@@ -77,10 +84,10 @@ jobs:
           outputs: type=oci,tar=false,dest=${{ runner.temp }}/k8shark-oci
           tags: ${{ fromJSON(steps.meta-bin.outputs.json).tags[0] }}
           labels: ${{ steps.meta-bin.outputs.labels }}
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           build-args: VERSION=${{ steps.meta-bin.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=k8shark
+          cache-to: type=gha,scope=k8shark,mode=max
           provenance: true
           sbom: true
 
@@ -105,9 +112,9 @@ jobs:
           outputs: type=oci,tar=false,dest=${{ runner.temp }}/k8shark-front-oci
           tags: ${{ fromJSON(steps.meta-front.outputs.json).tags[0] }}
           labels: ${{ steps.meta-front.outputs.labels }}
-          platforms: linux/amd64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          platforms: linux/amd64,linux/arm64
+          cache-from: type=gha,scope=k8shark-front
+          cache-to: type=gha,scope=k8shark-front,mode=max
           provenance: true
           sbom: true
 
@@ -132,56 +139,50 @@ jobs:
           ' .trivyignore.yaml
 
           for image in k8shark k8shark-front; do
-            layout="$RUNNER_TEMP/$image-oci"
-            if ! index=$(jq -er '
-              .manifests | select(length == 1) | .[0] |
-              select(.mediaType == "application/vnd.oci.image.index.v1+json") |
-              .digest | select(test("^sha256:[0-9a-f]{64}$"))
-            ' "$layout/index.json"); then
-              echo "::error::Expected exactly one OCI index for $image"
-              exit 1
-            fi
-            manifest="$layout/blobs/sha256/${index#sha256:}"
-            actual=$(sha256sum < "$manifest")
-            if [ "sha256:${actual%% *}" != "$index" ]; then
-              echo "::error::OCI index digest mismatch for $image"
-              exit 1
-            fi
-            # Trivy selects the first child of the requested index. Reject
-            # layouts containing any other runnable image, not just extra tags.
-            if ! jq -e '
-              .manifests | .[0] as $runtime |
-              ($runtime.mediaType == "application/vnd.oci.image.manifest.v1+json" and
-               $runtime.platform.os == "linux" and $runtime.platform.architecture == "amd64" and
-               ($runtime.digest | test("^sha256:[0-9a-f]{64}$"))) and
-              (length > 1 and all(.[1:][];
-                .platform == {"os":"unknown","architecture":"unknown"} and
-                .annotations["vnd.docker.reference.type"] == "attestation-manifest" and
-                .annotations["vnd.docker.reference.digest"] == $runtime.digest))
-            ' "$manifest" > /dev/null; then
-              echo "::error::Expected one linux/amd64 image followed by its attestations for $image"
-              exit 1
-            fi
-            printf '%s=%s\n' "$image" "$index" >> "$GITHUB_OUTPUT"
+            python3 .github/scripts/image_candidates.py "$RUNNER_TEMP/$image-oci" "$GITHUB_OUTPUT"
           done
 
-      - name: Gate k8shark publication
-        if: steps.release.outputs.complete != 'true'
+      - name: Scan k8shark (linux/amd64)
+        if: steps.candidates.outcome == 'success'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          input: ${{ runner.temp }}/k8shark-oci@${{ steps.candidates.outputs.k8shark }}
+          input: ${{ steps.candidates.outputs.k8shark-oci-amd64 }}
           scanners: vuln
           severity: CRITICAL
           ignore-unfixed: true
           exit-code: "1"
           trivyignores: .trivyignore.yaml
 
-      - name: Gate front publication
+      - name: Scan k8shark (linux/arm64)
         if: ${{ !cancelled() && steps.candidates.outcome == 'success' }}
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           skip-setup-trivy: true
-          input: ${{ runner.temp }}/k8shark-front-oci@${{ steps.candidates.outputs.k8shark-front }}
+          input: ${{ steps.candidates.outputs.k8shark-oci-arm64 }}
+          scanners: vuln
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          trivyignores: .trivyignore.yaml
+
+      - name: Scan k8shark-front (linux/amd64)
+        if: ${{ !cancelled() && steps.candidates.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: true
+          input: ${{ steps.candidates.outputs.k8shark-front-oci-amd64 }}
+          scanners: vuln
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          trivyignores: .trivyignore.yaml
+
+      - name: Scan k8shark-front (linux/arm64)
+        if: ${{ !cancelled() && steps.candidates.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          skip-setup-trivy: true
+          input: ${{ steps.candidates.outputs.k8shark-front-oci-arm64 }}
           scanners: vuln
           severity: CRITICAL
           ignore-unfixed: true
@@ -189,10 +190,27 @@ jobs:
           trivyignores: .trivyignore.yaml
 
       - name: Install image copy tool
-        if: "!inputs.dry-run && steps.release.outputs.complete != 'true'"
+        if: steps.release.outputs.complete != 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends skopeo
+
+      - name: Verify the exact OCI indexes selected for promotion
+        if: steps.release.outputs.complete != 'true'
+        shell: bash
+        env:
+          BIN_DIGEST: ${{ steps.candidates.outputs.k8shark }}
+          FRONT_DIGEST: ${{ steps.candidates.outputs.k8shark-front }}
+        run: |
+          verify() {
+            local actual
+            actual=$(skopeo inspect --raw "oci:$RUNNER_TEMP/$1-oci" | sha256sum)
+            if [ "sha256:${actual%% *}" = "$2" ]; then return 0; fi
+            echo "::error::The $1 publication candidate no longer matches the scanned digest"
+            return 1
+          }
+          verify k8shark "$BIN_DIGEST"
+          verify k8shark-front "$FRONT_DIGEST"
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         if: "!inputs.dry-run && steps.release.outputs.complete != 'true'"
@@ -221,8 +239,6 @@ jobs:
         if: "!inputs.dry-run && steps.release.outputs.complete != 'true'"
         shell: bash
         env:
-          BIN_DIGEST: ${{ steps.candidates.outputs.k8shark }}
-          FRONT_DIGEST: ${{ steps.candidates.outputs.k8shark-front }}
           BIN_TAGS: ${{ steps.meta-bin.outputs.tags }}
           FRONT_TAGS: ${{ steps.meta-front.outputs.tags }}
         run: |
@@ -230,13 +246,6 @@ jobs:
             echo "::error::Expected publication tags for both candidates"
             exit 1
           fi
-          verify() {
-            local actual
-            actual=$(skopeo inspect --raw "oci:$RUNNER_TEMP/$1-oci" | sha256sum)
-            if [ "sha256:${actual%% *}" = "$2" ]; then return 0; fi
-            echo "::error::The $1 publication candidate no longer matches the scanned digest"
-            return 1
-          }
           publish() {
             local source="oci:$RUNNER_TEMP/$1-oci" tag
             while IFS= read -r tag; do
@@ -244,8 +253,6 @@ jobs:
               skopeo copy --all --preserve-digests "$source" "docker://$tag"
             done <<< "$2"
           }
-          verify k8shark "$BIN_DIGEST"
-          verify k8shark-front "$FRONT_DIGEST"
           publish k8shark "$BIN_TAGS"
           publish k8shark-front "$FRONT_TAGS"
 
