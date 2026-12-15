@@ -360,7 +360,7 @@ func (p *parser) parseComparison() (Predicate, error) {
 	// nearly every entry). != is therefore built from the "==" matcher and
 	// negated as a whole.
 	fieldLower := strings.ToLower(field)
-	if fieldLower == "crossing.signal" {
+	if fieldLower == "crossing.signal" || fieldLower == "policy.decision" {
 		matchOp := op
 		if op == "!=" {
 			matchOp = "=="
@@ -484,6 +484,13 @@ func (p *parser) parseInList() ([]string, error) {
 // contains already use above), any other field its single resolved value.
 func buildFieldPredicate(field string, match func(actual string) bool) (Predicate, error) {
 	fieldLower := strings.ToLower(field)
+	if fieldLower == "policy.decision" {
+		return func(e *api.Entry) bool {
+			matched := false
+			forEachPolicyDecision(e, func(value string) { matched = matched || match(value) })
+			return matched
+		}, nil
+	}
 	if fieldLower == "crossing.signal" {
 		return func(e *api.Entry) bool {
 			return len(e.Crossings) > 0 && slices.ContainsFunc(e.Crossings[0].Signals, match)
@@ -936,6 +943,16 @@ func fieldGetter(field string) func(*api.Entry) string {
 				return e.Policy.Verdict
 			}
 			return ""
+		}
+	case "policy.decision":
+		return func(e *api.Entry) string {
+			first := ""
+			forEachPolicyDecision(e, func(value string) {
+				if first == "" {
+					first = value
+				}
+			})
+			return first
 		}
 	case "policy.name":
 		// The deciding policy as namespace/name (bare name when cluster-wide):

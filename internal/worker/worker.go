@@ -438,6 +438,8 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 		}()
 	}
 
+	offline := p.captureOpts.PcapFile != ""
+	var replay replayClock
 	flush := time.NewTicker(30 * time.Second)
 	defer flush.Stop()
 	gc := time.NewTicker(15 * time.Second)
@@ -483,7 +485,9 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 			}
 		case <-flush.C:
 			syncScope()
-			assembler.FlushOlderThan(time.Now().Add(-2 * time.Minute))
+			if !offline {
+				assembler.FlushOlderThan(time.Now().Add(-2 * time.Minute))
+			}
 			// tcpassembly's page cache retains its peak allocation for the
 			// lifetime of an Assembler. Retire it only after the normal stale
 			// flush has closed every stream; active connections keep their
@@ -502,7 +506,9 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 		case <-gc.C:
 			syncScope()
 			p.gc()
-			p.flushFlows(20 * time.Second)
+			if !offline {
+				p.flushFlows(20 * time.Second)
+			}
 		case pkt, ok := <-packets:
 			if !ok {
 				p.sink.captureLive.Store(false)
@@ -543,12 +549,40 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 					}
 				}
 				assembler.FlushAll() // pcap EOF: finish incomplete streams without waiting for wall-clock expiry
-				packets = nil        // keep the hub connection and periodic flow flushes alive
+				if offline {
+					p.scopeReaders.Wait()
+					p.flushFlowsAt(0, replay.now.Add(time.Nanosecond))
+				}
+				packets = nil // keep the hub connection and periodic flow flushes alive
 				continue
 			}
 			syncScope()
+			if offline {
+				replay.advance(p, assembler, pkt.Metadata().Timestamp)
+			}
 			p.route(assembler, pkt)
 		}
+	}
+}
+
+// replayClock advances monotonically even when capture timestamps arrive out of order.
+// Sweeps follow capture time, so replay speed cannot change flow expiry.
+type replayClock struct {
+	now, flowSweep, tcpSweep time.Time
+}
+
+func (c *replayClock) advance(p *pipeline, assembler *workerAssembler, ts time.Time) {
+	if !ts.After(c.now) {
+		return
+	}
+	c.now = ts
+	if c.tcpSweep.IsZero() || ts.Sub(c.tcpSweep) >= 30*time.Second {
+		assembler.FlushOlderThan(ts.Add(-2 * time.Minute))
+		c.tcpSweep = ts
+	}
+	if c.flowSweep.IsZero() || ts.Sub(c.flowSweep) >= 15*time.Second {
+		p.flushFlowsAt(20*time.Second, ts)
+		c.flowSweep = ts
 	}
 }
 

@@ -29,11 +29,36 @@ describe("PoliciesView", () => {
     expect(screen.getByText(/hubble live/)).toBeTruthy();
 
     await userEvent.click(screen.getByText("shop/allow-frontend"));
-    expect(onApply).toHaveBeenCalledWith('protocol == cilium and policy.name == "shop/allow-frontend"');
+    expect(onApply).toHaveBeenCalledWith('protocol == cilium and (policy.decision == "CiliumNetworkPolicy|shop/allow-frontend")');
+
+    const implicit = screen.getByText("(default deny)").closest("tr")!;
+    await userEvent.click(implicit);
+    expect(onApply).toHaveBeenLastCalledWith('protocol == cilium and (policy.decision == "implicit|(default deny)")');
+    implicit.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onApply).toHaveBeenLastCalledWith('protocol == cilium and (policy.decision == "implicit|(default deny)")');
 
     await userEvent.click(screen.getByRole("button", { name: "unused" }));
     expect(screen.getByText("legacy")).toBeTruthy();
     expect(screen.queryByText("shop/allow-frontend")).toBeNull();
+  });
+
+  it("distinguishes kinds and includes uniquely attributed legacy references", async () => {
+    const base = policies.policies[0];
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ ...policies, policies: [
+      { ...base, kind: "NetworkPolicy", key: "shop/web", includesKindless: true },
+      { ...base, kind: "CiliumNetworkPolicy", key: "shop/web" },
+      { ...base, kind: "", key: "shop/web", inInventory: false },
+    ] })));
+    const onApply = vi.fn();
+    render(<PoliciesView onApply={onApply} />);
+    const rows = await screen.findAllByText("shop/web");
+    await userEvent.click(rows[0]);
+    expect(onApply).toHaveBeenLastCalledWith('protocol == cilium and (policy.decision == "NetworkPolicy|shop/web" or policy.decision == "|shop/web")');
+    await userEvent.click(rows[1]);
+    expect(onApply).toHaveBeenLastCalledWith('protocol == cilium and (policy.decision == "CiliumNetworkPolicy|shop/web")');
+    await userEvent.click(rows[2]);
+    expect(onApply).toHaveBeenLastCalledWith('protocol == cilium and (policy.decision == "|shop/web")');
   });
 
   it("reports a request failure and recovers on retry", async () => {
@@ -80,6 +105,6 @@ describe("EntryDetail cilium verdict", () => {
     expect(screen.getByText("POLICY_DENIED")).toBeTruthy();
     expect(screen.getByText("shop/deny-api")).toBeTruthy();
     await userEvent.click(screen.getByRole("button", { name: "flows" }));
-    expect(onApply).toHaveBeenCalledWith('policy.name == "shop/deny-api"');
+    expect(onApply).toHaveBeenCalledWith('policy.decision == "CiliumNetworkPolicy|shop/deny-api"');
   });
 });

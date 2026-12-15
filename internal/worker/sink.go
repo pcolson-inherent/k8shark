@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -55,13 +57,14 @@ const (
 // are buffered on a channel; if the hub is unreachable the buffer drops the
 // newest (incoming) entry rather than blocking capture.
 type sink struct {
-	seq      atomic.Uint64 // shared by all scope epochs for the lifetime of the worker
-	scope    *workerScope
-	hubURL   string
-	hubToken string // bearer token sent on dial ("" = no auth)
-	node     string
-	log      *slog.Logger
-	dialer   *websocket.Dialer // DefaultDialer unless setHubCA installed a custom root pool
+	seq           atomic.Uint64 // shared by all scope epochs for the lifetime of the worker
+	entryIDPrefix string
+	scope         *workerScope
+	hubURL        string
+	hubToken      string // bearer token sent on dial ("" = no auth)
+	node          string
+	log           *slog.Logger
+	dialer        *websocket.Dialer // DefaultDialer unless setHubCA installed a custom root pool
 
 	ch      chan *api.Entry
 	carry   atomic.Pointer[api.Entry] // one queued entry that did not fit; scope rotation can purge it
@@ -136,15 +139,23 @@ type sink struct {
 
 func newSink(hubURL, hubToken, node string, log *slog.Logger) *sink {
 	return &sink{
-		hubURL:       hubURL,
-		hubToken:     hubToken,
-		node:         node,
-		log:          log,
-		dialer:       websocket.DefaultDialer,
-		ch:           make(chan *api.Entry, 1024),
-		pauseChanged: make(chan struct{}, 1),
-		queueBudget:  config.DefaultQueueBudgetBytes,
+		entryIDPrefix: node + "-" + rand.Text() + "~",
+		hubURL:        hubURL,
+		hubToken:      hubToken,
+		node:          node,
+		log:           log,
+		dialer:        websocket.DefaultDialer,
+		ch:            make(chan *api.Entry, 1024),
+		pauseChanged:  make(chan struct{}, 1),
+		queueBudget:   config.DefaultQueueBudgetBytes,
 	}
+}
+
+// nextEntryID uses a per-worker random prefix and a sequence shared by all
+// emitters. The suffix contains a tilde to distinguish it from legacy IDs,
+// whose final dash-separated component was always base 36.
+func (s *sink) nextEntryID() string {
+	return s.entryIDPrefix + strconv.FormatUint(s.seq.Add(1), 36)
 }
 
 // setHubCA installs a custom CA (PEM file) for verifying a wss:// hub

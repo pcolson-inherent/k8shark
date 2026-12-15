@@ -86,12 +86,20 @@ func (s *Server) handleGetCaptureStatus(ctx context.Context, _ map[string]any) (
 			out.Workers.Capturing++
 		}
 	}
-	out.Capturing = out.Workers.Capturing > 0 && (out.Mode == "continuous" || out.State == "running")
+	out.Capturing = out.Workers.Capturing > 0
 	switch {
+	case out.Capturing && out.Mode == "on-demand" && out.State == "starting":
+		out.Note = "Capture is active on some workers while the session is starting; coverage may be partial. Missing traffic is not evidence that nothing happened."
+	case out.Capturing && out.Mode == "on-demand" && out.State == "stopping":
+		out.Note = "Capture is still active on some workers while the session is stopping; coverage may be partial. Missing traffic is not evidence that nothing happened."
 	case out.Capturing:
-		out.Note = "Capture is active; an empty query result means no matching traffic was observed on capturing nodes."
-	case out.Mode == "on-demand" && out.State != "running":
+		out.Note = "Capture is active on reporting workers; missing traffic is not evidence that nothing happened on other nodes."
+	case out.Mode == "on-demand" && out.State == "stopped":
 		out.Note = "On-demand capture is not running: missing traffic does not mean nothing happened. A human can start a session from the dashboard."
+	case out.Mode == "on-demand" && out.State == "starting":
+		out.Note = "The session is starting, but no worker reports active capture yet; missing traffic is not evidence that nothing happened."
+	case out.Mode == "on-demand" && out.State == "stopping":
+		out.Note = "The session is stopping and no worker reports active capture; missing traffic is not evidence that nothing happened."
 	case out.Workers.Connected == 0:
 		out.Note = "No worker is connected: nothing is being captured. Check get_workers and the worker DaemonSet."
 	default:

@@ -2451,3 +2451,105 @@ func TestMongoOversizedCommandDocKeepsCommand(t *testing.T) {
 		t.Fatalf("request mongo = %+v, want find/users from the truncated prefix", m)
 	}
 }
+
+func TestMongoOutcomeRegressions(t *testing.T) {
+	flagged := func(id, responseTo int32, doc []byte) []byte {
+		msg := opMsgMsg(id, responseTo, doc)
+		binary.LittleEndian.PutUint32(msg[16:20], 2)
+		return msg
+	}
+	array := func(key string, doc []byte) []byte {
+		elem := append([]byte{0x04}, []byte(key)...)
+		elem = append(elem, 0)
+		return append(elem, doc...)
+	}
+	nested := func(key string, doc []byte) []byte {
+		elem := append([]byte{0x03}, []byte(key)...)
+		elem = append(elem, 0)
+		return append(elem, doc...)
+	}
+	for _, tc := range []struct {
+		name   string
+		reply  []byte
+		status string
+	}{
+		{"mixed write errors", bsonDoc(bsonDblElem("ok", 1), array("writeErrors", bsonDoc(nested("0", bsonDoc(bsonDblElem("code", 11000)))))), "error"},
+		{"complete write failure", bsonDoc(bsonDblElem("ok", 1), array("writeErrors", bsonDoc(nested("0", bsonDoc(bsonDblElem("code", 42)))))), "error"},
+		{"write concern", bsonDoc(bsonDblElem("ok", 1), nested("writeConcernError", bsonDoc(bsonDblElem("code", 64)))), "error"},
+		{"empty errors", bsonDoc(bsonDblElem("ok", 1), array("writeErrors", bsonDoc())), "success"},
+		{"success", bsonDoc(bsonDblElem("ok", 1)), "success"},
+		{"command error", bsonDoc(bsonDblElem("ok", 0)), "error"},
+		{"oversized", bsonDoc(bsonStrElem("large", strings.Repeat("x", mongoScanBytes)), bsonDblElem("ok", 0)), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+			rn, rt, sn, st := flows(40502, mongoPort)
+			p.consumeStream(rn, rt, strings.NewReader(string(append(opMsgMsg(1, 0, bsonDoc(bsonStrElem("insert", "c"))), opMsgMsg(2, 0, bsonDoc(bsonStrElem("insert", "c")))...))))
+			replies := append(opMsgMsg(3, 1, tc.reply), opMsgMsg(4, 2, bsonDoc(bsonDblElem("ok", 1)))...)
+			p.consumeStream(sn, st, strings.NewReader(string(replies)))
+			got := drain(s)
+			if len(got) != 2 || got[0].Status != tc.status || got[1].Status != "success" {
+				t.Fatalf("outcomes: %+v", got)
+			}
+		})
+	}
+	t.Run("unacknowledged and exhaust", func(t *testing.T) {
+		s := newSink("", "", "n", discardLogger())
+		p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+		rn, rt, sn, st := flows(40503, mongoPort)
+		doc := bsonDoc(bsonStrElem("insert", "c"))
+		requests := append(flagged(1, 0, doc), opMsgMsg(2, 0, doc)...)
+		requests = append(requests, opMsgMsg(3, 0, doc)...)
+		p.consumeStream(rn, rt, strings.NewReader(string(requests)))
+		got := drain(s)
+		if len(got) != 1 || got[0].Status != "" || got[0].HasLatency() {
+			t.Fatalf("unacknowledged: %+v", got)
+		}
+		p.consumeStream(sn, st, strings.NewReader(string(flagged(4, 2, bsonDoc(bsonDblElem("ok", 1))))))
+		if got := drain(s); len(got) != 0 {
+			t.Fatalf("premature: %+v", got)
+		}
+		replies := append(flagged(5, 4, bsonDoc(bsonDblElem("ok", 1))), opMsgMsg(6, 5, bsonDoc(bsonDblElem("ok", 0)))...)
+		replies = append(replies, opMsgMsg(7, 3, bsonDoc(bsonDblElem("ok", 1)))...)
+		p.consumeStream(sn, st, strings.NewReader(string(replies)))
+		got = drain(s)
+		if len(got) != 2 || got[0].Status != "error" || got[1].Status != "success" {
+			t.Fatalf("exhaust: %+v", got)
+		}
+		if n := pendingBytesNow(p); n != 0 || len(p.mongo) != 0 {
+			t.Fatalf("pending charge = %d, requests = %d", n, len(p.mongo))
+		}
+	})
+	for _, tc := range []struct {
+		name         string
+		intermediate []byte
+		status       string
+	}{
+		{"complete", bsonDoc(bsonDblElem("ok", 1)), "success"},
+		{"incomplete", bsonDoc(bsonDblElem("ok", 1), bsonStrElem("large", strings.Repeat("x", mongoScanBytes))), ""},
+	} {
+		t.Run("exhaust "+tc.name, func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+			rn, rt, sn, st := flows(40504, mongoPort)
+			p.consumeStream(rn, rt, strings.NewReader(string(opMsgMsg(1, 0, bsonDoc(bsonStrElem("find", "c"))))))
+			charge := pendingBytesNow(p)
+			if charge == 0 {
+				t.Fatal("request was not charged")
+			}
+			p.consumeStream(sn, st, strings.NewReader(string(flagged(2, 1, tc.intermediate))))
+			if got := drain(s); len(got) != 0 || pendingBytesNow(p) != charge {
+				t.Fatalf("intermediate: entries = %+v, charge = %d", got, pendingBytesNow(p))
+			}
+			p.consumeStream(sn, st, strings.NewReader(string(opMsgMsg(3, 2, bsonDoc(bsonDblElem("ok", 1))))))
+			got := drain(s)
+			if len(got) != 1 || got[0].Status != tc.status || got[0].Response.Mongo.OK != (tc.status == "success") {
+				t.Fatalf("terminal: %+v", got)
+			}
+			if n := pendingBytesNow(p); n != 0 || len(p.mongo) != 0 {
+				t.Fatalf("pending charge = %d, requests = %d", n, len(p.mongo))
+			}
+		})
+	}
+}
