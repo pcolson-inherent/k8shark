@@ -275,7 +275,9 @@ user-visible capability.
 - **Plain manifests** (`deploy/`, kustomize) kept in sync by `make deploy-manifest-check`.
 - **CI**: Go vet/test (-race)/golangci-lint, fuzz smoke on every dissector and IFL, UI build/lint/tests, Helm
   lint + render tests (`scripts/test-helm.rb`), Trivy image scan, kind e2e smoke (demo), informational
-  benchmarks, image publish on `main`; **nightly kind e2e with real AF_PACKET capture**.
+  benchmarks, image publish on `main`; these checks run on native x86-64 and ARM64 runners. Nightly kind
+  e2e tests real AF_PACKET capture on both architectures; optional eBPF TLS capture is tested only on
+  x86-64 and is not supported on ARM64.
 
 ## Repo layout
 
