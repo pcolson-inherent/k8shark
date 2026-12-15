@@ -2165,6 +2165,9 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	if groupBy == "" {
 		groupBy = "workload"
 	}
+	// Canonicalize before validation so the "ns" alias groups, reports its
+	// groupCountMode metadata and echoes exactly like "namespace".
+	groupBy = canonicalGroupBy(groupBy)
 	if !validGroupBy(groupBy) {
 		http.Error(w, "unknown groupBy field: "+groupBy, http.StatusBadRequest)
 		return

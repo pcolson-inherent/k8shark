@@ -57,7 +57,25 @@ func validGroupBy(key string) bool {
 	return fieldGetter(key) != nil
 }
 
-// groupKeys returns the group key(s) an entry contributes to.
+// canonicalGroupBy maps accepted groupBy spellings onto the canonical key
+// summarize groups by. "ns" is the alias IFL already resolves alongside
+// "namespace" (both spellings hit the same either-side field), and grouping
+// must not depend on which one a caller used: left to the scalar fieldGetter
+// fallback, groupBy=ns would silently drop destination namespaces from
+// cross-namespace traffic. Case-insensitive like IFL field names; every other
+// key passes through unchanged for fieldGetter's own resolution (the
+// directional src.ns/dst.ns fields included).
+func canonicalGroupBy(key string) string {
+	switch strings.ToLower(key) {
+	case "ns", "namespace":
+		return "namespace"
+	}
+	return key
+}
+
+// groupKeys returns the group key(s) an entry contributes to. groupBy arrives
+// canonical: canonicalGroupBy maps the accepted "ns" alias onto "namespace" at
+// the request entry points, so both spellings aggregate identically here.
 //
 // Two pseudo-fields aggregate over both endpoints (deduped per entry, so a
 // self-call counts once): "namespace" groups by the k8s namespaces the entry

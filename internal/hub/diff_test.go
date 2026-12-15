@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"testing"
 	"time"
 
@@ -116,6 +117,68 @@ func TestHandleTrafficDiffLookback(t *testing.T) {
 				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body)
 			}
 		})
+	}
+}
+
+func TestHandleTrafficDiffNsAliasParity(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	shop := api.Endpoint{IP: "10.0.0.1", Namespace: "shop", Workload: "web"}
+	billing := api.Endpoint{IP: "10.0.0.2", Namespace: "billing", Workload: "api"}
+	anon := api.Endpoint{IP: "10.0.0.3"} // no namespace
+	for _, sample := range []struct {
+		ts       int64
+		status   string
+		src, dst api.Endpoint
+	}{
+		{12, "success", shop, billing}, // cross-namespace: both groups
+		{14, "success", shop, shop},    // self-call: one group
+		{16, "error", anon, billing},   // missing source namespace
+		{22, "error", shop, billing},
+		{24, "success", shop, shop},
+		{26, "success", anon, billing},
+	} {
+		s.store.add(mkEntry(time.Unix(sample.ts, 0), api.ProtocolHTTP, sample.status, 5, sample.src, sample.dst))
+	}
+
+	fetch := func(groupBy string) diffResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+			"/api/traffic/diff?groupBy="+groupBy+"&limit=10&baselineSince=10&baselineUntil=20&currentSince=20&currentUntil=30", nil))
+		var got diffResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("groupBy=%s: status = %d, decode = %v: %s", groupBy, rec.Code, err, rec.Body.String())
+		}
+		return got
+	}
+	byKey := func(groups []diffGroup) map[string]diffGroup {
+		m := map[string]diffGroup{}
+		for _, g := range groups {
+			m[g.Key] = g
+		}
+		return m
+	}
+
+	canonical := fetch("namespace")
+	canonicalByKey := byKey(canonical.Groups)
+	// The cross-namespace entries must contribute to BOTH namespaces in each
+	// window; the namespace-less source only to its destination.
+	for _, key := range []string{"shop", "billing"} {
+		g, ok := canonicalByKey[key]
+		if !ok || g.Baseline.Count != 2 || g.Current.Count != 2 {
+			t.Fatalf("namespace diff groups = %+v, want %s with baseline/current count 2/2", canonical.Groups, key)
+		}
+	}
+
+	// The ns alias must produce the identical diff.
+	for _, alias := range []string{"ns", "NS"} {
+		got := fetch(alias)
+		if got.TotalGroups != canonical.TotalGroups {
+			t.Errorf("groupBy=%s: totalGroups = %d, want %d", alias, got.TotalGroups, canonical.TotalGroups)
+		}
+		if !reflect.DeepEqual(byKey(got.Groups), canonicalByKey) {
+			t.Errorf("groupBy=%s: groups = %+v, want %+v", alias, got.Groups, canonical.Groups)
+		}
 	}
 }
 
