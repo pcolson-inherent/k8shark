@@ -13,8 +13,16 @@ env:
 
 jobs:
   go:
-    name: Go build/vet/test
-    runs-on: ubuntu-latest
+    name: Go build/vet/test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -79,8 +87,16 @@ jobs:
           done
 
   ui:
-    name: UI build
-    runs-on: ubuntu-latest
+    name: UI build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -109,8 +125,16 @@ jobs:
         working-directory: ui
 
   helm-lint:
-    name: Helm lint
-    runs-on: ubuntu-latest
+    name: Helm lint (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
@@ -120,7 +144,7 @@ jobs:
 
       # Anti-drift guard (OPS-6): fail if the hand-maintained deploy/k8shark.yaml
       # ClusterRole grants more than the canonical chart's (helm/k8shark). Uses
-      # helm (above) + ruby (preinstalled on ubuntu-latest); see the Makefile
+      # helm (above) + ruby (preinstalled on Ubuntu runners); see the Makefile
       # target for the semantic-rule comparison.
       - name: deploy manifest drift check
         run: make deploy-manifest-check
@@ -134,9 +158,17 @@ jobs:
   # privileged capture needed, so it's safe on a shared GitHub-hosted
   # runner) and hits the real hub API through a port-forward.
   e2e-kind:
-    name: e2e smoke (kind)
+    name: e2e smoke (kind) (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     needs: [go, ui, helm-lint]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -151,8 +183,8 @@ jobs:
           load: true
           tags: local/k8shark:e2e
           build-args: VERSION=e2e-smoke
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,scope=e2e-bin
+          cache-from: type=gha,scope=e2e-bin-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=e2e-bin-${{ matrix.arch }}
 
       - name: Build front image (local, not pushed)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -162,8 +194,8 @@ jobs:
           push: false
           load: true
           tags: local/k8shark-front:e2e
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,scope=e2e-front
+          cache-from: type=gha,scope=e2e-front-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=e2e-front-${{ matrix.arch }}
 
       - name: Create kind cluster
         uses: helm/kind-action@06c1ae10762d3b9c1644e7fe69596ae519e015a2 # v1.15.0
@@ -279,8 +311,16 @@ jobs:
   # are fixed or allow-listed via .trivyignore, drop continue-on-error so
   # new CRITICAL/HIGH vulnerabilities actually gate the build.
   image-scan:
-    name: Image vulnerability scan (trivy)
-    runs-on: ubuntu-latest
+    name: Image vulnerability scan (trivy) (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -295,8 +335,8 @@ jobs:
           load: true
           tags: k8shark:scan
           build-args: VERSION=scan
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,scope=scan-bin
+          cache-from: type=gha,scope=scan-bin-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=scan-bin-${{ matrix.arch }}
 
       - name: Build front image (local, not pushed)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -306,8 +346,8 @@ jobs:
           push: false
           load: true
           tags: k8shark-front:scan
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,scope=scan-front
+          cache-from: type=gha,scope=scan-front-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=scan-front-${{ matrix.arch }}
 
       - name: Scan k8shark image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -330,7 +370,7 @@ jobs:
           exit-code: "1"
 
   docker:
-    needs: [go, ui, helm-lint, e2e-kind]
+    needs: [go, ui, helm-lint, e2e-kind, image-scan]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: read
@@ -338,7 +378,7 @@ jobs:
     uses: ./.github/workflows/publish-images.yml
 
   release:
-    needs: [go, ui, helm-lint, e2e-kind]
+    needs: [go, ui, helm-lint, e2e-kind, image-scan]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
