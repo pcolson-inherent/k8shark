@@ -6,6 +6,8 @@ on:
     paths:
       - .github/workflows/publish-images.yml
       - .github/workflows/verify-release-images.yml
+      - .github/scripts/image_candidates.py
+      - .github/scripts/test_image_candidates.py
       - .trivyignore.yaml
       - build/*.Dockerfile
 
@@ -13,7 +15,16 @@ permissions:
   contents: read
 
 jobs:
+  platform-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/scripts -p test_image_candidates.py
+
   verify:
+    needs: platform-validation
     uses: ./.github/workflows/publish-images.yml
     with:
       dry-run: true
