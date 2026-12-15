@@ -178,6 +178,10 @@ func (c *h2Pair) stopLocked(reason string) {
 }
 
 func (p *pipeline) sniffHTTP2(br *bufio.Reader, wire *httpWireReader, d *h2Direction) bool {
+	first, _ := br.Peek(1)
+	if len(first) == 0 || (first[0] != 'P' && first[0] != 0) {
+		return false
+	}
 	prefix, _ := br.Peek(4)
 	var client bool
 	switch {

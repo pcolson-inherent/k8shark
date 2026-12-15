@@ -523,6 +523,31 @@ func captureLoopWithFailure(ctx context.Context, log *slog.Logger, p *pipeline, 
 					}
 					return err
 				}
+				// A file source whose stream ended on a read error (a
+				// truncated or garbled record) must fail the worker, not
+				// read as a finished replay. Sources without ErrorSource
+				// keep the clean-EOF behavior below.
+				if es, isErrSource := src.(capture.ErrorSource); isErrSource {
+					if rerr := es.Err(); rerr != nil {
+						if ctx.Err() != nil {
+							return nil // shutdown racing the failure: not an error
+						}
+						// Finish the valid prefix before Run starts its shutdown deadline.
+						assembler.FlushAll()
+						p.scopeReaders.Wait()
+						// Generic L4 flows (every UDP flow, and TCP flows
+						// that never saw FIN/RST) only reach the sink via
+						// flushFlows' idle sweep, which never runs again
+						// once this loop exits — finalize them here so a
+						// valid datagram read just before the corruption is
+						// not lost with the process.
+						p.finalizeFlows()
+						if failed != nil {
+							failed <- rerr
+						}
+						return rerr
+					}
+				}
 				assembler.FlushAll() // pcap EOF: finish incomplete streams without waiting for wall-clock expiry
 				if offline {
 					p.scopeReaders.Wait()
