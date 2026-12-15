@@ -25,13 +25,13 @@ func workerCmd() *cobra.Command {
 			}
 			if err := opts.ApplyCaptureProfile(cmd.Flags().Changed); err != nil {
 				log.Error("invalid capture options", "err", err)
-				return err
+				return markReported(err)
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			if err := worker.Run(ctx, log, opts); err != nil {
 				log.Error("worker failed", "err", err)
-				return err
+				return markReported(err)
 			}
 			return nil
 		},

@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,12 +20,14 @@ func newLogger(w io.Writer, level, format string) (*slog.Logger, error) {
 	switch level {
 	case "debug":
 		l = slog.LevelDebug
+	case "info":
+		l = slog.LevelInfo
 	case "warn":
 		l = slog.LevelWarn
 	case "error":
 		l = slog.LevelError
 	default:
-		l = slog.LevelInfo
+		return nil, fmt.Errorf("invalid --log-level %q: want debug, info, warn or error", level)
 	}
 	opts := &slog.HandlerOptions{Level: l}
 	switch format {
@@ -50,7 +53,6 @@ func rootCmd() *cobra.Command {
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			logger, err := newLogger(cmd.ErrOrStderr(), logLevel, logFormat)
 			if err != nil {
-				cmd.PrintErrln(err)
 				return err
 			}
 			log = logger
@@ -75,7 +77,38 @@ func rootCmd() *cobra.Command {
 	return cmd
 }
 
-// Execute runs the root command.
+// reportedError marks a failure the command already reported itself through
+// the structured logger, so Execute does not print a second diagnostic for
+// the same error.
+type reportedError struct{ err error }
+
+func (e reportedError) Error() string { return e.err.Error() }
+func (e reportedError) Unwrap() error { return e.err }
+
+// markReported wraps err after the command has logged it, suppressing the
+// single stderr diagnostic Execute prints for unreported failures.
+func markReported(err error) error { return reportedError{err} }
+
+func isReported(err error) bool {
+	var re reportedError
+	return errors.As(err, &re)
+}
+
+// Execute runs the root command. Every failure produces exactly one
+// actionable diagnostic on stderr and a nonzero exit status; commands that
+// already logged their failure mark it with markReported so it is not
+// repeated. The error path never writes to stdout, keeping machine-readable
+// commands (mcp --print-config, version) clean.
 func Execute() error {
-	return rootCmd().Execute()
+	return runRoot(rootCmd())
+}
+
+// runRoot executes root and reports one stderr diagnostic for failures the
+// command did not already log.
+func runRoot(root *cobra.Command) error {
+	err := root.Execute()
+	if err != nil && !isReported(err) {
+		_, _ = fmt.Fprintln(root.ErrOrStderr(), "k8shark:", err)
+	}
+	return err
 }
