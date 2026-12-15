@@ -153,8 +153,10 @@ i.e. `/sys/kernel/btf/vmlinux`):
 helm upgrade k8shark ./helm/k8shark --reuse-values --set worker.tls.enabled=true
 ```
 
-The nightly kind workflow tests both live AF_PACKET capture and eBPF TLS capture
-on x86-64 Linux. The TLS smoke test sends synthetic HTTPS to an OpenSSL-backed
+CI runs Go race and fuzz tests, UI tests including Chromium, Helm checks, image scans,
+and kind smoke tests on native x86-64 and ARM64 runners. The nightly kind workflow
+tests live AF_PACKET capture on both architectures. Optional eBPF TLS capture is
+currently tested only on x86-64 Linux; it is not supported on ARM64. The TLS smoke test sends synthetic HTTPS to an OpenSSL-backed
 nginx pod and requires the hub to report the decrypted HTTP request paired with
 its response.
 
