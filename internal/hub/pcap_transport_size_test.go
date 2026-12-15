@@ -4,30 +4,30 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
-	"github.com/google/gopacket/pcapgo"
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
 func roundTripPcapFrames(t *testing.T, entries ...*api.Entry) [][]byte {
 	t.Helper()
-	var out bytes.Buffer
-	writer := pcapgo.NewWriter(&out)
-	if err := writer.WriteFileHeader(pcapSnaplen, layers.LinkTypeEthernet); err != nil {
-		t.Fatal(err)
-	}
-	var id uint16
+	s := New(slog.Default(), Options{})
 	for _, entry := range entries {
-		if err := writeEntryPackets(writer, entry, &id); err != nil {
-			t.Fatal(err)
-		}
+		s.store.add(entry)
 	}
-	return readPcapPackets(t, out.Bytes())
+	rec := httptest.NewRecorder()
+	s.handlePcap(rec, httptest.NewRequest(http.MethodGet, "/api/pcap", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	return readPcapPackets(t, rec.Body.Bytes())
 }
 
 func TestPcapDNSTransports(t *testing.T) {
@@ -97,8 +97,10 @@ func TestPcapFrameSizeLimits(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%d", protocol, size), func(t *testing.T) {
 				entry := pcapHTTPEntry("large", "test", time.Now())
 				entry.Protocol = protocol
-				entry.Request = api.Payload{Body: strings.Repeat("x", size)}
-				entry.Response = api.Payload{Body: "next"}
+				entry.DirectionalRaw = true
+				request := []byte(strings.Repeat("x", size))
+				entry.Request = api.Payload{Raw: &api.RawView{Data: request, Bytes: len(request)}}
+				entry.Response = api.Payload{Raw: &api.RawView{Data: []byte("next"), Bytes: 4}}
 				entry.L4 = &api.L4Info{SeqStart: 100}
 				frames := roundTripPcapFrames(t, entry)
 				if len(frames) != 2 {
@@ -108,9 +110,12 @@ func TestPcapFrameSizeLimits(t *testing.T) {
 				if len(first) != 65535 || binary.BigEndian.Uint16(first[16:]) != 65521 {
 					t.Fatalf("frame size = %d, IPv4 size = %d", len(first), binary.BigEndian.Uint16(first[16:]))
 				}
-				if !bytes.Equal(first[headerLen:], []byte(entry.Request.Body[:maxPayload])) ||
+				if !bytes.Equal(first[headerLen:], request[:maxPayload]) ||
 					string(second[headerLen:headerLen+4]) != "next" {
 					t.Fatal("unexpected request or response payload")
+				}
+				if !bytes.Equal(second[26:30], []byte{10, 0, 0, 2}) || !bytes.Equal(second[30:34], []byte{10, 0, 0, 1}) {
+					t.Fatal("unexpected response direction")
 				}
 				if protocol == api.ProtocolUDP {
 					if got := binary.BigEndian.Uint16(first[38:]); got != 65501 {

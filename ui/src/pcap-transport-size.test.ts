@@ -68,13 +68,16 @@ it.each(["tcp", "udp"] as const)("bounds %s frames at and above snaplen", (proto
   const maxPayload = 65535 - headerLength;
   for (const size of [maxPayload, 65536]) {
     const body = "x".repeat(size);
-    const frames = readFrames([entry(protocol, { body }, { body: "next" })]);
+    const frames = readFrames([{ ...entry(protocol,
+      { raw: { data: btoa(body), bytes: size } },
+      { raw: { data: btoa("next"), bytes: 4 } }), directionalRaw: true }]);
     expect(frames).toHaveLength(2);
     const [first, second] = frames;
     expect(first.length).toBe(65535);
     expect(view(first).getUint16(16)).toBe(65521);
     expect(new TextDecoder().decode(first.subarray(headerLength))).toBe(body.slice(0, maxPayload));
     expect(new TextDecoder().decode(second.subarray(headerLength))).toBe("next");
+    expect(Array.from(second.subarray(26, 34))).toEqual([10, 0, 0, 2, 10, 0, 0, 1]);
     if (protocol === "udp") {
       expect(view(first).getUint16(38)).toBe(65501);
     } else {
