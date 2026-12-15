@@ -14,8 +14,15 @@ base images by digest. Dependabot proposes updates to both.
 
 ## Image security gate
 
-Every `main` and manual `v*` image publication first builds both `linux/amd64`
-images into local OCI layouts. Trivy scans both candidates and blocks all
+Each published tag of `k8shark` and `k8shark-front` points to a multi-platform
+OCI index containing `linux/amd64` and `linux/arm64`. Docker and Kubernetes
+select the image for the host. Existing tags are not rebuilt retroactively.
+
+CI tests each architecture on native Linux runners. For publication from
+`main` and manual `v*` tags, Buildx builds local OCI layouts using QEMU for
+ARM64. CI verifies the platform descriptors, image configurations and
+provenance and SBOM attestations for each platform. Trivy scans all four
+runtime manifests by digest and blocks all
 publication on any `CRITICAL` vulnerability for which a fix exists, or on a
 scan error. CI promotes the same digests, including their provenance and SBOM,
 without rebuilding. The separate CI scan still reports `HIGH` findings
@@ -58,7 +65,7 @@ classified changes and use a free stable version.
 ## Publishing and recovery
 
 The shared image workflow serializes publishers. A main run plans the version
-before building and reserves it only after both scans pass. The reservation is
+before building and reserves it only after all four scans pass. The reservation is
 an annotated Git tag pointing to the tested commit. The annotation stores
 the release plan format version, baseline commit and version, and rendered
 notes. The run pushes both versioned images before publishing the GitHub Release.
@@ -67,8 +74,8 @@ The GitHub token's tag push does not need to trigger another run.
 If a scan blocks publication before reservation, fix the finding on `main`
 and let a later run plan the release. A manual tag already exists when its CI
 starts; a failed scan leaves its images unpublished. If a run fails after
-reserving a tag, rerun the failed jobs on that commit. The rerun scans both
-images again and uses the original version and notes for that exact commit.
+reserving a tag, rerun the failed jobs on that commit. The rerun scans all four
+runtime manifests again and uses the original version and notes for that exact commit.
 A completed release on a rerun skips the builds and pushes. New releases
 are blocked while an earlier reservation is unfinished; rerun that commit
 first, then retry the later run. If a new finding now blocks that reserved

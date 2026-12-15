@@ -190,10 +190,27 @@ jobs:
           trivyignores: .trivyignore.yaml
 
       - name: Install image copy tool
-        if: "!inputs.dry-run && steps.release.outputs.complete != 'true'"
+        if: steps.release.outputs.complete != 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends skopeo
+
+      - name: Verify the exact OCI indexes selected for promotion
+        if: steps.release.outputs.complete != 'true'
+        shell: bash
+        env:
+          BIN_DIGEST: ${{ steps.candidates.outputs.k8shark }}
+          FRONT_DIGEST: ${{ steps.candidates.outputs.k8shark-front }}
+        run: |
+          verify() {
+            local actual
+            actual=$(skopeo inspect --raw "oci:$RUNNER_TEMP/$1-oci" | sha256sum)
+            if [ "sha256:${actual%% *}" = "$2" ]; then return 0; fi
+            echo "::error::The $1 publication candidate no longer matches the scanned digest"
+            return 1
+          }
+          verify k8shark "$BIN_DIGEST"
+          verify k8shark-front "$FRONT_DIGEST"
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         if: "!inputs.dry-run && steps.release.outputs.complete != 'true'"
@@ -222,8 +239,6 @@ jobs:
         if: "!inputs.dry-run && steps.release.outputs.complete != 'true'"
         shell: bash
         env:
-          BIN_DIGEST: ${{ steps.candidates.outputs.k8shark }}
-          FRONT_DIGEST: ${{ steps.candidates.outputs.k8shark-front }}
           BIN_TAGS: ${{ steps.meta-bin.outputs.tags }}
           FRONT_TAGS: ${{ steps.meta-front.outputs.tags }}
         run: |
@@ -231,13 +246,6 @@ jobs:
             echo "::error::Expected publication tags for both candidates"
             exit 1
           fi
-          verify() {
-            local actual
-            actual=$(skopeo inspect --raw "oci:$RUNNER_TEMP/$1-oci" | sha256sum)
-            if [ "sha256:${actual%% *}" = "$2" ]; then return 0; fi
-            echo "::error::The $1 publication candidate no longer matches the scanned digest"
-            return 1
-          }
           publish() {
             local source="oci:$RUNNER_TEMP/$1-oci" tag
             while IFS= read -r tag; do
@@ -245,8 +253,6 @@ jobs:
               skopeo copy --all --preserve-digests "$source" "docker://$tag"
             done <<< "$2"
           }
-          verify k8shark "$BIN_DIGEST"
-          verify k8shark-front "$FRONT_DIGEST"
           publish k8shark "$BIN_TAGS"
           publish k8shark-front "$FRONT_TAGS"
 
