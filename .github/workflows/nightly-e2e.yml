@@ -14,8 +14,16 @@ on:
 
 jobs:
   real-capture-kind:
-    name: Real AF_PACKET and eBPF TLS capture on kind
-    runs-on: ubuntu-latest
+    name: Real capture on kind (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -30,8 +38,8 @@ jobs:
           load: true
           tags: local/k8shark:nightly
           build-args: VERSION=nightly-e2e
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,scope=nightly-bin
+          cache-from: type=gha,scope=nightly-bin-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=nightly-bin-${{ matrix.arch }}
 
       - name: Build front image (local, not pushed)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -41,8 +49,8 @@ jobs:
           push: false
           load: true
           tags: local/k8shark-front:nightly
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,scope=nightly-front
+          cache-from: type=gha,scope=nightly-front-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=nightly-front-${{ matrix.arch }}
 
       - name: Create kind cluster
         uses: helm/kind-action@06c1ae10762d3b9c1644e7fe69596ae519e015a2 # v1.15.0
@@ -157,13 +165,14 @@ jobs:
 
       - name: Verify decrypted HTTPS capture via the hub API
         id: tls-capture
+        if: matrix.arch == 'amd64'
         run: |
           helm upgrade k8shark helm/k8shark --reuse-values \
             --set worker.tls.enabled=true --wait --timeout=5m
           bash scripts/test-nightly-tls.sh
 
       - name: TLS capture diagnostics
-        if: failure() && steps.tls-capture.outcome == 'failure'
+        if: failure() && matrix.arch == 'amd64' && steps.tls-capture.outcome == 'failure'
         run: |
           kubectl get pods || true
           kubectl describe deploy/k8shark-hub || true

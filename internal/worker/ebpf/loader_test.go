@@ -5,8 +5,36 @@ package ebpf
 import (
 	"encoding/binary"
 	"net"
+	"runtime"
+	"strings"
 	"testing"
 )
+
+func TestCheckProbeArch(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64", "386", "ppc64le", "s390x"} {
+		t.Run(arch, func(t *testing.T) {
+			err := checkProbeArch(arch)
+			if arch == "amd64" {
+				if err != nil {
+					t.Fatalf("amd64 rejected: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), arch) {
+				t.Fatalf("unsupported architecture error = %v", err)
+			}
+		})
+	}
+}
+
+func TestNewRejectsUnsupportedArchitecture(t *testing.T) {
+	if runtime.GOARCH == "amd64" {
+		t.Skip("requires an unsupported architecture")
+	}
+	active := false
+	src, err := New(Config{OnActive: func(bool) { active = true }})
+	if src != nil || err == nil || !strings.Contains(err.Error(), runtime.GOARCH) || active {
+		t.Fatalf("New: source=%v error=%v active=%v", src, err, active)
+	}
+}
 
 // TestDecodeEventWithTuple verifies decodeEvent's hand-computed offsets against
 // a crafted struct event, including the Phase 2b 4-tuple fields. The offsets

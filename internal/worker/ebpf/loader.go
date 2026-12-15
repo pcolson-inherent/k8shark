@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -156,6 +157,9 @@ type attachment struct {
 }
 
 func newSource(cfg Config) (Source, error) {
+	if err := checkProbeArch(runtime.GOARCH); err != nil {
+		return nil, err
+	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("ebpf: remove memlock rlimit: %w", err)
 	}
@@ -182,6 +186,14 @@ func newSource(cfg Config) (Source, error) {
 	}
 	s.rd = rd
 	return s, nil
+}
+
+// The embedded probes were compiled with the x86-64 register convention.
+func checkProbeArch(arch string) error {
+	if arch != "amd64" {
+		return fmt.Errorf("ebpf: TLS probes do not support architecture %s (only amd64 is supported)", arch)
+	}
+	return nil
 }
 
 func (s *linuxSource) Records() <-chan TLSRecord { return s.out }
