@@ -568,7 +568,7 @@ func (p *pipeline) emitUnpairedRequests(key connTuple, reqs []*pendingReq, reaso
 
 func (p *pipeline) emitUnpairedRequest(pr *pendingReq, reason string, l4 *api.L4Info) {
 	p.emit(&api.Entry{
-		ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: pr.protocol,
+		ID: p.sink.nextEntryID(), Protocol: pr.protocol,
 		Timestamp: requestTimestamp(pr), Node: p.node, NodeIP: p.nodeIP,
 		Source: pr.src, Destination: pr.dst, Request: pr.req, Status: "warning",
 		Pairing: api.PairingUnpairedRequest, PairingReason: reason,
@@ -591,7 +591,7 @@ func (p *pipeline) unpairedResponse(flow responseFlow, resp pendingResp, reason 
 		ts = time.Now()
 	}
 	return &api.Entry{
-		ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: flow.protocol,
+		ID: p.sink.nextEntryID(), Protocol: flow.protocol,
 		Timestamp: ts, Node: p.node, NodeIP: p.nodeIP,
 		Source: flow.client, Destination: flow.server, Response: resp.payload, StatusCode: resp.statusCode, Status: resp.status,
 		Pairing: api.PairingUnpairedResponse, PairingReason: reason, L4: p.snapshotL4(flow.key),
@@ -622,7 +622,7 @@ func (p *pipeline) emitPair(key connTuple, pr *pendingReq, resp pendingResp) {
 
 func (p *pipeline) pairedEntry(key connTuple, pr *pendingReq, resp pendingResp) *api.Entry {
 	entry := &api.Entry{
-		ID:          p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:          p.sink.nextEntryID(),
 		Protocol:    pr.protocol,
 		Timestamp:   requestTimestamp(pr),
 		ElapsedMs:   time.Since(pr.ts).Milliseconds(),
@@ -1238,7 +1238,7 @@ func (p *pipeline) emitWSFrame(src, dst api.Endpoint, opcode byte, payload []byt
 		}
 	}
 	p.emit(&api.Entry{
-		ID:             p.node + "-ws-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:             p.sink.nextEntryID(),
 		Protocol:       api.ProtocolWS,
 		LatencyUnknown: true,
 		Timestamp:      time.Now(),
@@ -1483,7 +1483,7 @@ func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dn
 		summary += " (truncated)"
 	}
 	entry := &api.Entry{
-		ID:          p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:          p.sink.nextEntryID(),
 		Protocol:    api.ProtocolDNS,
 		Timestamp:   time.Now(),
 		Node:        p.node,
@@ -1511,7 +1511,7 @@ func (p *pipeline) emitDNSNoReply(pend *dnsPending, reason string) {
 
 func (p *pipeline) emitDNSQueryOnly(pend *dnsPending, reason string) {
 	p.emit(&api.Entry{
-		ID: p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: api.ProtocolDNS,
+		ID: p.sink.nextEntryID(), Protocol: api.ProtocolDNS,
 		Timestamp: pend.ts, Node: p.node, NodeIP: p.nodeIP,
 		Source: pend.src, Destination: pend.dst, Request: pend.req, Status: "warning",
 		Pairing: api.PairingUnpairedRequest, PairingReason: reason,
@@ -2270,17 +2270,29 @@ func dnsRecords(rrs []layers.DNSResourceRecord) []api.DNSRecord {
 	out := make([]api.DNSRecord, 0, len(rrs))
 	for _, rr := range rrs {
 		out = append(out, api.DNSRecord{
-			Name: string(rr.Name),
-			Type: rr.Type.String(),
-			TTL:  rr.TTL,
-			Data: dnsRecordData(rr),
+			Name:       string(rr.Name),
+			Type:       rr.Type.String(),
+			TTL:        rr.TTL,
+			TTLPresent: rr.Type != layers.DNSTypeOPT,
+			Data:       dnsRecordData(rr),
 		})
+		if rr.Type == layers.DNSTypeOPT {
+			out[len(out)-1].TTL = 0
+		}
 	}
 	return out
 }
 
 // dnsRecordData renders the rdata of a resource record to a printable string.
 func dnsRecordData(rr layers.DNSResourceRecord) string {
+	switch rr.Type {
+	case layers.DNSTypeMX:
+		return fmt.Sprintf("%d %s", rr.MX.Preference, dnsTarget(rr.MX.Name))
+	case layers.DNSTypeSRV:
+		return fmt.Sprintf("%d %d %d %s", rr.SRV.Priority, rr.SRV.Weight, rr.SRV.Port, dnsTarget(rr.SRV.Name))
+	case layers.DNSTypeSOA:
+		return fmt.Sprintf("%s %s %d %d %d %d %d", dnsTarget(rr.SOA.MName), dnsTarget(rr.SOA.RName), rr.SOA.Serial, rr.SOA.Refresh, rr.SOA.Retry, rr.SOA.Expire, rr.SOA.Minimum)
+	}
 	switch {
 	case rr.IP != nil:
 		return rr.IP.String()
@@ -2291,18 +2303,53 @@ func dnsRecordData(rr layers.DNSResourceRecord) string {
 	case len(rr.PTR) > 0:
 		return string(rr.PTR)
 	case len(rr.TXTs) > 0:
-		parts := make([]string, len(rr.TXTs))
-		for i, t := range rr.TXTs {
-			parts[i] = string(t)
-		}
-		return strings.Join(parts, " ")
-	case rr.SOA.MName != nil:
-		return string(rr.SOA.MName) + " " + string(rr.SOA.RName)
-	case rr.SRV.Name != nil:
-		return string(rr.SRV.Name)
+		return dnsTXTData(rr.TXTs)
 	default:
 		return ""
 	}
+}
+
+// dnsTXTData leaves simple single strings readable. Other values use quoted
+// chunks with byte escapes, preserving boundaries and arbitrary wire bytes.
+func dnsTXTData(chunks [][]byte) string {
+	if len(chunks) == 1 && len(chunks[0]) > 0 {
+		safe := true
+		for _, b := range chunks[0] {
+			if b < 0x20 || b > 0x7e || b == '"' || b == '\\' {
+				safe = false
+				break
+			}
+		}
+		if safe {
+			return string(chunks[0])
+		}
+	}
+	parts := make([]string, len(chunks))
+	for i, chunk := range chunks {
+		var b strings.Builder
+		b.WriteByte('"')
+		for _, c := range chunk {
+			switch {
+			case c == '"' || c == '\\':
+				b.WriteByte('\\')
+				b.WriteByte(c)
+			case c < 0x20 || c > 0x7e:
+				fmt.Fprintf(&b, "\\x%02x", c)
+			default:
+				b.WriteByte(c)
+			}
+		}
+		b.WriteByte('"')
+		parts[i] = b.String()
+	}
+	return strings.Join(parts, " ")
+}
+
+func dnsTarget(name []byte) string {
+	if len(name) == 0 {
+		return "."
+	}
+	return string(name)
 }
 
 func dnsOutcome(dns *layers.DNS, questions []dnsQuestion) (outcome, status string) {

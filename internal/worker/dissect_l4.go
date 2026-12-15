@@ -465,7 +465,7 @@ func (p *pipeline) trackUDP(netFlow, transport gopacket.Flow, length int, ts tim
 // handleICMP emits one entry per ICMPv4 packet (echo, unreachable, etc.).
 func (p *pipeline) handleICMP(netFlow gopacket.Flow, icmp *layers.ICMPv4, length int, ts time.Time) {
 	desc, status := icmpDesc(icmp.TypeCode)
-	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status)
+	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status, &api.ICMPv4Info{Type: icmp.TypeCode.Type(), Code: icmp.TypeCode.Code(), ID: icmp.Id, Seq: icmp.Seq})
 }
 
 // handleICMPv6 mirrors handleICMP for ICMPv6 (echo, destination unreachable,
@@ -474,15 +474,17 @@ func (p *pipeline) handleICMP(netFlow gopacket.Flow, icmp *layers.ICMPv4, length
 // v4 cluster would show a ping/unreachable entry.
 func (p *pipeline) handleICMPv6(netFlow gopacket.Flow, icmp *layers.ICMPv6, length int, ts time.Time) {
 	desc, status := icmp6Desc(icmp.TypeCode)
-	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status)
+	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status, nil)
 }
 
 // emitICMPEntry builds and emits the api.Entry shared by the ICMPv4/ICMPv6
 // handlers — everything but the type-code decoding is identical.
-func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length int, ts time.Time, desc, status string) {
+func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length int, ts time.Time, desc, status string, info *api.ICMPv4Info) {
 	p.emit(&api.Entry{
-		ID:             p.node + "-icmp-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:             p.sink.nextEntryID(),
 		Protocol:       api.ProtocolICMP,
+		OneWay:         true,
+		ICMPv4:         info,
 		LatencyUnknown: true,
 		Timestamp:      ts,
 		Node:           p.node,
@@ -505,7 +507,10 @@ func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length i
 // writes it is a fatal error), but the deletions are batched, releasing flowMu
 // between batches. See gcDeleteBatch.
 func (p *pipeline) flushFlows(idle time.Duration) {
-	now := time.Now()
+	p.flushFlowsAt(idle, time.Now())
+}
+
+func (p *pipeline) flushFlowsAt(idle time.Duration, now time.Time) {
 	var toEmit []*flowState
 	var stale []connTuple
 
@@ -554,13 +559,28 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 	}
 }
 
+// finalizeFlows runs after capture and its stream readers have stopped.
+// Detach the map so shutdown need not copy each flow or hold flowMu while emitting.
+func (p *pipeline) finalizeFlows() {
+	p.flowMu.Lock()
+	flows := p.flows
+	p.flows = make(map[connTuple]*flowState)
+	p.flowMu.Unlock()
+
+	for _, f := range flows {
+		if !f.emitted && !f.l7 && !f.firstSeen.IsZero() {
+			p.emitFlow(f, "capture failed")
+		}
+	}
+}
+
 func (p *pipeline) emitFlow(f *flowState, reason string) {
 	status := "success"
 	if f.rstSeen {
 		status = "error"
 	}
 	p.emit(&api.Entry{
-		ID:          p.node + "-l4-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:          p.sink.nextEntryID(),
 		Protocol:    f.proto,
 		Timestamp:   f.firstSeen,
 		ElapsedMs:   f.lastSeen.Sub(f.firstSeen).Milliseconds(),

@@ -54,8 +54,9 @@ func (p *pipeline) consumeMemcachedID(c connID, r io.Reader, isRequest bool) {
 			if noReply {
 				p.markL7(key)
 				p.emit(&api.Entry{
-					ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: api.ProtocolMemcached,
+					ID: p.sink.nextEntryID(), Protocol: api.ProtocolMemcached,
 					Timestamp: time.Now(), Node: p.node, NodeIP: p.nodeIP,
+					OneWay: true,
 					Source: src, Destination: dst, Request: req, L4: p.snapshotL4(key),
 					Response: api.Payload{Summary: "No reply requested"},
 				})

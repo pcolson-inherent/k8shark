@@ -27,6 +27,19 @@ type PacketSource interface {
 	Close() error
 }
 
+// ErrorSource is an optional interface for PacketSources whose packet channel
+// can end because of a read failure rather than clean end-of-input. The
+// capture loop type-asserts a source whose channel closed to it to tell the
+// two apart: a file source reporting an error must fail the worker instead of
+// reading as a finished replay.
+type ErrorSource interface {
+	// Err returns the error that ended the packet stream, or nil if the
+	// stream ended cleanly or the source was closed by the caller. The
+	// implementation must record the error before closing the channel
+	// returned by Packets, so once that channel is closed Err is final.
+	Err() error
+}
+
 // NewLive opens a live capture on the given interface ("" = auto/any). Only
 // implemented on Linux; elsewhere it returns ErrUnsupported. All ports are
 // captured. When admit is set, rejected packets are discarded before handoff
