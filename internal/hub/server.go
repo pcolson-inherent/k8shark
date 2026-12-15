@@ -170,10 +170,14 @@ type Server struct {
 
 	resolver *resolver // k8s IP -> pod/service name enrichment (no-op off-cluster)
 
-	exporter  *exporter // optional EXT-4 export sink (nil when unconfigured)
-	appSec    *appSecMirror
-	appSecErr error
-	capture   *captureManager
+	// httpFinalMu keeps snapshot consumption and history completion together
+	// so a duplicate final cannot correct history ahead of the export owner.
+	httpFinalMu sync.Mutex
+	httpExports pendingHTTPExports
+	exporter    *exporter // optional EXT-4 export sink (nil when unconfigured)
+	appSec      *appSecMirror
+	appSecErr   error
+	capture     *captureManager
 	// hubble streams Cilium policy verdicts (nil unless --hubble-relay);
 	// policies counts them per policy for /api/policies.
 	hubble    *hubbleClient
@@ -707,11 +711,19 @@ func (we *workerEntry) lastSeenTime() time.Time {
 // Shared by the MsgEntry and MsgEntryBatch branches so a batched entry can
 // never take a different path from an unbatched one.
 func (s *Server) ingest(e *api.Entry) {
+	s.ingestScoped(e, "")
+}
+
+func (s *Server) ingestScoped(e *api.Entry, generation string) {
 	e.AppSec, e.Rev, e.HTTPStreamRevision = nil, 0, false // only the hub sets verdicts and revisions
 	e.Compact = false
+	e.HubCaptureGeneration = generation
 	s.resolver.enrichEndpoints(e)
 	s.isolation.annotate(e)
 	raw := s.store.add(e)
+	if s.exporter != nil && e.HTTPResponseOpen() {
+		s.httpExports.add(e, raw)
+	}
 	s.broadcast(e, raw)
 	// Tracked only after the original is queued, so no correction can precede it.
 	if s.resolver.enabled() {
@@ -732,27 +744,59 @@ func (s *Server) completeHTTPStream(final *api.Entry) {
 	default:
 		return
 	}
-	old := s.store.get(final.ID)
-	if old == nil {
+	s.httpFinalMu.Lock()
+	defer s.httpFinalMu.Unlock()
+	if !s.scope.accepts(final.HubCaptureGeneration) {
 		return
 	}
-	updated, raw, err := s.correct(final.ID, old.Seq, func(e *api.Entry) bool {
-		if !e.HTTPResponseOpen() || e.Node != final.Node ||
-			!e.Timestamp.Equal(final.Timestamp) || e.StatusCode != final.StatusCode {
-			return false
-		}
+	key := httpExportIdentity(final)
+	pending := s.httpExports.take(key)
+	apply := func(e *api.Entry) {
 		e.Response, e.ElapsedMs = final.Response, final.ElapsedMs
 		e.HTTPStreamRevision = true
-		return true
-	})
-	if err != nil {
-		s.log.Error("cache HTTP stream completion", "err", err)
+	}
+
+	old := s.store.get(final.ID)
+	if old != nil && (pending.seq == 0 || old.Seq == pending.seq) {
+		updated, raw, err := s.correct(final.ID, old.Seq, func(e *api.Entry) bool {
+			if !e.HTTPResponseOpen() || httpExportIdentity(e) != key {
+				return false
+			}
+			apply(e)
+			return true
+		})
+		if err != nil {
+			s.log.Error("cache HTTP stream completion", "err", err)
+		}
+		if updated != nil {
+			s.store.facets.observeHTTPBodyState(updated.Response.HTTP.BodyState)
+			if pending.raw != nil {
+				s.exporter.export(raw)
+			}
+			s.appSec.enqueue(updated)
+			return
+		}
+	}
+	if pending.raw == nil {
 		return
 	}
-	if updated != nil {
-		s.store.facets.observeHTTPBodyState(updated.Response.HTTP.BodyState)
-		s.exporter.export(raw)
-		s.appSec.enqueue(updated)
+
+	// When history cannot be corrected, complete the original capture
+	// snapshot without inserting it into history.
+	var captured api.Entry
+	err := json.Unmarshal(pending.raw, &captured)
+	if err == nil {
+		apply(&captured)
+		captured.Rev++
+		var raw []byte
+		raw, err = json.Marshal(&captured)
+		if err == nil {
+			s.exporter.export(raw)
+		}
+	}
+	if err != nil {
+		s.httpExports.dropped.Add(1)
+		s.log.Error("encode HTTP stream export", "err", err)
 	}
 }
 
@@ -894,7 +938,7 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 		case api.MsgEntry:
 			if env.Entry != nil && s.scope.accepts(env.CaptureGeneration) {
 				env.Entry.Node = node
-				s.ingest(env.Entry)
+				s.ingestScoped(env.Entry, s.ingestGeneration(env.CaptureGeneration))
 				recordWorkerEntries(row, 1)
 			}
 		case api.MsgEntryBatch:
@@ -906,19 +950,21 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			// coalesces what was already queued (see sink.assembleBatch). The
 			// per-connection bookkeeping is hoisted out of the loop: it is the
 			// whole batch's worth of work reported once, not per entry.
+			generation := s.ingestGeneration(env.CaptureGeneration)
 			n := 0
 			for _, e := range env.Entries {
 				if e == nil {
 					continue
 				}
 				e.Node = node
-				s.ingest(e)
+				s.ingestScoped(e, generation)
 				n++
 			}
 			recordWorkerEntries(row, n)
 			for _, e := range env.HTTPUpdates {
 				if e != nil {
 					e.Node = node
+					e.HubCaptureGeneration = generation
 					s.completeHTTPStream(e)
 				}
 			}
@@ -2313,6 +2359,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			metric("k8shark_hub_export_file_disabled", "gauge",
 				"Whether an error disabled the configured file export backend.", disabled)
 		}
+	}
+	if s.exporter != nil {
+		metric("k8shark_hub_http_stream_export_dropped_total", "counter",
+			"HTTP streams lost to pending export capacity or snapshot encoding errors.",
+			strconv.FormatUint(s.httpExports.dropped.Load(), 10))
 	}
 	s.appSec.writeMetrics(&b)
 	metric("k8shark_hub_entries_per_sec", "gauge",
