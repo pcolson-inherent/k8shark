@@ -108,7 +108,7 @@ func Execute() error {
 func runRoot(root *cobra.Command) error {
 	err := root.Execute()
 	if err != nil && !isReported(err) {
-		fmt.Fprintln(root.ErrOrStderr(), "k8shark:", err)
+		_, _ = fmt.Fprintln(root.ErrOrStderr(), "k8shark:", err)
 	}
 	return err
 }
