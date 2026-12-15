@@ -101,11 +101,41 @@ type segFingerprint struct {
 // third delivery of the same packet still compares against the original
 // arrival instead of the second one.
 func (fp *segFingerprint) seenRecently(seq uint32, length int, ts time.Time) bool {
-	if !fp.at.IsZero() && fp.seq == seq && fp.len == length && ts.Sub(fp.at) < dedupWindow {
+	delta := ts.Sub(fp.at)
+	if !fp.at.IsZero() && !ts.IsZero() && fp.seq == seq && fp.len == length && delta > -dedupWindow && delta < dedupWindow {
 		return true
 	}
 	*fp = segFingerprint{seq: seq, len: length, at: ts}
 	return false
+}
+
+// observeTime keeps capture bounds independent of packet arrival order.
+func (f *flowState) observeTime(ts time.Time) {
+	if ts.IsZero() {
+		return
+	}
+	if f.firstSeen.IsZero() || ts.Before(f.firstSeen) {
+		f.firstSeen = ts
+	}
+	if f.lastSeen.IsZero() || ts.After(f.lastSeen) {
+		f.lastSeen = ts
+	}
+}
+
+// accountSequence uses TCP serial number arithmetic (within half the sequence
+// space) and advances the high-water mark even for a partial overlap.
+func (f *flowState) accountSequence(seq uint32, length int, next *uint32, have *bool) {
+	end := seq + uint32(length)
+	if !*have {
+		*next, *have = end, true
+		return
+	}
+	if int32(seq-*next) < 0 {
+		f.retransmits++
+	}
+	if int32(end-*next) > 0 {
+		*next = end
+	}
 }
 
 // rawView snapshots the flow's sampled payload as a RawView, or nil if none
@@ -244,16 +274,18 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 		f = newFlow(api.ProtocolTCP, netFlow, transport, ts)
 		p.flows[key] = f
 		p.evictOverCapLocked()
-	} else if f.firstSeen.IsZero() {
+	} else if f.proto == "" {
 		// Was created by markL7 before any packet; fill in orientation.
 		nf := newFlow(api.ProtocolTCP, netFlow, transport, ts)
-		f.src, f.dst, f.firstSeen = nf.src, nf.dst, ts
+		f.proto, f.src, f.dst = nf.proto, nf.src, nf.dst
 		f.clientNetEP, f.clientTrEP = nf.clientNetEP, nf.clientTrEP
 	}
 	if meta.noPayload && !f.noRaw {
 		f.noRaw = true
 		f.rawBuf, f.rawTotal = nil, 0
 	}
+
+	f.observeTime(ts)
 
 	// Per-direction accounting. The flow is oriented client->server by newFlow,
 	// so a packet whose (netFlow.Src, transport.Src) equals the recorded client
@@ -281,13 +313,11 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 			fp = &f.lastServerSeg
 		}
 		if fp.seenRecently(tcp.Seq, payloadLen, ts) {
-			f.lastSeen = ts
 			p.flowMu.Unlock()
 			return
 		}
 	}
 
-	f.lastSeen = ts
 	f.packets++
 	f.bytes += int64(length)
 	if !f.noRaw {
@@ -318,12 +348,7 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 		f.clientFlags |= tcpFlagSet(tcp)
 		f.window = int(tcp.Window)
 		if payloadLen > 0 {
-			if f.haveSeqClient && tcp.Seq < f.nextSeqClient {
-				f.retransmits++
-			} else {
-				f.nextSeqClient = tcp.Seq + uint32(payloadLen)
-				f.haveSeqClient = true
-			}
+			f.accountSequence(tcp.Seq, payloadLen, &f.nextSeqClient, &f.haveSeqClient)
 		}
 		if tcp.SYN && !tcp.ACK {
 			f.seqStart = tcp.Seq
@@ -336,12 +361,7 @@ func (p *pipeline) trackTCP(netFlow, transport gopacket.Flow, tcp *layers.TCP, l
 		f.serverPackets++
 		f.serverFlags |= tcpFlagSet(tcp)
 		if payloadLen > 0 {
-			if f.haveSeqServer && tcp.Seq < f.nextSeqServer {
-				f.retransmits++
-			} else {
-				f.nextSeqServer = tcp.Seq + uint32(payloadLen)
-				f.haveSeqServer = true
-			}
+			f.accountSequence(tcp.Seq, payloadLen, &f.nextSeqServer, &f.haveSeqServer)
 		}
 		if tcp.SYN && tcp.ACK {
 			f.ackStart = tcp.Seq
@@ -387,7 +407,7 @@ func parseMSS(opts []layers.TCPOption) int {
 // buildL4Info renders a flowState copy into the wire L4Info. Returns nil if the
 // flow never saw a packet (only a markL7 placeholder).
 func buildL4Info(f *flowState) *api.L4Info {
-	if f.firstSeen.IsZero() {
+	if f.packets == 0 {
 		return nil
 	}
 	info := &api.L4Info{
@@ -400,7 +420,7 @@ func buildL4Info(f *flowState) *api.L4Info {
 		ClientPackets: f.clientPackets, ServerPackets: f.serverPackets,
 		HeaderHex: f.headerHex,
 	}
-	if !f.synTS.IsZero() && !f.synAckTS.IsZero() {
+	if !f.synTS.IsZero() && !f.synAckTS.IsZero() && !f.synAckTS.Before(f.synTS) {
 		info.RTTMs = float64(f.synAckTS.Sub(f.synTS).Microseconds()) / 1000.0
 	}
 	return info
@@ -411,7 +431,7 @@ func buildL4Info(f *flowState) *api.L4Info {
 func (p *pipeline) snapshotL4(key connTuple) *api.L4Info {
 	p.flowMu.Lock()
 	f := p.flows[key]
-	if f == nil || f.firstSeen.IsZero() {
+	if f == nil || f.packets == 0 {
 		p.flowMu.Unlock()
 		return nil
 	}
@@ -430,8 +450,12 @@ func (p *pipeline) trackUDP(netFlow, transport gopacket.Flow, length int, ts tim
 		f = newFlow(api.ProtocolUDP, netFlow, transport, ts)
 		p.flows[key] = f
 		p.evictOverCapLocked()
+	} else if f.proto == "" {
+		nf := newFlow(api.ProtocolUDP, netFlow, transport, ts)
+		f.proto, f.src, f.dst = nf.proto, nf.src, nf.dst
+		f.clientNetEP, f.clientTrEP = nf.clientNetEP, nf.clientTrEP
 	}
-	f.lastSeen = ts
+	f.observeTime(ts)
 	f.packets++
 	f.bytes += int64(length)
 	f.captureRaw(payload, p.rawCap)
@@ -441,7 +465,7 @@ func (p *pipeline) trackUDP(netFlow, transport gopacket.Flow, length int, ts tim
 // handleICMP emits one entry per ICMPv4 packet (echo, unreachable, etc.).
 func (p *pipeline) handleICMP(netFlow gopacket.Flow, icmp *layers.ICMPv4, length int, ts time.Time) {
 	desc, status := icmpDesc(icmp.TypeCode)
-	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status)
+	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status, &api.ICMPv4Info{Type: icmp.TypeCode.Type(), Code: icmp.TypeCode.Code(), ID: icmp.Id, Seq: icmp.Seq})
 }
 
 // handleICMPv6 mirrors handleICMP for ICMPv6 (echo, destination unreachable,
@@ -450,15 +474,17 @@ func (p *pipeline) handleICMP(netFlow gopacket.Flow, icmp *layers.ICMPv4, length
 // v4 cluster would show a ping/unreachable entry.
 func (p *pipeline) handleICMPv6(netFlow gopacket.Flow, icmp *layers.ICMPv6, length int, ts time.Time) {
 	desc, status := icmp6Desc(icmp.TypeCode)
-	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status)
+	p.emitICMPEntry(netFlow, icmp.Payload, length, ts, desc, status, nil)
 }
 
 // emitICMPEntry builds and emits the api.Entry shared by the ICMPv4/ICMPv6
 // handlers — everything but the type-code decoding is identical.
-func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length int, ts time.Time, desc, status string) {
+func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length int, ts time.Time, desc, status string, info *api.ICMPv4Info) {
 	p.emit(&api.Entry{
-		ID:             p.node + "-icmp-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:             p.sink.nextEntryID(),
 		Protocol:       api.ProtocolICMP,
+		OneWay:         true,
+		ICMPv4:         info,
 		LatencyUnknown: true,
 		Timestamp:      ts,
 		Node:           p.node,
@@ -481,7 +507,10 @@ func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length i
 // writes it is a fatal error), but the deletions are batched, releasing flowMu
 // between batches. See gcDeleteBatch.
 func (p *pipeline) flushFlows(idle time.Duration) {
-	now := time.Now()
+	p.flushFlowsAt(idle, time.Now())
+}
+
+func (p *pipeline) flushFlowsAt(idle time.Duration, now time.Time) {
 	var toEmit []*flowState
 	var stale []connTuple
 
@@ -492,7 +521,7 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 			continue
 		}
 		if now.Sub(f.lastSeen) > idle {
-			if !f.l7 && !f.firstSeen.IsZero() {
+			if !f.l7 && f.packets > 0 {
 				cp := *f
 				toEmit = append(toEmit, &cp)
 				// Mark it emitted *now*, while we still hold the lock and while
@@ -530,13 +559,28 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 	}
 }
 
+// finalizeFlows runs after capture and its stream readers have stopped.
+// Detach the map so shutdown need not copy each flow or hold flowMu while emitting.
+func (p *pipeline) finalizeFlows() {
+	p.flowMu.Lock()
+	flows := p.flows
+	p.flows = make(map[connTuple]*flowState)
+	p.flowMu.Unlock()
+
+	for _, f := range flows {
+		if !f.emitted && !f.l7 && !f.firstSeen.IsZero() {
+			p.emitFlow(f, "capture failed")
+		}
+	}
+}
+
 func (p *pipeline) emitFlow(f *flowState, reason string) {
 	status := "success"
 	if f.rstSeen {
 		status = "error"
 	}
 	p.emit(&api.Entry{
-		ID:          p.node + "-l4-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:          p.sink.nextEntryID(),
 		Protocol:    f.proto,
 		Timestamp:   f.firstSeen,
 		ElapsedMs:   f.lastSeen.Sub(f.firstSeen).Milliseconds(),

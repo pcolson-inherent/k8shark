@@ -18,6 +18,7 @@ export interface PolicyRow {
   ingressDenyRules: number;
   egressDenyRules: number;
   inInventory: boolean;
+  includesKindless?: boolean;
   allowed: number;
   denied: number;
   audit: number;
@@ -40,6 +41,10 @@ export interface PoliciesResponse {
 }
 
 const POLL_MS = 5_000;
+
+export function policyDecision(key: string, kind = ""): string {
+  return `policy.decision == ${JSON.stringify(`${kind}|${key}`)}`;
+}
 
 // usePolicies polls GET /api/policies (inventory + live Hubble counters).
 export function usePolicies() {
