@@ -1,8 +1,10 @@
 package capture
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +12,10 @@ import (
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcapgo"
 )
+
+// fileSource must stay usable as an ErrorSource: captureLoop type-asserts a
+// source whose packet channel closed to tell a read failure from a clean EOF.
+var _ ErrorSource = (*fileSource)(nil)
 
 // writePcap builds a classic pcap file at path holding n minimal
 // Ethernet/IPv4/TCP packets and returns it.
@@ -93,5 +99,190 @@ func TestFileSourceRejectsNonPcap(t *testing.T) {
 	}
 	if _, err := NewFileSource(filepath.Join(t.TempDir(), "nope.pcap")); err == nil {
 		t.Fatal("NewFileSource accepted a missing file, want an error")
+	}
+}
+
+// appendRaw appends raw bytes to an existing pcap file — used to build
+// truncated or otherwise corrupt captures on top of a valid prefix.
+func appendRaw(t *testing.T, path string, data []byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// recordHeader builds a classic pcap record header (little-endian, matching
+// pcapgo's writer): timestamp seconds, timestamp microseconds, captured
+// length, original length.
+func recordHeader(capLen, origLen uint32) []byte {
+	h := make([]byte, 16)
+	binary.LittleEndian.PutUint32(h[0:4], 1700000000)
+	binary.LittleEndian.PutUint32(h[4:8], 0)
+	binary.LittleEndian.PutUint32(h[8:12], capLen)
+	binary.LittleEndian.PutUint32(h[12:16], origLen)
+	return h
+}
+
+// TestFileSourceSurfacesReadErrors is the regression test for #122: a pcap
+// whose last record is truncated (or whose lengths are inconsistent) used to
+// end the packet channel exactly like a clean EOF, so the worker reported a
+// finished replay instead of failing. Every corruption shape must (a) still
+// deliver the packets before it, then (b) record a descriptive error for
+// Err() before closing the channel.
+func TestFileSourceSurfacesReadErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		trailer []byte
+		wantErr string
+	}{
+		{
+			// The issue's repro: a record header declaring 60 captured
+			// bytes followed by only 3 payload bytes.
+			name:    "payload cut mid-record",
+			trailer: append(recordHeader(60, 60), 1, 2, 3),
+			wantErr: "truncated packet record",
+		},
+		{
+			// Same shape with zero payload bytes: pcapgo reports a bare
+			// io.EOF here — indistinguishable from a clean EOF except for
+			// the parsed record header.
+			name:    "record header with no payload at all",
+			trailer: recordHeader(60, 60),
+			wantErr: "truncated packet record",
+		},
+		{
+			name:    "record header cut short",
+			trailer: recordHeader(60, 60)[:10],
+			wantErr: "truncated packet header",
+		},
+		{
+			name:    "captured length exceeds original length",
+			trailer: append(recordHeader(100, 50), make([]byte, 100)...),
+			wantErr: "capture length exceeds original packet length: 100 > 50",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "truncated.pcap")
+			writePcap(t, path, 2)
+			appendRaw(t, path, tc.trailer)
+
+			src, err := NewFileSource(path)
+			if err != nil {
+				t.Fatalf("NewFileSource: %v", err)
+			}
+			defer src.Close()
+
+			var got int
+			deadline := time.After(3 * time.Second)
+		drain:
+			for {
+				select {
+				case _, ok := <-src.Packets():
+					if !ok {
+						break drain
+					}
+					got++
+				case <-deadline:
+					t.Fatalf("timed out after %d packets", got)
+				}
+			}
+			if got != 2 {
+				t.Errorf("delivered %d packets before the failure, want the 2 valid ones", got)
+			}
+			es, ok := src.(ErrorSource)
+			if !ok {
+				t.Fatal("fileSource must implement ErrorSource")
+			}
+			rerr := es.Err()
+			if rerr == nil {
+				t.Fatal("Err() = nil after a truncated record, want the read error")
+			}
+			if !strings.Contains(rerr.Error(), tc.wantErr) {
+				t.Errorf("Err() = %q, want it to contain %q", rerr, tc.wantErr)
+			}
+			if !strings.Contains(rerr.Error(), filepath.Base(path)) {
+				t.Errorf("Err() = %q, want it to mention the file path", rerr)
+			}
+			if rs, ok := src.Stats(); !ok || rs.Packets != 2 {
+				t.Errorf("Stats() = %+v, want 2 packets read", rs)
+			}
+		})
+	}
+}
+
+// TestFileSourceCleanEOFHasNoError pins the other half of #122: a complete
+// file must still end silently — Err() nil — so a finished replay is not
+// mistaken for a failure.
+func TestFileSourceCleanEOFHasNoError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clean.pcap")
+	writePcap(t, path, 3)
+
+	src, err := NewFileSource(path)
+	if err != nil {
+		t.Fatalf("NewFileSource: %v", err)
+	}
+	defer src.Close()
+
+	for range src.Packets() {
+	}
+	es, ok := src.(ErrorSource)
+	if !ok {
+		t.Fatal("fileSource must implement ErrorSource")
+	}
+	if rerr := es.Err(); rerr != nil {
+		t.Fatalf("Err() = %v after a clean EOF, want nil", rerr)
+	}
+}
+
+// TestFileSourceCloseIsNotAReadError: a caller-initiated Close (shutdown or
+// cancellation) is not a read failure, even when the file would have errored
+// later. The file holds more packets than the source's channel buffer plus a
+// truncated record at the end; closing while the reader is still blocked on
+// the full channel must leave Err() nil.
+func TestFileSourceCloseIsNotAReadError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "big.pcap")
+	writePcap(t, path, 400) // channel buffer is 256: the reader blocks before packet 400
+	appendRaw(t, path, recordHeader(60, 60))
+
+	src, err := NewFileSource(path)
+	if err != nil {
+		t.Fatalf("NewFileSource: %v", err)
+	}
+
+	select {
+	case _, ok := <-src.Packets():
+		if !ok {
+			t.Fatal("packet channel closed before Close() was called")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no packet delivered")
+	}
+	if err := src.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case _, ok := <-src.Packets():
+			if !ok {
+				es, isErr := src.(ErrorSource)
+				if !isErr {
+					t.Fatal("fileSource must implement ErrorSource")
+				}
+				if rerr := es.Err(); rerr != nil {
+					t.Fatalf("Err() = %v after Close(), want nil", rerr)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("packet channel did not close after Close()")
+		}
 	}
 }
