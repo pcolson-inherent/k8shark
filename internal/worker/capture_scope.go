@@ -148,6 +148,9 @@ func (s *sink) installScope(next *scopeLease) bool {
 	conn := c.writing
 	c.writing = nil
 	// No entries from the new epoch can reach the queue until it is purged.
+	if batch := s.retry.Swap(nil); batch != nil {
+		s.releaseRetry(batch)
+	}
 	s.dequeued(s.takeCarry())
 	for len(s.ch) != 0 {
 		select {

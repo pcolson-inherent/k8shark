@@ -405,16 +405,12 @@ func TestSinkPumpRequeuesEntryAfterWriteFailure(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatalf("pump did not exit after write failure: %v", ctx.Err())
 	}
-	select {
-	case got := <-s.ch:
-		if got != entry {
-			t.Fatalf("requeued a different entry: %q", got.ID)
-		}
-	default:
-		t.Fatal("pump did not requeue the in-flight entry")
+	batch := s.retry.Load()
+	if batch == nil || len(batch.entries) != 1 || batch.entries[0] != entry {
+		t.Fatal("pump did not retain the in-flight entry")
 	}
-	if len(s.ch) != 0 || s.sent.Load() != 0 || s.dropped.Load() != 0 {
-		t.Fatalf("buffered = %d, sent = %d, dropped = %d after reading the requeued entry", len(s.ch), s.sent.Load(), s.dropped.Load())
+	if len(s.ch) != 0 || s.sent.Load() != 0 || s.dropped.Load() != 0 || s.queuedBytes.Load() != entryBytes(entry) {
+		t.Fatal("incorrect accounting after write failure")
 	}
 }
 
@@ -797,5 +793,74 @@ func TestSinkRejectsOversizedHubCommand(t *testing.T) {
 	s.reader(conn)
 	if s.paused() {
 		t.Fatal("oversized control message reached command handling")
+	}
+}
+
+func TestSinkRetryPrecedesNewerCompletionOnShutdown(t *testing.T) {
+	received := make(chan []api.Envelope, 1)
+	s := sinkTestHub(t, func(conn *websocket.Conn) {
+		_, _, _ = conn.ReadMessage() // hello
+		var frames []api.Envelope
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				received <- frames
+				return
+			}
+			var env api.Envelope
+			if err := json.Unmarshal(data, &env); err != nil {
+				t.Errorf("decode frame: %v", err)
+				return
+			}
+			frames = append(frames, env)
+		}
+	})
+	badSink := sinkTestHub(t, func(conn *websocket.Conn) {
+		_, _, _ = conn.ReadMessage()
+		_, _, _ = conn.ReadMessage()
+	})
+	bad, err := badSink.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := batchEntry("stream", 0)
+	final := *open
+	final.HTTPStreamFinal = true
+	// A closed connection gives a deterministic write failure before the
+	// completion arrives, without depending on socket buffer timing.
+	_ = bad.Close()
+	if err := s.writeEntries(bad, open, time.Now().Add(time.Second)); err == nil {
+		t.Fatal("expected write failure")
+	}
+	s.emit(&final)
+	s.stopEnqueue.Store(true)
+	// Use a fresh connection for the shutdown drain.
+	conn, err := s.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.drain(conn, time.Now().Add(time.Second))
+	_ = conn.Close()
+	frames := <-received
+	if len(frames) != 2 || frames[0].Entry == nil || frames[0].Entry.ID != open.ID || len(frames[1].HTTPUpdates) != 1 {
+		t.Fatalf("unexpected frame order: %+v", frames)
+	}
+	if s.queuedBytes.Load() != 0 || s.retry.Load() != nil || s.sent.Load() != 2 {
+		t.Fatal("retry accounting was not released")
+	}
+}
+
+func TestSinkScopeRotationDiscardsRetainedRetry(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	s.scope = &workerScope{}
+	s.installScope(&scopeLease{generation: "old", expires: time.Now().Add(time.Minute)})
+	e := batchEntry("old", 0)
+	e.CaptureEpoch = s.scope.lease.Load().epoch
+	batch := &sinkRetry{entries: []*api.Entry{e}}
+	s.queuedBytes.Add(entryBytes(e))
+	s.retry.Store(batch)
+	s.installScope(&scopeLease{generation: "new", expires: time.Now().Add(time.Minute)})
+	if s.retry.Load() != nil || s.queuedBytes.Load() != 0 {
+		t.Fatal("scope rotation did not release retained retry")
 	}
 }
