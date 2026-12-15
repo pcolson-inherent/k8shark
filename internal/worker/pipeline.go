@@ -568,7 +568,7 @@ func (p *pipeline) emitUnpairedRequests(key connTuple, reqs []*pendingReq, reaso
 
 func (p *pipeline) emitUnpairedRequest(pr *pendingReq, reason string, l4 *api.L4Info) {
 	p.emit(&api.Entry{
-		ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: pr.protocol,
+		ID: p.sink.nextEntryID(), Protocol: pr.protocol,
 		Timestamp: requestTimestamp(pr), Node: p.node, NodeIP: p.nodeIP,
 		Source: pr.src, Destination: pr.dst, Request: pr.req, Status: "warning",
 		Pairing: api.PairingUnpairedRequest, PairingReason: reason,
@@ -591,7 +591,7 @@ func (p *pipeline) unpairedResponse(flow responseFlow, resp pendingResp, reason 
 		ts = time.Now()
 	}
 	return &api.Entry{
-		ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: flow.protocol,
+		ID: p.sink.nextEntryID(), Protocol: flow.protocol,
 		Timestamp: ts, Node: p.node, NodeIP: p.nodeIP,
 		Source: flow.client, Destination: flow.server, Response: resp.payload, StatusCode: resp.statusCode, Status: resp.status,
 		Pairing: api.PairingUnpairedResponse, PairingReason: reason, L4: p.snapshotL4(flow.key),
@@ -622,7 +622,7 @@ func (p *pipeline) emitPair(key connTuple, pr *pendingReq, resp pendingResp) {
 
 func (p *pipeline) pairedEntry(key connTuple, pr *pendingReq, resp pendingResp) *api.Entry {
 	entry := &api.Entry{
-		ID:          p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:          p.sink.nextEntryID(),
 		Protocol:    pr.protocol,
 		Timestamp:   requestTimestamp(pr),
 		ElapsedMs:   time.Since(pr.ts).Milliseconds(),
@@ -1238,7 +1238,7 @@ func (p *pipeline) emitWSFrame(src, dst api.Endpoint, opcode byte, payload []byt
 		}
 	}
 	p.emit(&api.Entry{
-		ID:             p.node + "-ws-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:             p.sink.nextEntryID(),
 		Protocol:       api.ProtocolWS,
 		LatencyUnknown: true,
 		Timestamp:      time.Now(),
@@ -1483,7 +1483,7 @@ func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dn
 		summary += " (truncated)"
 	}
 	entry := &api.Entry{
-		ID:          p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:          p.sink.nextEntryID(),
 		Protocol:    api.ProtocolDNS,
 		Timestamp:   time.Now(),
 		Node:        p.node,
@@ -1511,7 +1511,7 @@ func (p *pipeline) emitDNSNoReply(pend *dnsPending, reason string) {
 
 func (p *pipeline) emitDNSQueryOnly(pend *dnsPending, reason string) {
 	p.emit(&api.Entry{
-		ID: p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: api.ProtocolDNS,
+		ID: p.sink.nextEntryID(), Protocol: api.ProtocolDNS,
 		Timestamp: pend.ts, Node: p.node, NodeIP: p.nodeIP,
 		Source: pend.src, Destination: pend.dst, Request: pend.req, Status: "warning",
 		Pairing: api.PairingUnpairedRequest, PairingReason: reason,

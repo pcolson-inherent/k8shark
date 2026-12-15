@@ -265,7 +265,7 @@ func TestMetadataProfileDemoFeed(t *testing.T) {
 	_, s := profilePipeline(t, ProfileMetadata)
 	rnd := rand.New(rand.NewSource(1))
 	for seq := range 300 {
-		s.emit(genEntry(rnd, "n", "", int64(seq)))
+		s.emit(s.genEntry(rnd, "n", "", int64(seq)))
 		for _, e := range drain(s) {
 			for _, pl := range []api.Payload{e.Request, e.Response} {
 				if pl.Body != "" || pl.Raw != nil || pl.Headers["accept"] != "" {

@@ -119,19 +119,19 @@ func runDemo(s *sink, node, nodeIP string, rps int, stop <-chan struct{}) {
 				openStream = nil
 			}
 			if openStream == nil && !now.Before(nextStream) {
-				openStream = demoHTTPStream(node, nodeIP, now)
+				openStream = s.demoHTTPStream(node, nodeIP, now)
 				nextStream = now.Add(15 * time.Second)
 				s.emit(openStream)
 			}
-			s.emit(genEntry(rnd, node, nodeIP, seq))
+			s.emit(s.genEntry(rnd, node, nodeIP, seq))
 		}
 	}
 }
 
-func demoHTTPStream(node, nodeIP string, now time.Time) *api.Entry {
+func (s *sink) demoHTTPStream(node, nodeIP string, now time.Time) *api.Entry {
 	const path = "/api/events"
 	return &api.Entry{
-		ID: node + "-sse-" + strconv.FormatInt(now.UnixNano(), 36), Protocol: api.ProtocolHTTP,
+		ID: s.nextEntryID(), Protocol: api.ProtocolHTTP,
 		Timestamp: now, Node: node, NodeIP: nodeIP, StatusCode: 200, Status: "success",
 		Source:      api.Endpoint{IP: "10.0.1.10", Port: 42424, Name: "frontend", Namespace: "shop"},
 		Destination: api.Endpoint{IP: "10.0.1.12", Port: 8080, Name: "cart", Namespace: "shop"},
@@ -155,7 +155,7 @@ func finishDemoHTTPStream(open *api.Entry, now time.Time) *api.Entry {
 	return finalizeHTTPStream(open, pendingResp{payload: payload, finished: now})
 }
 
-func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
+func (s *sink) genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 	src := demoServices[rnd.Intn(len(demoServices))]
 	dst := demoServices[rnd.Intn(len(demoServices))]
 	for dst.name == src.name {
@@ -174,11 +174,10 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		kind = 13
 	}
 	now := time.Now()
-	id := node + "-" + strconv.FormatInt(now.UnixNano(), 36) + "-" + strconv.FormatInt(seq, 36)
 	elapsed := int64(rnd.Intn(180) + 1)
 
 	e := &api.Entry{
-		ID:        id,
+		ID:        s.nextEntryID(),
 		Timestamp: now,
 		ElapsedMs: elapsed,
 		Node:      node,

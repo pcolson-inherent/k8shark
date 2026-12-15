@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
-	"strconv"
 	"strings"
 	"time"
 
@@ -254,7 +253,7 @@ func (p *pipeline) mongoStore(key connTuple, id int32, pend *mongoPending) {
 // complete one-sided observation.
 func (p *pipeline) mongoEntry(pend *mongoPending, pairing, reason string) *api.Entry {
 	e := &api.Entry{
-		ID:          p.node + "-mongo-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:          p.sink.nextEntryID(),
 		Protocol:    api.ProtocolMongo,
 		Timestamp:   pend.ts,
 		Node:        p.node,

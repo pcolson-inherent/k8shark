@@ -488,7 +488,7 @@ func (p *pipeline) handleICMPv6(netFlow gopacket.Flow, icmp *layers.ICMPv6, leng
 // handlers — everything but the type-code decoding is identical.
 func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length int, ts time.Time, desc, status string, info *api.ICMPv4Info) {
 	p.emit(&api.Entry{
-		ID:             p.node + "-icmp-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:             p.sink.nextEntryID(),
 		Protocol:       api.ProtocolICMP,
 		OneWay:         true,
 		ICMPv4:         info,
@@ -514,7 +514,10 @@ func (p *pipeline) emitICMPEntry(netFlow gopacket.Flow, payload []byte, length i
 // writes it is a fatal error), but the deletions are batched, releasing flowMu
 // between batches. See gcDeleteBatch.
 func (p *pipeline) flushFlows(idle time.Duration) {
-	now := time.Now()
+	p.flushFlowsAt(idle, time.Now())
+}
+
+func (p *pipeline) flushFlowsAt(idle time.Duration, now time.Time) {
 	var toEmit []*flowState
 	type staleFlow struct {
 		key  flowKey
@@ -589,7 +592,7 @@ func (p *pipeline) emitFlow(f *flowState, reason string) {
 		status = "error"
 	}
 	p.emit(&api.Entry{
-		ID:             p.node + "-l4-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:             p.sink.nextEntryID(),
 		Protocol:       f.proto,
 		Timestamp:      f.firstSeen,
 		ElapsedMs:      f.lastSeen.Sub(f.firstSeen).Milliseconds(),
