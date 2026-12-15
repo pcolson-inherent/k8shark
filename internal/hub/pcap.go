@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/http"
@@ -16,10 +17,14 @@ import (
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
-// pcapSnaplen is the snap length recorded in the pcap global header. Frames are
-// synthesized from bounded L7 payloads so they never approach this, but a full
-// 65535 keeps Wireshark from flagging captures as truncated.
-const pcapSnaplen = 65535
+const (
+	pcapSnaplen       = 65535
+	ethernetHeaderLen = 14
+	ipv4HeaderLen     = 20
+	ipv4MaxLen        = 65535
+	tcpHeaderLen      = 20
+	datagramHeaderLen = 8 // UDP and ICMP echo
+)
 
 // Fallback MACs when an entry carries no L4 metadata (e.g. eBPF-decrypted TLS
 // streams, which have no L2 header). Locally-administered addresses so they
@@ -202,9 +207,21 @@ const (
 	transportICMP
 )
 
-func pcapTransport(p api.Protocol) transportKind {
-	switch p {
-	case api.ProtocolDNS, api.ProtocolUDP:
+func pcapTransport(e *api.Entry) transportKind {
+	switch e.Protocol {
+	case api.ProtocolDNS:
+		for _, dns := range []*api.DNSDetail{e.Request.DNS, e.Response.DNS} {
+			if dns != nil {
+				switch dns.Transport {
+				case "tcp":
+					return transportTCP
+				case "udp":
+					return transportUDP
+				}
+			}
+		}
+		return transportUDP // legacy entries have no transport metadata
+	case api.ProtocolUDP:
 		return transportUDP
 	case api.ProtocolICMP:
 		return transportICMP
@@ -259,7 +276,17 @@ func buildFrame(e *api.Entry, forward bool, payload []byte, reqLen int, ipID *ui
 	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
 	buf := gopacket.NewSerializeBuffer()
 
-	switch pcapTransport(e.Protocol) {
+	transport := pcapTransport(e)
+	l4HeaderLen := datagramHeaderLen
+	if transport == transportTCP {
+		l4HeaderLen = tcpHeaderLen
+	}
+	// Trim the synthetic payload before serialization so the record, IPv4
+	// length, and transport checksums all describe the bytes actually emitted.
+	maxPayload := min(pcapSnaplen-ethernetHeaderLen, ipv4MaxLen) - ipv4HeaderLen - l4HeaderLen
+	payload = payload[:min(len(payload), maxPayload)]
+
+	switch transport {
 	case transportUDP:
 		ip.Protocol = layers.IPProtocolUDP
 		udp := &layers.UDP{SrcPort: layers.UDPPort(fromPort), DstPort: layers.UDPPort(toPort)}
@@ -285,7 +312,7 @@ func buildFrame(e *api.Entry, forward bool, payload []byte, reqLen int, ipID *ui
 		seq, ack := seqBase, ackBase
 		if !forward {
 			seq = ackBase
-			ack = seqBase + uint32(reqLen)
+			ack = seqBase + uint32(min(reqLen, maxPayload))
 		}
 		tcp := &layers.TCP{
 			SrcPort: layers.TCPPort(fromPort),
@@ -397,6 +424,15 @@ func pcapPayloadBytes(e *api.Entry, p *api.Payload) []byte {
 	// faithful source. Only the lengths are compared — the two views are never
 	// merged, since they don't necessarily cover the same bytes.
 	if len(raw) > 0 && len(raw) >= len(p.Body) {
+		// Workers retain DNS message bytes without the TCP length word. Only
+		// complete raw samples can be reframed as complete DNS messages.
+		if e != nil && e.Protocol == api.ProtocolDNS && pcapTransport(e) == transportTCP &&
+			!p.Raw.Truncated && (p.Raw.Bytes == 0 || p.Raw.Bytes == len(raw)) && len(raw) <= 65535 {
+			framed := make([]byte, 2+len(raw))
+			binary.BigEndian.PutUint16(framed, uint16(len(raw)))
+			copy(framed[2:], raw)
+			return framed
+		}
 		return raw
 	}
 	text := p.Body
