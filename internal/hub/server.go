@@ -806,9 +806,9 @@ func (s *Server) completeHTTPStream(final *api.Entry) {
 func (s *Server) correct(id string, seq int64, apply func(*api.Entry) bool) (*api.Entry, []byte, error) {
 	s.correctMu.Lock()
 	defer s.correctMu.Unlock()
-	prev, updated, raw, err := s.store.update(id, seq, apply)
+	prev, updated, raw, liveRaw, retained, err := s.store.updatePublished(id, seq, apply)
 	if updated != nil {
-		s.queueBroadcast(pendingEntry{entry: updated, raw: raw, prev: prev})
+		s.queueBroadcast(pendingEntry{entry: updated, raw: liveRaw, prev: prev, removed: !retained})
 	}
 	return updated, raw, err
 }
@@ -1636,7 +1636,8 @@ type pendingEntry struct {
 	entry *api.Entry
 	raw   []byte
 	// prev is the version a correction replaced (nil for a new capture).
-	prev *api.Entry
+	prev    *api.Entry
+	removed bool
 }
 
 // broadcastFlushInterval is how long live entries coalesce before fan-out.
@@ -1658,8 +1659,11 @@ func (s *Server) broadcast(e *api.Entry, raw []byte) {
 }
 
 func (s *Server) queueBroadcast(p pendingEntry) {
-	if p.raw == nil {
+	if p.raw == nil && !p.removed {
 		return
+	}
+	if p.removed {
+		p.raw = nil
 	}
 	// Fast path: with no front clients, don't even queue.
 	//
@@ -1778,6 +1782,15 @@ func (s *Server) flushBroadcast() {
 			rows = make([][]byte, len(batch))
 		}
 		for i, p := range batch {
+			if p.removed {
+				if g.pred == nil || g.pred(p.prev) {
+					if removed == nil {
+						removed = make(map[int64]api.EntryRef)
+					}
+					removed[p.entry.Seq] = api.EntryRef{ID: p.entry.ID, Seq: p.entry.Seq, Rev: p.entry.Rev}
+				}
+				continue
+			}
 			if g.pred != nil && !g.pred(p.entry) {
 				if p.prev != nil && g.pred(p.prev) {
 					if removed == nil {
