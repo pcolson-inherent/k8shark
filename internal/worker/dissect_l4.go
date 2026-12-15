@@ -556,6 +556,21 @@ func (p *pipeline) flushFlows(idle time.Duration) {
 	}
 }
 
+// finalizeFlows runs after capture and its stream readers have stopped.
+// Detach the map so shutdown need not copy each flow or hold flowMu while emitting.
+func (p *pipeline) finalizeFlows() {
+	p.flowMu.Lock()
+	flows := p.flows
+	p.flows = make(map[connTuple]*flowState)
+	p.flowMu.Unlock()
+
+	for _, f := range flows {
+		if !f.emitted && !f.l7 && !f.firstSeen.IsZero() {
+			p.emitFlow(f, "capture failed")
+		}
+	}
+}
+
 func (p *pipeline) emitFlow(f *flowState, reason string) {
 	status := "success"
 	if f.rstSeen {
