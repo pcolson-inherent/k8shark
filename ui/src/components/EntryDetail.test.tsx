@@ -146,6 +146,37 @@ describe("EntryDetail", () => {
     expect(screen.queryByText("no data")).not.toBeInTheDocument();
   });
 
+  it("shows observed DNS TTLs and record data while preserving legacy and OPT semantics", async () => {
+    const entry: Entry = { ...httpEntry, protocol: "dns", response: { dns: { answers: [
+      { name: "zero", type: "A", data: "1.2.3.4", ttl: 0 },
+      { name: "positive", type: "MX", data: "10 mail.example.test", ttl: 60 },
+      { name: "legacy", type: "SRV", data: "0 0 0 ." },
+      { name: "edns", type: "OPT", data: "", ttl: 32768 },
+    ] } } };
+    render(<EntryDetail entry={entry} onClose={vi.fn()} />);
+    await userEvent.click(screen.getByRole("tab", { name: "response" }));
+    expect(screen.getByText("zero → 1.2.3.4 (ttl 0)")).toBeInTheDocument();
+    expect(screen.getByText("positive → 10 mail.example.test (ttl 60)")).toBeInTheDocument();
+    expect(screen.getByText("legacy → 0 0 0 .")).toBeInTheDocument();
+    expect(screen.getByText("edns")).toBeInTheDocument();
+    expect(screen.queryByText(/ttl 32768/)).not.toBeInTheDocument();
+  });
+
+  it("shows TXT chunk boundaries without raw capture and keeps legacy data", async () => {
+    const entry: Entry = { ...httpEntry, protocol: "dns", response: { dns: { answers: [
+      { name: "split", type: "TXT", data: '"ab" "cd"' },
+      { name: "single", type: "TXT", data: "ab cd" },
+      { name: "empty", type: "TXT", data: '""' },
+      { name: "legacy", type: "TXT", data: "legacy text" },
+    ] } } };
+    render(<EntryDetail entry={entry} onClose={vi.fn()} />);
+    await userEvent.click(screen.getByRole("tab", { name: "response" }));
+    expect(screen.getByText('split → "ab" "cd"')).toBeInTheDocument();
+    expect(screen.getByText("single → ab cd")).toBeInTheDocument();
+    expect(screen.getByText('empty → ""')).toBeInTheDocument();
+    expect(screen.getByText("legacy → legacy text")).toBeInTheDocument();
+  });
+
   it("distinguishes partial MySQL capture from a server error while showing observed results", async () => {
     const user = userEvent.setup();
     const entry: Entry = {
