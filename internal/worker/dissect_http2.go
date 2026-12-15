@@ -740,7 +740,7 @@ func (c *h2Pair) emit(id uint32, s *h2Stream, outcome, reason string) {
 	}
 	src, dst := c.client.endpoints()
 	e := &api.Entry{
-		ID: c.p.node + "-" + strconv.FormatUint(c.p.seq.Add(1), 36), Protocol: api.ProtocolHTTP,
+		ID: c.p.sink.nextEntryID(), Protocol: api.ProtocolHTTP,
 		Timestamp: ts, LatencyUnknown: true, Node: c.p.node, NodeIP: c.p.nodeIP, Source: src, Destination: dst,
 		Request: req, HTTP2: detail, L4: c.p.snapshotL4(c.key),
 	}

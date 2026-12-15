@@ -206,7 +206,7 @@ func (p *pipeline) kafkaStore(key connTuple, corrID int32, pend *kafkaPending) {
 // complete one-sided observation.
 func (p *pipeline) kafkaEntry(pend *kafkaPending, pairing, reason string) *api.Entry {
 	e := &api.Entry{
-		ID:          p.node + "-kafka-" + strconv.FormatUint(p.seq.Add(1), 36),
+		ID:          p.sink.nextEntryID(),
 		Protocol:    api.ProtocolKafka,
 		Timestamp:   pend.ts,
 		Node:        p.node,
