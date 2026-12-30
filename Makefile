@@ -52,7 +52,7 @@ tidy:
 ## build image. Commit the regenerated tls_bpf*.go/.o; darwin builds use the
 ## committed output (loader_other.go stubs out the loader itself).
 gen:
-	docker run --rm -v "$(CURDIR)":/src -w /src/internal/worker/ebpf golang:1.24-bookworm bash -c \
+	docker run --rm -v "$(CURDIR)":/src -w /src/internal/worker/ebpf golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f bash -c \
 		"apt-get update -qq && apt-get install -y -qq --no-install-recommends clang llvm libbpf-dev linux-libc-dev && GOFLAGS=-mod=mod go generate ./..."
 
 test:

@@ -209,6 +209,25 @@ with separate returned and affected row totals, plus bounded result and column
 previews. `partial` means capture could not confirm the end of the command;
 `error` means the server sent an ERR packet, possibly after returning rows.
 
+### MongoDB
+
+| Field | Type |
+| --- | --- |
+| `mongo.command` | enum |
+| `mongo.collection` | string |
+
+### Kafka
+
+| Field | Type |
+| --- | --- |
+| `kafka.apikey` | enum |
+| `kafka.topic`, `kafka.groupId` | string |
+| `kafka.errorCode` | number |
+| `kafka.decodeState` | enum (`decoded`, `partial`, `unknown`) |
+
+Use `kafka.topic == "orders"` to inspect one topic. A partial or unknown
+outcome means the decoder could not establish the full result.
+
 ### AMQP
 
 | Field | Type |
