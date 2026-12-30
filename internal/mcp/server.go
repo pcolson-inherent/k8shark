@@ -457,12 +457,12 @@ func (s *Server) registerTools() {
 	const timeFormatDesc = "RFC3339 (\"2026-07-15T14:00:00Z\"), unix seconds, or a relative duration meaning that long ago (\"15m\", \"1h\")."
 	timeProps := func() (map[string]any, map[string]any) {
 		return map[string]any{
-				"type":        "string",
-				"description": "Only entries at/after this time: " + timeFormatDesc,
-			}, map[string]any{
-				"type":        "string",
-				"description": "Only entries before this time (exclusive; same formats as since).",
-			}
+			"type":        "string",
+			"description": "Only entries at/after this time: " + timeFormatDesc,
+		}, map[string]any{
+			"type":        "string",
+			"description": "Only entries before this time (exclusive; same formats as since).",
+		}
 	}
 	sinceProp, untilProp := timeProps()
 	// groupByDesc documents the group_by grouping key once for both
